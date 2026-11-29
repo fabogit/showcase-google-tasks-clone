@@ -1,4 +1,4 @@
-# showcase-google-tasks-clone
+# google-tasks-clone
 
 > A Google Tasks clone engineered with React 19.3, TypeScript 7, Vite+ (`vp`), and a Material Design 3 interface, featuring a pure domain reducer, 1-level subtasks, timezone-safe due dates, accessible drag-and-drop reordering, and a pluggable asynchronous `TaskRepository` architecture.
 
@@ -8,7 +8,7 @@
 
 ## 📌 Architecture & Overview
 
-`showcase-google-tasks-clone` is a client-side Single Page Application (SPA) reproducing the core Google Tasks workflow without heavy UI component frameworks. Domain logic, runtime schema validation, and persistence contracts are strictly decoupled from React components so the storage backend can be swapped (e.g., from `localStorage` to IndexedDB + `BroadcastChannel` + JSON Import/Export) without rewriting state transitions or UI code.
+`google-tasks-clone` is a client-side Single Page Application (SPA) reproducing the core Google Tasks workflow without heavy UI component frameworks. Domain logic, runtime schema validation, and persistence contracts are strictly decoupled from React components so the storage backend can be swapped (e.g., from `localStorage` to IndexedDB + `BroadcastChannel` + JSON Import/Export) without rewriting state transitions or UI code.
 
 - **Key Patterns:**
   - **Pure Domain & Reducer Core (`src/domain/`):** `workspaceReducer` enforces list/task invariants (last-list deletion guard, 1-level subtask depth, cascading completion/reopen rules, atomic parent+subtask deletion and cross-list moves, single-step undo snapshots).
