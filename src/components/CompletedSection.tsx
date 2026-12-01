@@ -2,6 +2,7 @@ import { useState, type ReactElement } from "react";
 import { formatDueDateLabel } from "../domain/calendarDate";
 import type { CompletedTaskGroup } from "../domain/selectors";
 import type { TaskEntity } from "../domain/types";
+import { useToday } from "../hooks/useToday";
 import { ChevronDownIcon, ChevronRightIcon, SubtaskIcon, TrashIcon } from "./Icons";
 
 interface CompletedSectionProps {
@@ -20,6 +21,7 @@ export function CompletedSection({
   onClearCompleted,
 }: CompletedSectionProps): ReactElement | null {
   const [isOpen, setIsOpen] = useState(false);
+  const today = useToday();
 
   if (completedCount === 0) {
     return null;
@@ -45,7 +47,7 @@ export function CompletedSection({
         {task.dueDate || activeParentTitle || isSubtask ? (
           <div className="completed-meta-row">
             {task.dueDate ? (
-              <span className="completed-due-label">{formatDueDateLabel(task.dueDate)}</span>
+              <span className="completed-due-label">{formatDueDateLabel(task.dueDate, today)}</span>
             ) : null}
             {activeParentTitle ? (
               <span className="completed-parent-badge">

@@ -12,9 +12,9 @@ import {
   classifyDueDate,
   formatDueDateLabel,
   isCalendarDate,
-  todayCalendarDate,
   type CalendarDate,
 } from "../domain/calendarDate";
+import { useToday } from "../hooks/useToday";
 import {
   MAX_TASK_NOTES_LENGTH,
   MAX_TASK_TITLE_LENGTH,
@@ -149,7 +149,7 @@ function TaskDetailsEditor({
     };
   }, []);
 
-  const today = todayCalendarDate();
+  const today = useToday();
   const tomorrow = addCalendarDays(today, 1);
 
   const commitDraft = () => {
@@ -311,8 +311,9 @@ export default function TaskItem({
   onDeleteTask,
 }: TaskItemProps): ReactElement {
   const showEditor = isExpanded && !task.isCompleted;
-  const dueStatus = task.dueDate ? classifyDueDate(task.dueDate) : null;
-  const dueLabel = task.dueDate ? formatDueDateLabel(task.dueDate) : null;
+  const today = useToday();
+  const dueStatus = task.dueDate ? classifyDueDate(task.dueDate, today) : null;
+  const dueLabel = task.dueDate ? formatDueDateLabel(task.dueDate, today) : null;
   const hasNotesPreview = !showEditor && task.notes.trim().length > 0;
   const rowRef = useRef<HTMLDivElement>(null);
 
