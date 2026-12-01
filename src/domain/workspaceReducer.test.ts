@@ -121,15 +121,13 @@ describe("workspaceReducer", () => {
       { type: "UPDATE_TASK", taskId: "p", patch: { title: "P2" }, now: 30 },
       { type: "TOGGLE_TASK_STARRED", taskId: "p", now: 30 },
       { type: "TOGGLE_TASK_COMPLETED", taskId: "z", now: 30, undoId: "unused" }, // reopen
-      { type: "MOVE_TASK_TO_LIST", taskId: "p", targetListId: "list-2", now: 30 },
-      { type: "OUTDENT_TASK", taskId: "c", now: 30 },
-      { type: "INDENT_TASK", taskId: "x", targetParentId: "p", now: 30 },
       {
         type: "REORDER_TASKS",
         listId: "list-1",
         parentId: null,
         orderedTaskIds: ["x", "p"],
         now: 30,
+        undoId: "u-test",
       },
     ];
 
@@ -310,6 +308,7 @@ describe("workspaceReducer", () => {
       taskId: "c",
       targetParentId: "b",
       now: 5,
+      undoId: "u-test",
     });
     expect(state.snapshot.tasks.find((t) => t.id === "c")?.parentId).toBe("b");
 
@@ -319,6 +318,7 @@ describe("workspaceReducer", () => {
       taskId: "b",
       targetParentId: "a",
       now: 6,
+      undoId: "u-test",
     });
     expect(blockedIndent).toBe(state);
 
@@ -328,6 +328,7 @@ describe("workspaceReducer", () => {
       taskId: "b",
       targetListId: "list-2",
       now: 7,
+      undoId: "u-test",
     });
     expect(state.snapshot.tasks.find((t) => t.id === "b")?.listId).toBe("list-2");
     expect(state.snapshot.tasks.find((t) => t.id === "c")?.listId).toBe("list-2");
@@ -338,8 +339,115 @@ describe("workspaceReducer", () => {
       type: "OUTDENT_TASK",
       taskId: "c",
       now: 8,
+      undoId: "u-test",
     });
     expect(state.snapshot.tasks.find((t) => t.id === "c")?.parentId).toBeNull();
+  });
+
+  describe("undo for structural actions", () => {
+    const seeded = () =>
+      applyActions([
+        { type: "ADD_LIST", id: "list-2", title: "Work", now: 5 },
+        { type: "ADD_TASK", id: "a", listId: "list-1", title: "Alpha", now: 10 },
+        { type: "ADD_TASK", id: "b", listId: "list-1", title: "Beta", now: 11 },
+      ]);
+    // Newest root goes on top, so the visual order is: b, a.
+
+    it("move to list registers an undo labelled with the target list", () => {
+      const before = seeded();
+      const moved = workspaceReducer(before, {
+        type: "MOVE_TASK_TO_LIST",
+        taskId: "a",
+        targetListId: "list-2",
+        now: 20,
+        undoId: "u-move",
+      });
+
+      expect(moved.undoEntry).toMatchObject({ id: "u-move", label: 'Moved to "Work"' });
+      expect(moved.snapshot.tasks.find((t) => t.id === "a")?.listId).toBe("list-2");
+
+      expect(workspaceReducer(moved, { type: "UNDO" }).snapshot).toBe(before.snapshot);
+    });
+
+    it("indent and outdent register their own undo with distinct labels", () => {
+      const before = seeded();
+      const indented = workspaceReducer(before, {
+        type: "INDENT_TASK",
+        taskId: "a",
+        targetParentId: "b",
+        now: 20,
+        undoId: "u-indent",
+      });
+      expect(indented.undoEntry).toMatchObject({
+        id: "u-indent",
+        label: 'Made subtask of "Beta"',
+      });
+      expect(indented.snapshot.tasks.find((t) => t.id === "a")?.parentId).toBe("b");
+      expect(workspaceReducer(indented, { type: "UNDO" }).snapshot).toBe(before.snapshot);
+
+      const outdented = workspaceReducer(indented, {
+        type: "OUTDENT_TASK",
+        taskId: "a",
+        now: 30,
+        undoId: "u-outdent",
+      });
+      expect(outdented.undoEntry).toMatchObject({
+        id: "u-outdent",
+        label: "Moved to top level",
+      });
+      expect(outdented.snapshot.tasks.find((t) => t.id === "a")?.parentId).toBeNull();
+      // Outdent is not the inverse of indent: its undo returns to the indented state.
+      expect(workspaceReducer(outdented, { type: "UNDO" }).snapshot).toBe(indented.snapshot);
+    });
+
+    it("reorder is undoable only when it switches Date/Title sorting to My order", () => {
+      const titleSorted = applyActions(
+        [{ type: "SET_LIST_SORT_MODE", listId: "list-1", sortMode: "title", now: 12 }],
+        seeded(),
+      );
+      const reorder = (state: typeof titleSorted, parentId: string | null, now: number) =>
+        workspaceReducer(state, {
+          type: "REORDER_TASKS",
+          listId: "list-1",
+          parentId,
+          orderedTaskIds: ["a", "b"],
+          now,
+          undoId: `u-reorder-${now}`,
+        });
+
+      const switched = reorder(titleSorted, null, 20);
+      expect(switched.snapshot.lists.find((l) => l.id === "list-1")?.sortMode).toBe("manual");
+      expect(switched.undoEntry).toMatchObject({
+        id: "u-reorder-20",
+        label: "Sorting changed to My order",
+      });
+      const undone = workspaceReducer(switched, { type: "UNDO" });
+      expect(undone.snapshot).toBe(titleSorted.snapshot);
+      expect(undone.snapshot.lists.find((l) => l.id === "list-1")?.sortMode).toBe("title");
+
+      // Already in My order: a plain reorder registers no undo (and clears any stale one).
+      const manualOrder = reorder(switched, null, 30);
+      expect(manualOrder.undoEntry).toBeNull();
+
+      // Reordering subtasks never changes the list sort mode, so no undo either.
+      const withSub = applyActions(
+        [
+          { type: "ADD_TASK", id: "s1", listId: "list-1", parentId: "a", title: "S1", now: 13 },
+          { type: "ADD_TASK", id: "s2", listId: "list-1", parentId: "a", title: "S2", now: 14 },
+        ],
+        titleSorted,
+      );
+      const subReordered = workspaceReducer(withSub, {
+        type: "REORDER_TASKS",
+        listId: "list-1",
+        parentId: "a",
+        orderedTaskIds: ["s2", "s1"],
+        now: 40,
+        undoId: "u-sub",
+      });
+      expect(subReordered.undoEntry).toBeNull();
+      expect(subReordered.snapshot.lists.find((l) => l.id === "list-1")?.sortMode).toBe("title");
+    });
   });
 
   it("reorder only bumps updatedAt on tasks whose position changed", () => {
@@ -363,6 +471,7 @@ describe("workspaceReducer", () => {
       parentId: null,
       orderedTaskIds: ["c", "a", "b"],
       now: 99,
+      undoId: "u-test",
     });
 
     const updatedAtById = new Map(state.snapshot.tasks.map((task) => [task.id, task.updatedAt]));
@@ -401,6 +510,7 @@ describe("workspaceReducer", () => {
         parentId: null,
         orderedTaskIds: ["t1", "t2"],
         now: 6,
+        undoId: "u-test",
       },
       {
         type: "TOGGLE_TASK_COMPLETED",

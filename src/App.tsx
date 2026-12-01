@@ -162,6 +162,7 @@ function App({ repository }: AppProps): ReactElement {
       taskId,
       targetListId,
       now: Date.now(),
+      undoId: createId(),
     });
   };
 
@@ -212,6 +213,7 @@ function App({ repository }: AppProps): ReactElement {
       taskId,
       targetParentId,
       now: Date.now(),
+      undoId: createId(),
     });
   };
 
@@ -220,6 +222,7 @@ function App({ repository }: AppProps): ReactElement {
       type: "OUTDENT_TASK",
       taskId,
       now: Date.now(),
+      undoId: createId(),
     });
   };
 
@@ -230,6 +233,7 @@ function App({ repository }: AppProps): ReactElement {
       parentId,
       orderedTaskIds,
       now: Date.now(),
+      undoId: createId(),
     });
   };
 

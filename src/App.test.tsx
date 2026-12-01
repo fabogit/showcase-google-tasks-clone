@@ -49,6 +49,26 @@ describe("App Google Tasks core workflows", () => {
     expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
   });
 
+  it("offers Undo for indent and outdent with distinct snackbar labels", async () => {
+    const user = userEvent.setup();
+    render(<App repository={new LocalStorageTaskRepository()} />);
+    await screen.findByText("No tasks yet. Add one!");
+    for (const title of ["Parent", "Child"]) {
+      await user.type(screen.getByLabelText("New task text"), title);
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+    }
+    // Newest root is listed first: "Child" above "Parent", so "Parent" can indent under "Child".
+    await user.click(screen.getByRole("button", { name: 'Make "Parent" a subtask' }));
+    // dnd-kit adds its own live regions with role=status once subtasks exist.
+    expect(document.querySelector(".undo-snackbar")).toHaveTextContent('Made subtask of "Child"');
+
+    await user.click(screen.getByRole("button", { name: 'Move "Parent" to top level' }));
+    expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Moved to top level");
+
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.getByRole("button", { name: 'Move "Parent" to top level' })).toBeInTheDocument();
+  });
+
   describe("task details editor autosave", () => {
     async function renderWithTasks(...titles: string[]) {
       const user = userEvent.setup();
@@ -191,6 +211,14 @@ describe("App Google Tasks core workflows", () => {
       name: "My Tasks",
     }) as HTMLOptionElement;
     await user.selectOptions(moveSelect, myTasksOption.value);
+    expect(screen.queryByText("Quarterly report")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent('Moved to "My Tasks"');
+
+    // Undo brings it back to Work, then move it again
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.getByText("Quarterly report")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: 'Edit task "Quarterly report"' }));
+    await user.selectOptions(screen.getByLabelText("Move to list"), myTasksOption.value);
     expect(screen.queryByText("Quarterly report")).not.toBeInTheDocument();
 
     // Verify it appears in Starred with My Tasks badge, and add another starred task

@@ -83,17 +83,20 @@ export type WorkspaceAction =
       readonly taskId: string;
       readonly targetListId: string;
       readonly now: number;
+      readonly undoId: string;
     }
   | {
       readonly type: "INDENT_TASK";
       readonly taskId: string;
       readonly targetParentId: string;
       readonly now: number;
+      readonly undoId: string;
     }
   | {
       readonly type: "OUTDENT_TASK";
       readonly taskId: string;
       readonly now: number;
+      readonly undoId: string;
     }
   | {
       readonly type: "REORDER_TASKS";
@@ -101,6 +104,8 @@ export type WorkspaceAction =
       readonly parentId: string | null;
       readonly orderedTaskIds: readonly string[];
       readonly now: number;
+      /** Only used when the reorder switches the list to manual sorting. */
+      readonly undoId: string;
     }
   | { readonly type: "UNDO" }
   | { readonly type: "DISMISS_UNDO" };
@@ -482,7 +487,11 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       });
 
       const nextTasks = normalizeTaskPositions(movedTasks);
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now);
+      const targetList = lists.find((list) => list.id === action.targetListId);
+      return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
+        id: action.undoId,
+        label: `Moved to "${targetList?.title ?? ""}"`,
+      });
     }
 
     case "INDENT_TASK": {
@@ -518,7 +527,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       );
 
       const nextTasks = normalizeTaskPositions(indented);
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now);
+      return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
+        id: action.undoId,
+        label: `Made subtask of "${targetParent.title}"`,
+      });
     }
 
     case "OUTDENT_TASK": {
@@ -542,7 +554,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       );
 
       const nextTasks = normalizeTaskPositions(outdented);
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now);
+      return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
+        id: action.undoId,
+        label: "Moved to top level",
+      });
     }
 
     case "REORDER_TASKS": {
@@ -581,16 +596,24 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           ? { ...task, updatedAt: action.now }
           : task;
       });
-      const nextLists =
-        action.parentId === null && list.sortMode !== "manual"
-          ? lists.map((item) =>
-              item.id === action.listId
-                ? { ...item, sortMode: "manual" as const, updatedAt: action.now }
-                : item,
-            )
-          : lists;
+      const switchesToManual = action.parentId === null && list.sortMode !== "manual";
+      const nextLists = switchesToManual
+        ? lists.map((item) =>
+            item.id === action.listId
+              ? { ...item, sortMode: "manual" as const, updatedAt: action.now }
+              : item,
+          )
+        : lists;
 
-      return withUpdatedSnapshot(state, nextLists, nextTasks, action.now);
+      // A plain manual reorder is visible and trivially redone by dragging again;
+      // only the implicit Date/Title -> "My order" switch is surprising enough to undo.
+      return withUpdatedSnapshot(
+        state,
+        nextLists,
+        nextTasks,
+        action.now,
+        switchesToManual ? { id: action.undoId, label: "Sorting changed to My order" } : undefined,
+      );
     }
 
     case "UNDO": {
