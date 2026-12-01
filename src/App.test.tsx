@@ -1,6 +1,6 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import App from "./App";
 import { WORKSPACE_SCHEMA_VERSION } from "./domain/types";
 import {
@@ -498,5 +498,84 @@ describe("App Google Tasks core workflows", () => {
       await screen.findByRole("heading", { level: 2, name: "Remote List" }),
     ).toBeInTheDocument();
     expect(screen.getByText("Synced from another tab")).toBeInTheDocument();
+  });
+
+  describe("task deleted in another tab while its editor is open", () => {
+    async function openEditorWithDraft() {
+      const user = userEvent.setup();
+      const repository = new LocalStorageTaskRepository();
+      render(<App repository={repository} />);
+      await screen.findByText("No tasks yet. Add one!");
+      await user.type(screen.getByLabelText("New task text"), "Buy milk");
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+      return user;
+    }
+
+    function receiveRemoteSnapshot(tasks: unknown[], listId: string) {
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: WORKSPACE_V2_STORAGE_KEY,
+            newValue: JSON.stringify({
+              schemaVersion: WORKSPACE_SCHEMA_VERSION,
+              updatedAt: 999,
+              lists: [
+                { id: listId, title: "My Tasks", sortMode: "manual", createdAt: 1, updatedAt: 999 },
+              ],
+              tasks,
+            }),
+          }),
+        );
+      });
+    }
+
+    it("warns, keeps the draft copyable and frees it on dismiss", async () => {
+      const user = await openEditorWithDraft();
+      const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      await user.type(screen.getByLabelText("Task notes"), "Unsweetened");
+      const listId = JSON.parse(window.localStorage.getItem(WORKSPACE_V2_STORAGE_KEY) ?? "{}")
+        .lists[0].id as string;
+
+      receiveRemoteSnapshot([], listId);
+
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(
+        '"Buy milk" was deleted in another tab: your unsaved changes (notes, 11 characters) were discarded.',
+      );
+      expect(screen.queryByText("Buy milk")).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Copy discarded changes" }));
+      expect(writeText).toHaveBeenCalledWith("Unsweetened");
+      expect(await screen.findByText("Copied")).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Dismiss storage warning" }));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Copy discarded changes" }),
+      ).not.toBeInTheDocument();
+    });
+
+    it("does not warn when the editor had no unsaved changes", async () => {
+      await openEditorWithDraft();
+      const listId = JSON.parse(window.localStorage.getItem(WORKSPACE_V2_STORAGE_KEY) ?? "{}")
+        .lists[0].id as string;
+
+      receiveRemoteSnapshot([], listId);
+
+      await waitFor(() => expect(screen.queryByText("Buy milk")).not.toBeInTheDocument());
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("does not warn when the user deletes the task locally with a draft open", async () => {
+      const user = await openEditorWithDraft();
+      await user.type(screen.getByLabelText("Task notes"), "Unsaved");
+
+      await user.click(screen.getByRole("button", { name: 'Delete task "Buy milk"' }));
+
+      expect(screen.queryByText("Buy milk")).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
   });
 });

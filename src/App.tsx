@@ -2,8 +2,9 @@ import { useCallback, useDeferredValue, useMemo, useRef, useState, type ReactEle
 import AddTaskForm from "./components/AddTaskForm";
 import { CompletedSection } from "./components/CompletedSection";
 import { Header } from "./components/Header";
-import { AlertIcon, CloseIcon, SortIcon } from "./components/Icons";
+import { SortIcon } from "./components/Icons";
 import { Sidebar, type SidebarActiveView } from "./components/Sidebar";
+import { StorageBanner } from "./components/StorageBanner";
 import type { TaskUpdatePatch } from "./components/TaskItem";
 import TaskList from "./components/TaskList";
 import { TaskTreeList } from "./components/TaskTreeList";
@@ -26,8 +27,16 @@ interface AppProps {
 
 function App({ repository }: AppProps): ReactElement {
   const [themePreference, setThemePreference] = useTheme();
-  const { state, dispatch, isHydrating, storageWarning, persistence, dismissStorageWarning } =
-    useWorkspace(repository);
+  const {
+    state,
+    dispatch,
+    isHydrating,
+    storageWarning,
+    persistence,
+    recoverableDraft,
+    dismissStorageWarning,
+    rejectEditOfRemotelyDeletedTask,
+  } = useWorkspace(repository);
 
   const [selectedView, setSelectedView] = useState<ActiveView | null>(null);
   // Last list the user opened: where tasks created from the Starred view are filed.
@@ -160,6 +169,11 @@ function App({ repository }: AppProps): ReactElement {
   };
 
   const handleUpdateTask = (taskId: string, patch: TaskUpdatePatch) => {
+    // A task deleted in another tab wins over the open editor's draft: the draft is
+    // reported (and kept copyable) instead of being dropped by the reducer in silence.
+    if (rejectEditOfRemotelyDeletedTask(taskId, patch)) {
+      return;
+    }
     dispatch({
       type: "UPDATE_TASK",
       taskId,
@@ -420,20 +434,12 @@ function App({ repository }: AppProps): ReactElement {
 
         <main className="app-main">
           {storageWarning ? (
-            <div className="storage-banner" role="alert">
-              <AlertIcon />
-              <span className="storage-banner-text">{storageWarning}</span>
-              {persistence === "enabled" ? (
-                <button
-                  type="button"
-                  className="icon-button icon-button-sm"
-                  onClick={dismissStorageWarning}
-                  aria-label="Dismiss storage warning"
-                >
-                  <CloseIcon size={16} />
-                </button>
-              ) : null}
-            </div>
+            <StorageBanner
+              message={storageWarning}
+              persistence={persistence}
+              recoverableDraft={recoverableDraft}
+              onDismiss={dismissStorageWarning}
+            />
           ) : null}
 
           <section className="tasks-card" aria-label="Tasks workspace">
