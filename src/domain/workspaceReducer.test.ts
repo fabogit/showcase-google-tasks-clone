@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { calendarDate } from "./calendarDate";
 import { createEmptyWorkspace } from "./schema";
 import {
   MAX_LIST_TITLE_LENGTH,
@@ -654,7 +655,7 @@ describe("workspaceReducer", () => {
         patch: {
           title: "First edited",
           notes: "Details",
-          dueDate: "2026-12-01",
+          dueDate: calendarDate("2026-12-01"),
         },
         now: 4,
       },

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { formatDueDateLabel, type CalendarDate } from "../domain/calendarDate";
+import { calendarDate, formatDueDateLabel, type CalendarDate } from "../domain/calendarDate";
 import type { TaskEntity } from "../domain/types";
 import { selectListTaskGroups, selectSidebarCounts, selectStarredTasks } from "../domain/selectors";
 import { createStableListGroupsSelector } from "../domain/stableListGroups";
@@ -9,7 +9,7 @@ import { createSeedSnapshot } from "./fixture";
 // Report-only micro-benchmarks for the CPU-side items (P2 sidebar counters, P3 date formatter,
 // P6a title sort). No time assertions.
 const TASK_COUNTS = [1000, 5000] as const;
-const FIXED_TODAY: CalendarDate = "2026-11-15";
+const FIXED_TODAY: CalendarDate = calendarDate("2026-11-15");
 
 // Baseline for P2: the per-list scan the sidebar used before `selectSidebarCounts` (one full
 // pass over `tasks` per list). Kept here only so the benchmark can still show the before/after.

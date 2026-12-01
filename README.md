@@ -96,7 +96,7 @@
 
 ```typescript
 // Defined in src/domain/calendarDate.ts and imported by types.ts
-export type CalendarDate = `${number}-${string}-${string}`; // Local YYYY-MM-DD
+export type CalendarDate = string & { readonly [calendarDateBrand]: true }; // Local YYYY-MM-DD, branded
 export type SortMode = "manual" | "dueDate" | "title";
 
 export interface TaskListEntity {
