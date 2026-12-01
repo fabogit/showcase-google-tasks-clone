@@ -105,7 +105,7 @@ describe("useWorkspace load retry", () => {
     expect(save).not.toHaveBeenCalled();
   });
 
-  it("retries with 250/500/1000 ms backoff, then disables persistence with zero saves", async () => {
+  it("makes 3 attempts with 250/500 ms backoff, then disables persistence with zero saves", async () => {
     vi.useFakeTimers();
     const { repository, save, load } = createMockRepository(() =>
       Promise.reject(new Error("IndexedDB unavailable")),
@@ -118,9 +118,14 @@ describe("useWorkspace load retry", () => {
     expect(load).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(250);
+      await vi.advanceTimersByTimeAsync(249);
+    });
+    expect(load).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
     });
     expect(load).toHaveBeenCalledTimes(2);
+    expect(result.current.isHydrating).toBe(true);
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(499);
@@ -130,12 +135,6 @@ describe("useWorkspace load retry", () => {
       await vi.advanceTimersByTimeAsync(1);
     });
     expect(load).toHaveBeenCalledTimes(3);
-    expect(result.current.isHydrating).toBe(true);
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1000);
-    });
-    expect(load).toHaveBeenCalledTimes(4);
     expect(result.current.isHydrating).toBe(false);
     expect(result.current.persistence).toBe("disabled");
     expect(result.current.storageWarning).toContain("will not be saved");
@@ -155,7 +154,7 @@ describe("useWorkspace load retry", () => {
     });
     expect(result.current.state.snapshot.tasks).toHaveLength(1);
     expect(save).not.toHaveBeenCalled();
-    expect(load).toHaveBeenCalledTimes(4);
+    expect(load).toHaveBeenCalledTimes(3);
   });
 
   it("stops retrying after unmount", async () => {

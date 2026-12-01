@@ -23,8 +23,8 @@ export interface UseWorkspaceResult {
   readonly dismissStorageWarning: () => void;
 }
 
-/** Delays before each retry of a failed `load()` (1 initial attempt + 3 retries). */
-const LOAD_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000];
+/** Delays before each retry of a failed `load()` (3 attempts in total: 1 initial + 2 retries). */
+const LOAD_RETRY_DELAYS_MS: readonly number[] = [250, 500];
 
 const LOAD_FAILED_WARNING =
   "Failed to load saved tasks. Your stored data is left untouched, and changes in this session will not be saved.";
