@@ -4,13 +4,13 @@ import { defineConfig } from "vite-plus";
 export default defineConfig({
   plugins: [react()],
   fmt: {
-    ignorePatterns: ["dist/**", ".agents/**", ".claude/**"],
+    ignorePatterns: ["dist/**", "coverage/**", ".agents/**", ".claude/**"],
     semi: true,
     singleQuote: false,
     sortPackageJson: true,
   },
   lint: {
-    ignorePatterns: ["dist/**", ".agents/**", ".claude/**"],
+    ignorePatterns: ["dist/**", "coverage/**", ".agents/**", ".claude/**"],
     plugins: ["eslint", "typescript", "oxc", "react", "jsx-a11y", "vitest"],
     options: {
       typeAware: true,
@@ -26,5 +26,11 @@ export default defineConfig({
     environment: "jsdom",
     include: ["src/**/*.test.{ts,tsx}"],
     setupFiles: ["./src/test/setup.ts"],
+    coverage: {
+      provider: "v8",
+      include: ["src/**/*.{ts,tsx}"],
+      exclude: ["src/**/*.test.{ts,tsx}", "src/test/**", "src/perf/**", "src/**/*.d.ts"],
+      reporter: ["text", "html"],
+    },
   },
 });
