@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { createEmptyWorkspace } from "../domain/schema";
 import type { WorkspaceSnapshotV2, WorkspaceState } from "../domain/types";
-import { mergeWorkspaces, type MergeNotice } from "../domain/workspaceMerge";
+import {
+  areWorkspacesEquivalent,
+  mergeWorkspaces,
+  type MergeNotice,
+} from "../domain/workspaceMerge";
 import {
   createInitialWorkspaceState,
   workspaceReducer,
@@ -214,34 +218,6 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     persistenceRef.current = persistence;
   }, [persistence]);
 
-  useEffect(() => {
-    return activeRepository.subscribe((remote, base) => {
-      const local = localSnapshotRef.current;
-
-      if (persistenceRef.current === "disabled") {
-        // A session that must not write does not merge either: it only mirrors the store.
-        adoptSnapshot(local, remote, { persisted: true, notices: [] });
-        return;
-      }
-
-      try {
-        const merged = mergeWorkspaces(base, local, remote);
-        if (merged.snapshot === local) {
-          return;
-        }
-        // `merged === remote` is the common case (nothing unsaved here): adopt it, write nothing.
-        // Otherwise it holds changes the store lacks, and the save effect writes it.
-        adoptSnapshot(local, merged.snapshot, {
-          persisted: merged.snapshot === remote,
-          notices: merged.notices,
-        });
-      } catch {
-        setSaveWarning(MERGE_FALLBACK_WARNING);
-        adoptSnapshot(local, remote, { persisted: true, notices: [] });
-      }
-    });
-  }, [activeRepository, adoptSnapshot]);
-
   const persistLatest = useCallback(async () => {
     const sent = localSnapshotRef.current;
     if (sent === lastPersistedRef.current || persistenceRef.current === "disabled") {
@@ -275,12 +251,58 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     }
   }, [activeRepository, adoptSnapshot]);
 
+  const schedulePersist = useCallback(() => {
+    saveQueueRef.current = saveQueueRef.current.then(persistLatest);
+  }, [persistLatest]);
+
   useEffect(() => {
     if (isHydrating || persistence === "disabled") {
       return;
     }
-    saveQueueRef.current = saveQueueRef.current.then(persistLatest);
-  }, [isHydrating, persistence, persistLatest, state.snapshot]);
+    schedulePersist();
+  }, [isHydrating, persistence, schedulePersist, state.snapshot]);
+
+  useEffect(() => {
+    return activeRepository.subscribe((remote, base) => {
+      const local = localSnapshotRef.current;
+
+      if (persistenceRef.current === "disabled") {
+        // A session that must not write does not merge either: it only mirrors the store.
+        adoptSnapshot(local, remote, { persisted: true, notices: [] });
+        return;
+      }
+
+      try {
+        const merged = mergeWorkspaces(base, local, remote);
+        if (merged.snapshot === local) {
+          // The shown state already absorbs the remote change (e.g. a deletion wins over its
+          // edit), so the screen does not change. The store and the undo step still do:
+          // - the store now holds `remote`, which is what this tab last read, so the shown state
+          //   is no longer the persisted one and must be written, or the tabs would stay apart;
+          // - the single undo step restores a snapshot that does not descend from `remote`:
+          //   saving it would take the repository's fast path (nothing changed in the store since
+          //   it was read) and overwrite the remote change without merging. Clearing it is the
+          //   same rule as for any remote change that alters the shown state.
+          // `lastPersistedRef` is null before the first load, when there is nothing to do yet.
+          if (lastPersistedRef.current !== null && !areWorkspacesEquivalent(remote, base)) {
+            lastPersistedRef.current = remote;
+            dispatch({ type: "HYDRATE", snapshot: local });
+            schedulePersist();
+          }
+          return;
+        }
+        // `merged === remote` is the common case (nothing unsaved here): adopt it, write nothing.
+        // Otherwise it holds changes the store lacks, and the save effect writes it.
+        adoptSnapshot(local, merged.snapshot, {
+          persisted: merged.snapshot === remote,
+          notices: merged.notices,
+        });
+      } catch {
+        setSaveWarning(MERGE_FALLBACK_WARNING);
+        adoptSnapshot(local, remote, { persisted: true, notices: [] });
+      }
+    });
+  }, [activeRepository, adoptSnapshot, schedulePersist]);
 
   const dismissStorageWarning = useCallback(() => {
     setSaveWarning(null);

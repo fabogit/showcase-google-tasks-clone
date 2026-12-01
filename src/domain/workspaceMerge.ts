@@ -76,7 +76,7 @@ function sameEntities<T extends object>(
 }
 
 /** Structural equality, array order included. Used to short-circuit and to keep references. */
-function isEquivalent(a: WorkspaceSnapshotV2, b: WorkspaceSnapshotV2): boolean {
+export function areWorkspacesEquivalent(a: WorkspaceSnapshotV2, b: WorkspaceSnapshotV2): boolean {
   return (
     a === b ||
     (a.updatedAt === b.updatedAt &&
@@ -407,10 +407,10 @@ export function mergeWorkspaces(
   local: WorkspaceSnapshotV2,
   remote: WorkspaceSnapshotV2,
 ): MergeResult {
-  if (isEquivalent(local, base)) {
+  if (areWorkspacesEquivalent(local, base)) {
     return { snapshot: remote, notices: [] };
   }
-  if (isEquivalent(remote, base)) {
+  if (areWorkspacesEquivalent(remote, base)) {
     return { snapshot: local, notices: [] };
   }
 
@@ -432,10 +432,10 @@ export function mergeWorkspaces(
     throw new Error("mergeWorkspaces produced a snapshot that fails schema validation.");
   }
 
-  if (isEquivalent(parsed, local)) {
+  if (areWorkspacesEquivalent(parsed, local)) {
     return { snapshot: local, notices: repaired.notices };
   }
-  if (isEquivalent(parsed, remote)) {
+  if (areWorkspacesEquivalent(parsed, remote)) {
     return { snapshot: remote, notices: repaired.notices };
   }
   return { snapshot: parsed, notices: repaired.notices };

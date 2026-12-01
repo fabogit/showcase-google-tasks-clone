@@ -126,6 +126,51 @@ describe("useWorkspace merging remote changes", () => {
     expect(result.current.state.undoEntry).toBeNull();
   });
 
+  describe("a remote change that the shown state already absorbs (merge result is the local snapshot)", () => {
+    // Local deleted "a" (clock 7); the other tab starred it (clock 6). Deletion wins, so the screen
+    // is unchanged.
+    const starredElsewhere = workspace(
+      [task("a", { position: 0, isStarred: true, updatedAt: 6 }), task("b", { position: 1 })],
+      6,
+    );
+
+    it("clears undo anyway: it would restore a snapshot that does not descend from the store", async () => {
+      const { result, emit, dispatch } = await setup(kept);
+      dispatch({ type: "DELETE_TASK", taskId: "a", now: 7, undoId: "u1" });
+      const shown = result.current.state.snapshot;
+
+      emit(starredElsewhere);
+
+      expect(result.current.state.snapshot).toBe(shown);
+      expect(result.current.state.undoEntry).toBeNull();
+    });
+
+    it("writes the shown state, which is no longer the stored one", async () => {
+      const { emit, dispatch, save } = await setup(kept);
+      dispatch({ type: "DELETE_TASK", taskId: "a", now: 7, undoId: "u1" });
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+      emit(starredElsewhere);
+
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+      expect(save.mock.calls[1]?.[0].tasks.map((item) => item.id)).toEqual(["b"]);
+    });
+
+    it("leaves undo alone when the remote text changed but its content did not", async () => {
+      const { result, emit, dispatch, save } = await setup(kept);
+      dispatch({ type: "DELETE_TASK", taskId: "a", now: 7, undoId: "u1" });
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+      emit(structuredClone(start));
+
+      expect(result.current.state.undoEntry).not.toBeNull();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(save).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("keeps undo when the save finds nothing to merge (same reference back)", async () => {
     const { result, dispatch, save } = await setup(kept);
 
@@ -504,6 +549,38 @@ describe("two tabs sharing one storage", () => {
     // The tab that performed the merge says so (which one that is depends on who wrote last).
     const warnings = [one, two].map((tab) => tab.hook.result.current.storageWarning);
     expect(warnings.filter((text) => text?.includes('moved to "My Tasks"'))).toHaveLength(1);
+  });
+
+  it("undo after a remote change that deletion absorbed cannot bring back what the other tab wrote away", async () => {
+    // Found in review. Tab two deletes "a" but its write fails; tab one stars "a" and saves;
+    // tab two receives the event (deletion wins, so its screen does not change), undoes, and
+    // edits "b". Undo used to restore a snapshot unrelated to the store, and the next save took
+    // the repository's fast path and overwrote tab one's star without merging.
+    const { shared, one, two } = await openTwoTabs();
+    const failOnce = vi.spyOn(two.tab.storage, "setItem").mockImplementationOnce(() => {
+      throw new DOMException("Full", "QuotaExceededError");
+    });
+    await two.dispatch({ type: "DELETE_TASK", taskId: "a", now: 7, undoId: "u1" });
+    failOnce.mockRestore();
+    expect(JSON.parse(shared.read(KEY) ?? "null")).toEqual(start);
+
+    await one.dispatch({ type: "TOGGLE_TASK_STARRED", taskId: "a", now: 6 });
+    await settle(shared, one.tab, two.tab);
+
+    // Deletion wins everywhere, undo is gone, and the deletion reached the store.
+    expect(two.hook.result.current.state.undoEntry).toBeNull();
+    await two.dispatch({ type: "UNDO" });
+    expect(two.snapshot.tasks.map((item) => item.id)).toEqual(["b"]);
+
+    await two.dispatch(rename("b", "B2", 8));
+    await settle(shared, one.tab, two.tab);
+
+    const expected = [["b", "B2"]];
+    const view = (snapshot: WorkspaceSnapshotV2) =>
+      snapshot.tasks.map((item) => [item.id, item.title]);
+    expect(view(JSON.parse(shared.read(KEY) ?? "null"))).toEqual(expected);
+    expect(view(one.snapshot)).toEqual(expected);
+    expect(view(two.snapshot)).toEqual(expected);
   });
 
   it("a remote deletion of the task being edited is still detected through the merge", async () => {
