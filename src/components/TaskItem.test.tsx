@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { calendarDate } from "../domain/calendarDate";
 import type { TaskEntity, TaskListEntity } from "../domain/types";
 import TaskItem, { type TaskUpdatePatch } from "./TaskItem";
 
@@ -184,7 +185,7 @@ describe("TaskItem date freshness", () => {
   it("updates the due chip and editor presets when midnight passes", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 11, 1, 23, 59, 30));
-    renderItem({ ...TASK, dueDate: "2026-12-01" });
+    renderItem({ ...TASK, dueDate: calendarDate("2026-12-01") });
 
     const chip = () => document.querySelector(".due-chip");
     expect(chip()).toHaveClass("due-chip--today");

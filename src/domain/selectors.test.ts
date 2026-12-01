@@ -5,6 +5,7 @@ import {
   selectSidebarCounts,
   selectStarredTasks,
 } from "./selectors";
+import { calendarDate } from "./calendarDate";
 import type { TaskEntity, TaskListEntity } from "./types";
 
 const LIST_1: TaskListEntity = {
@@ -30,7 +31,7 @@ const SAMPLE_TASKS: readonly TaskEntity[] = [
     parentId: null,
     title: "Zebra task",
     notes: "buy apples",
-    dueDate: "2026-11-29",
+    dueDate: calendarDate("2026-11-29"),
     isCompleted: false,
     isStarred: true,
     position: 0,
@@ -58,7 +59,7 @@ const SAMPLE_TASKS: readonly TaskEntity[] = [
     parentId: null,
     title: "Alpha task",
     notes: "",
-    dueDate: "2026-11-27",
+    dueDate: calendarDate("2026-11-27"),
     isCompleted: false,
     isStarred: false,
     position: 1,
@@ -100,7 +101,7 @@ const SAMPLE_TASKS: readonly TaskEntity[] = [
     parentId: null,
     title: "Urgent work",
     notes: "apples invoice",
-    dueDate: "2026-11-26",
+    dueDate: calendarDate("2026-11-26"),
     isCompleted: false,
     isStarred: true,
     position: 1,
