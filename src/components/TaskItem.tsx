@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent,
@@ -77,6 +78,28 @@ function isEditableElement(target: EventTarget | null): boolean {
   );
 }
 
+/**
+ * Title/notes patch needed to persist the editor drafts, or `null` when there is
+ * nothing to save. An empty (whitespace-only) title keeps the previous title.
+ */
+function buildDraftPatch(
+  task: TaskEntity,
+  titleDraft: string,
+  notesDraft: string,
+): TaskUpdatePatch | null {
+  const trimmedTitle = titleDraft.trim();
+  const patch: { title?: string; notes?: string } = {};
+
+  if (trimmedTitle && trimmedTitle !== task.title) {
+    patch.title = trimmedTitle;
+  }
+  if (notesDraft !== task.notes) {
+    patch.notes = notesDraft;
+  }
+
+  return patch.title !== undefined || patch.notes !== undefined ? patch : null;
+}
+
 function TaskDetailsEditor({
   task,
   lists,
@@ -92,54 +115,73 @@ function TaskDetailsEditor({
     titleInputRef.current?.focus();
   }, []);
 
+  // Autosave: drafts are committed on blur and when the editor unmounts, which
+  // covers every close path (Done, Escape, Edit re-click, another task opened,
+  // task completed or moved). The unmount cleanup reads the latest values via a ref.
+  const latestRef = useRef({ task, titleDraft, notesDraft, onUpdateTask });
+  useLayoutEffect(() => {
+    latestRef.current = { task, titleDraft, notesDraft, onUpdateTask };
+  });
+  useEffect(() => {
+    return () => {
+      const latest = latestRef.current;
+      const patch = buildDraftPatch(latest.task, latest.titleDraft, latest.notesDraft);
+      if (patch) {
+        latest.onUpdateTask(latest.task.id, patch);
+      }
+    };
+  }, []);
+
   const today = todayCalendarDate();
   const tomorrow = addCalendarDays(today, 1);
 
   const commitDraft = () => {
-    const trimmedTitle = titleDraft.trim();
-    const patch: {
-      title?: string;
-      notes?: string;
-    } = {};
-
-    if (trimmedTitle && trimmedTitle !== task.title) {
-      patch.title = trimmedTitle;
-    }
-    if (notesDraft !== task.notes) {
-      patch.notes = notesDraft;
-    }
-
-    if (patch.title !== undefined || patch.notes !== undefined) {
+    const patch = buildDraftPatch(task, titleDraft, notesDraft);
+    if (patch) {
       onUpdateTask(task.id, patch);
     }
-    onClose();
+    if (!titleDraft.trim()) {
+      setTitleDraft(task.title);
+    }
   };
+
+  // Closing unmounts the editor, which autosaves the drafts (see above).
+  // Escape is handled with a native listener on the editor root so it works from
+  // any control inside it (title, notes, date, list select, buttons).
+  const editorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const editorElement = editorRef.current;
+    if (!editorElement) {
+      return;
+    }
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    editorElement.addEventListener("keydown", handleKeyDown);
+    return () => {
+      editorElement.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [onClose]);
 
   const handleTitleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Enter") {
-      event.preventDefault();
-      commitDraft();
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      onClose();
-    }
-  };
-
-  const handleNotesKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Escape") {
       event.preventDefault();
       onClose();
     }
   };
 
   return (
-    <div className="task-details-editor">
+    <div ref={editorRef} className="task-details-editor">
       <input
         ref={titleInputRef}
         type="text"
         className="details-title-input"
         value={titleDraft}
         onChange={(event) => setTitleDraft(event.target.value)}
+        onBlur={commitDraft}
         onKeyDown={handleTitleKeyDown}
         aria-label={`Edit title for "${task.title}"`}
       />
@@ -150,7 +192,7 @@ function TaskDetailsEditor({
           className="details-notes-input"
           value={notesDraft}
           onChange={(event) => setNotesDraft(event.target.value)}
-          onKeyDown={handleNotesKeyDown}
+          onBlur={commitDraft}
           placeholder="Add details"
           rows={2}
           aria-label="Task notes"
@@ -219,11 +261,8 @@ function TaskDetailsEditor({
       </div>
 
       <div className="details-actions">
-        <button type="button" className="cancel-button" onClick={onClose}>
-          Cancel
-        </button>
-        <button type="button" className="save-button" onClick={commitDraft}>
-          Save
+        <button type="button" className="save-button" onClick={onClose}>
+          Done
         </button>
       </div>
     </div>
