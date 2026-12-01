@@ -15,7 +15,7 @@
   - **Runtime Schema Validation & Automatic Migration (`src/domain/schema.ts`):** Untrusted storage payloads are validated with explicit type guards (zero unsafe `as` casts), and legacy v1 `gugleTascTasks` arrays are automatically migrated on load.
   - **Pluggable Async Persistence (`src/storage/TaskRepository.ts`):** `useWorkspace` coordinates async hydration, typed `StorageError` recovery banners, and cross-tab `storage` synchronization behind an IndexedDB-ready `TaskRepository` interface.
   - **Timezone-Safe Local Calendar Dates (`src/domain/calendarDate.ts`):** Due dates use local `YYYY-MM-DD` strings rather than UTC timestamps to prevent timezone off-by-one shifts. `CalendarDate` is a branded type: a plain `string` does not compile where one is expected, and values come from `isCalendarDate()` (type guard), `toCalendarDate(Date)` or the validating constructor `calendarDate("YYYY-MM-DD")`, which throws on impossible dates.
-  - **Shared Clock & Stable Render Inputs:** `useToday` (`src/hooks/useToday.ts`) is the single "today" source (one midnight timer shared by all subscribers, re-checked on `visibilitychange` and `focus`); `useMediaQuery` (`src/hooks/useMediaQuery.ts`) drives the mobile drawer; `stableListGroups` (`src/domain/stableListGroups.ts`) keeps the per-list task groups referentially stable between renders so unchanged lists do not re-render.
+  - **Shared Clock & Stable Render Inputs:** `useToday` (`src/hooks/useToday.ts`) is the single "today" source (one midnight timer shared by all subscribers, re-checked on `visibilitychange` and `focus`); `useMediaQuery` (`src/hooks/useMediaQuery.ts`) drives the mobile drawer; `stableListGroups` (`src/domain/stableListGroups.ts`) keeps unchanged per-list task groups referentially stable between renders, so memoized list components can skip them.
   - **Material Design 3 & Anti-FOUC Theming:** Native CSS custom properties in `src/styles/tokens.css` paired with an inline blocking `<head>` script in `index.html` and a hardened `useTheme` hook (`light` | `dark` | `system`).
 
 ### Component Hierarchy & Data Flow
@@ -148,7 +148,7 @@ export interface WorkspaceSnapshotV2 {
 #### Load Safety (`src/storage/LocalStorageTaskRepository.ts`, `src/hooks/useWorkspace.ts`)
 
 - **Unreadable payload:** the raw text is copied to a backup key before the fallback workspace is saved over it. If the backup cannot be written, the original is left untouched and persistence is disabled for the session.
-- **Newer schema version:** a payload written by a newer version of the app (e.g. after a deploy rollback) is never overwritten: the session starts empty, shows a warning and does not save.
+- **Newer schema version:** a payload written by a newer version of the app (e.g. after a deploy rollback) is never overwritten: the session starts from a fresh workspace (one default `My Tasks` list, no tasks), shows a warning and does not save (persistence is disabled).
 - **Failed load:** `load()` is attempted 3 times (initial try plus retries after 250 ms and 500 ms). If all fail, the stored data is left untouched, a warning is shown and persistence is disabled for the session.
 
 > **Known limitation: multi-tab editing.** Tabs stay in sync through `storage` events, but every save writes the whole workspace snapshot under a single key (last-writer-wins, no merge). If two tabs edit concurrently, the later write replaces the earlier one and a change can be lost. This is tracked in [#8](https://github.com/fabogit/showcase-google-tasks-clone/issues/8) (per-entity merge with tombstones).
