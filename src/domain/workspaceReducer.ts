@@ -1,11 +1,14 @@
 import type { CalendarDate } from "./calendarDate";
 import { normalizeTaskPositions } from "./schema";
-import type {
-  SortMode,
-  TaskEntity,
-  TaskListEntity,
-  WorkspaceSnapshotV2,
-  WorkspaceState,
+import {
+  MAX_LIST_TITLE_LENGTH,
+  MAX_TASK_NOTES_LENGTH,
+  MAX_TASK_TITLE_LENGTH,
+  type SortMode,
+  type TaskEntity,
+  type TaskListEntity,
+  type WorkspaceSnapshotV2,
+  type WorkspaceState,
 } from "./types";
 
 export type WorkspaceAction =
@@ -110,6 +113,15 @@ export type WorkspaceAction =
   | { readonly type: "UNDO" }
   | { readonly type: "DISMISS_UNDO" };
 
+/** Trims, then clamps to `maxLength`; an empty result means "invalid title". */
+function normalizeTitle(value: string, maxLength: number): string {
+  return value.trim().slice(0, maxLength).trimEnd();
+}
+
+function clampNotes(value: string): string {
+  return value.slice(0, MAX_TASK_NOTES_LENGTH);
+}
+
 export function createInitialWorkspaceState(snapshot: WorkspaceSnapshotV2): WorkspaceState {
   return {
     snapshot,
@@ -158,7 +170,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     }
 
     case "ADD_LIST": {
-      const title = action.title.trim();
+      const title = normalizeTitle(action.title, MAX_LIST_TITLE_LENGTH);
       if (!title || lists.some((list) => list.id === action.id)) {
         return state;
       }
@@ -175,7 +187,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     }
 
     case "RENAME_LIST": {
-      const title = action.title.trim();
+      const title = normalizeTitle(action.title, MAX_LIST_TITLE_LENGTH);
       if (!title) {
         return state;
       }
@@ -227,7 +239,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     }
 
     case "ADD_TASK": {
-      const title = action.title.trim();
+      const title = normalizeTitle(action.title, MAX_TASK_TITLE_LENGTH);
       if (!title) {
         return state;
       }
@@ -256,7 +268,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         listId: action.listId,
         parentId,
         title,
-        notes: action.notes ?? "",
+        notes: clampNotes(action.notes ?? ""),
         dueDate: action.dueDate ?? null,
         isCompleted: false,
         isStarred: action.isStarred ?? false,
@@ -278,14 +290,15 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
 
       let nextTitle = target.title;
       if (action.patch.title !== undefined) {
-        const trimmedTitle = action.patch.title.trim();
+        const trimmedTitle = normalizeTitle(action.patch.title, MAX_TASK_TITLE_LENGTH);
         if (!trimmedTitle) {
           return state;
         }
         nextTitle = trimmedTitle;
       }
 
-      const nextNotes = action.patch.notes !== undefined ? action.patch.notes : target.notes;
+      const nextNotes =
+        action.patch.notes !== undefined ? clampNotes(action.patch.notes) : target.notes;
       const nextDueDate =
         action.patch.dueDate !== undefined ? action.patch.dueDate : target.dueDate;
 

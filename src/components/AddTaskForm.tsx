@@ -1,4 +1,5 @@
 import { useState, type FormEvent, type ReactElement } from "react";
+import { MAX_TASK_TITLE_LENGTH } from "../domain/types";
 
 interface AddTaskFormProps {
   readonly onAddTask: (title: string) => void;
@@ -29,6 +30,7 @@ export default function AddTaskForm({
         type="text"
         placeholder={placeholder}
         value={title}
+        maxLength={MAX_TASK_TITLE_LENGTH}
         onChange={(event) => setTitle(event.target.value)}
         className="add-task-input"
         aria-label="New task text"

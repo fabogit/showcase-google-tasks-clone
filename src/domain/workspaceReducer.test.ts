@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { createEmptyWorkspace } from "./schema";
+import { MAX_LIST_TITLE_LENGTH, MAX_TASK_NOTES_LENGTH, MAX_TASK_TITLE_LENGTH } from "./types";
 import {
   createInitialWorkspaceState,
   workspaceReducer,
@@ -448,6 +449,63 @@ describe("workspaceReducer", () => {
       expect(subReordered.undoEntry).toBeNull();
       expect(subReordered.snapshot.lists.find((l) => l.id === "list-1")?.sortMode).toBe("title");
     });
+  });
+
+  it("clamps task titles, notes and list titles to the Google Tasks limits", () => {
+    const longTitle = "t".repeat(MAX_TASK_TITLE_LENGTH + 50);
+    const longNotes = "n".repeat(MAX_TASK_NOTES_LENGTH + 50);
+    const longListTitle = "l".repeat(MAX_LIST_TITLE_LENGTH + 50);
+
+    let state = applyActions([
+      { type: "ADD_LIST", id: "list-2", title: longListTitle, now: 10 },
+      {
+        type: "ADD_TASK",
+        id: "t1",
+        listId: "list-1",
+        title: longTitle,
+        notes: longNotes,
+        now: 11,
+      },
+      { type: "ADD_TASK", id: "t2", listId: "list-1", title: "Short", now: 12 },
+    ]);
+
+    const task = (id: string) => state.snapshot.tasks.find((t) => t.id === id);
+    expect(state.snapshot.lists[1].title).toHaveLength(MAX_LIST_TITLE_LENGTH);
+    expect(task("t1")?.title).toHaveLength(MAX_TASK_TITLE_LENGTH);
+    expect(task("t1")?.notes).toHaveLength(MAX_TASK_NOTES_LENGTH);
+
+    state = workspaceReducer(state, {
+      type: "UPDATE_TASK",
+      taskId: "t2",
+      patch: { title: longTitle, notes: longNotes },
+      now: 20,
+    });
+    expect(task("t2")?.title).toHaveLength(MAX_TASK_TITLE_LENGTH);
+    expect(task("t2")?.notes).toHaveLength(MAX_TASK_NOTES_LENGTH);
+
+    state = workspaceReducer(state, {
+      type: "RENAME_LIST",
+      listId: "list-1",
+      title: longListTitle,
+      now: 21,
+    });
+    expect(state.snapshot.lists[0].title).toHaveLength(MAX_LIST_TITLE_LENGTH);
+  });
+
+  it("keeps values exactly at the limit and never leaves trailing whitespace after clamping", () => {
+    const exact = "x".repeat(MAX_TASK_TITLE_LENGTH);
+    const padded = `${"y".repeat(MAX_TASK_TITLE_LENGTH - 1)} ${"z".repeat(10)}`;
+
+    const state = applyActions([
+      { type: "ADD_TASK", id: "a", listId: "list-1", title: exact, now: 10 },
+      { type: "ADD_TASK", id: "b", listId: "list-1", title: padded, now: 11 },
+    ]);
+
+    expect(state.snapshot.tasks.find((t) => t.id === "a")?.title).toBe(exact);
+    // The cut lands right after the space: it is trimmed away.
+    expect(state.snapshot.tasks.find((t) => t.id === "b")?.title).toBe(
+      "y".repeat(MAX_TASK_TITLE_LENGTH - 1),
+    );
   });
 
   it("reorder only bumps updatedAt on tasks whose position changed", () => {

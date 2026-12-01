@@ -7,7 +7,7 @@ import {
   type ReactElement,
 } from "react";
 import { selectActiveTaskCount, selectStarredTasks } from "../domain/selectors";
-import type { TaskEntity, TaskListEntity } from "../domain/types";
+import { MAX_LIST_TITLE_LENGTH, type TaskEntity, type TaskListEntity } from "../domain/types";
 import { EditIcon, ListIcon, PlusIcon, StarIcon, TrashIcon } from "./Icons";
 
 export type SidebarActiveView =
@@ -154,6 +154,7 @@ export function Sidebar({
                     type="text"
                     className="sidebar-inline-input"
                     value={renameTitle}
+                    maxLength={MAX_LIST_TITLE_LENGTH}
                     onChange={(event) => setRenameTitle(event.target.value)}
                     onKeyDown={handleRenameKeyDown}
                     aria-label="List name"
@@ -223,6 +224,7 @@ export function Sidebar({
                 className="sidebar-inline-input"
                 placeholder="Enter list name..."
                 value={newListTitle}
+                maxLength={MAX_LIST_TITLE_LENGTH}
                 onChange={(event) => setNewListTitle(event.target.value)}
                 onKeyDown={handleCreateKeyDown}
                 aria-label="New list name"

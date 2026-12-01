@@ -82,6 +82,23 @@ describe("App Google Tasks core workflows", () => {
     ).toBeInTheDocument();
   });
 
+  it("caps task, notes and list inputs at the Google Tasks limits", async () => {
+    const user = userEvent.setup();
+    render(<App repository={new LocalStorageTaskRepository()} />);
+    await screen.findByText("No tasks yet. Add one!");
+
+    expect(screen.getByLabelText("New task text")).toHaveAttribute("maxLength", "1024");
+
+    await user.type(screen.getByLabelText("New task text"), "Buy milk");
+    await user.click(screen.getByRole("button", { name: "Add Task" }));
+    await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+    expect(screen.getByLabelText('Edit title for "Buy milk"')).toHaveAttribute("maxLength", "1024");
+    expect(screen.getByLabelText("Task notes")).toHaveAttribute("maxLength", "8192");
+
+    await user.click(screen.getByRole("button", { name: "Create new list" }));
+    expect(screen.getByLabelText("New list name")).toHaveAttribute("maxLength", "1024");
+  });
+
   it("offers Undo for indent and outdent with distinct snackbar labels", async () => {
     const user = userEvent.setup();
     render(<App repository={new LocalStorageTaskRepository()} />);

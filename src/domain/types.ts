@@ -4,6 +4,11 @@ export const WORKSPACE_SCHEMA_VERSION = 2 as const;
 
 export const DEFAULT_LIST_TITLE = "My Tasks";
 
+/** Length limits aligned with the Google Tasks API (UTF-16 code units, like `maxLength`). */
+export const MAX_TASK_TITLE_LENGTH = 1024;
+export const MAX_TASK_NOTES_LENGTH = 8192;
+export const MAX_LIST_TITLE_LENGTH = 1024;
+
 export type SortMode = "manual" | "dueDate" | "title";
 
 export interface TaskListEntity {

@@ -25,7 +25,7 @@ import {
   type ReactElement,
 } from "react";
 import type { TaskTreeItem } from "../domain/selectors";
-import type { TaskEntity, TaskListEntity } from "../domain/types";
+import { MAX_TASK_TITLE_LENGTH, type TaskEntity, type TaskListEntity } from "../domain/types";
 import { GripVerticalIcon } from "./Icons";
 import TaskItem, { type TaskUpdatePatch } from "./TaskItem";
 
@@ -86,6 +86,7 @@ function AddSubtaskForm({ parentTitle, onSubmit, onCancel }: AddSubtaskFormProps
         ref={inputRef}
         type="text"
         value={title}
+        maxLength={MAX_TASK_TITLE_LENGTH}
         onChange={(event) => setTitle(event.target.value)}
         onKeyDown={handleKeyDown}
         placeholder="Add subtask..."

@@ -15,7 +15,12 @@ import {
   todayCalendarDate,
   type CalendarDate,
 } from "../domain/calendarDate";
-import type { TaskEntity, TaskListEntity } from "../domain/types";
+import {
+  MAX_TASK_NOTES_LENGTH,
+  MAX_TASK_TITLE_LENGTH,
+  type TaskEntity,
+  type TaskListEntity,
+} from "../domain/types";
 import {
   CalendarIcon,
   EditIcon,
@@ -192,6 +197,7 @@ function TaskDetailsEditor({
         type="text"
         className="details-title-input"
         value={titleDraft}
+        maxLength={MAX_TASK_TITLE_LENGTH}
         onChange={(event) => setTitleDraft(event.target.value)}
         onBlur={commitDraft}
         onKeyDown={handleTitleKeyDown}
@@ -203,6 +209,7 @@ function TaskDetailsEditor({
         <textarea
           className="details-notes-input"
           value={notesDraft}
+          maxLength={MAX_TASK_NOTES_LENGTH}
           onChange={(event) => setNotesDraft(event.target.value)}
           onBlur={commitDraft}
           placeholder="Add details"
