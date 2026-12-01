@@ -49,6 +49,39 @@ describe("App Google Tasks core workflows", () => {
     expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
   });
 
+  it("files tasks created from Starred into the last visited list and shows its badge", async () => {
+    const user = userEvent.setup();
+    render(<App repository={new LocalStorageTaskRepository()} />);
+    await screen.findByText("No tasks yet. Add one!");
+
+    await user.click(screen.getByRole("button", { name: "Create new list" }));
+    await user.type(screen.getByLabelText("New list name"), "Work{Enter}");
+    const nav = screen.getByRole("navigation", { name: "Task lists" });
+
+    // Visit My Tasks, then Work (the last visited list), then Starred.
+    await user.click(within(nav).getByRole("button", { name: /^My Tasks/ }));
+    await user.click(within(nav).getByRole("button", { name: /^Work/ }));
+    await user.click(within(nav).getByRole("button", { name: /Starred/ }));
+    await user.type(screen.getByLabelText("New task text"), "Urgent call");
+    await user.click(screen.getByRole("button", { name: "Add Task" }));
+
+    const row = screen.getByText("Urgent call").closest(".task-item") as HTMLElement;
+    expect(within(row).getByText("Work", { selector: ".task-list-badge" })).toBeInTheDocument();
+
+    await user.click(within(nav).getByRole("button", { name: /^Work/ }));
+    expect(screen.getByText("Urgent call")).toBeInTheDocument();
+
+    // Starred falls back to the first list once the last visited one is deleted.
+    await user.click(screen.getByRole("button", { name: 'Delete list "Work"' }));
+    await user.click(within(nav).getByRole("button", { name: /Starred/ }));
+    await user.type(screen.getByLabelText("New task text"), "After delete");
+    await user.click(screen.getByRole("button", { name: "Add Task" }));
+    const fallbackRow = screen.getByText("After delete").closest(".task-item") as HTMLElement;
+    expect(
+      within(fallbackRow).getByText("My Tasks", { selector: ".task-list-badge" }),
+    ).toBeInTheDocument();
+  });
+
   it("offers Undo for indent and outdent with distinct snackbar labels", async () => {
     const user = userEvent.setup();
     render(<App repository={new LocalStorageTaskRepository()} />);
