@@ -83,9 +83,12 @@ describe("TaskTreeList", () => {
   it("supports inline subtask creation with Enter and Escape", async () => {
     const user = userEvent.setup();
     const onAddSubtask = vi.fn<(parentId: string, title: string) => void>();
-    renderTree([{ task: makeTask({ id: "r1", title: "Plan trip" }), subtasks: [] }], {
-      onAddSubtask,
-    });
+    renderTree(
+      [{ task: makeTask({ id: "r1", title: "Plan trip" }), subtasks: [], totalSubtaskCount: 0 }],
+      {
+        onAddSubtask,
+      },
+    );
 
     await user.click(screen.getByRole("button", { name: 'Add subtask to "Plan trip"' }));
     const input = screen.getByLabelText("New subtask text");
@@ -111,10 +114,12 @@ describe("TaskTreeList", () => {
         {
           task: makeTask({ id: "r1", title: "Parent" }),
           subtasks: [makeTask({ id: "s1", parentId: "r1", title: "Child" })],
+          totalSubtaskCount: 1,
         },
         {
           task: makeTask({ id: "r2", title: "Second root", position: 1 }),
           subtasks: [],
+          totalSubtaskCount: 0,
         },
       ],
       { onIndentTask, onOutdentTask },
@@ -154,6 +159,35 @@ describe("TaskTreeList", () => {
     expect(onOutdentTask).toHaveBeenCalledTimes(2);
   });
 
+  it("hides Indent and ignores Ctrl+] for a task whose only subtasks are completed or filtered out", () => {
+    const onIndentTask = vi.fn<(taskId: string, targetParentId: string) => void>();
+
+    renderTree(
+      [
+        { task: makeTask({ id: "r1", title: "First" }), subtasks: [], totalSubtaskCount: 0 },
+        {
+          // `subtasks` lists visible active ones only: here the single subtask is completed.
+          task: makeTask({ id: "r2", title: "Has finished child", position: 1 }),
+          subtasks: [],
+          totalSubtaskCount: 1,
+        },
+      ],
+      { onIndentTask },
+    );
+
+    expect(
+      screen.queryByRole("button", { name: 'Make "Has finished child" a subtask' }),
+    ).not.toBeInTheDocument();
+
+    const row = screen.getByText("Has finished child").closest(".task-row");
+    expect(row).not.toBeNull();
+    if (row) {
+      fireEvent.keyDown(row, { key: "]", ctrlKey: true });
+      fireEvent.keyDown(row, { key: "]", metaKey: true });
+    }
+    expect(onIndentTask).not.toHaveBeenCalled();
+  });
+
   it("reorders root tasks via accessible keyboard drag-and-drop", async () => {
     const user = userEvent.setup();
     const onReorderTasks =
@@ -181,8 +215,16 @@ describe("TaskTreeList", () => {
 
     renderTree(
       [
-        { task: makeTask({ id: "r1", title: "Alpha", position: 0 }), subtasks: [] },
-        { task: makeTask({ id: "r2", title: "Beta", position: 1 }), subtasks: [] },
+        {
+          task: makeTask({ id: "r1", title: "Alpha", position: 0 }),
+          subtasks: [],
+          totalSubtaskCount: 0,
+        },
+        {
+          task: makeTask({ id: "r2", title: "Beta", position: 1 }),
+          subtasks: [],
+          totalSubtaskCount: 0,
+        },
       ],
       { onReorderTasks },
     );

@@ -247,7 +247,10 @@ function SortableRootGroup({
     transition,
   };
 
-  const canIndent = !item.task.isCompleted && previousRootId !== null && item.subtasks.length === 0;
+  // The reducer enforces a 1-level hierarchy, so a task with ANY subtask (visible,
+  // completed or hidden by search) cannot be indented.
+  const canIndent =
+    !item.task.isCompleted && previousRootId !== null && item.totalSubtaskCount === 0;
 
   return (
     <li
