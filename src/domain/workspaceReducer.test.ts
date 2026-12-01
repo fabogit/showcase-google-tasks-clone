@@ -342,6 +342,38 @@ describe("workspaceReducer", () => {
     expect(state.snapshot.tasks.find((t) => t.id === "c")?.parentId).toBeNull();
   });
 
+  it("reorder only bumps updatedAt on tasks whose position changed", () => {
+    // New root tasks are inserted on top: final order is c, b, a.
+    const seeded = applyActions([
+      { type: "ADD_TASK", id: "a", listId: "list-1", title: "A", now: 10 },
+      { type: "ADD_TASK", id: "b", listId: "list-1", title: "B", now: 11 },
+      { type: "ADD_TASK", id: "c", listId: "list-1", title: "C", now: 12 },
+      { type: "ADD_TASK", id: "other", listId: "list-1", parentId: "a", title: "Sub", now: 13 },
+    ]);
+    const positionOf = (state: typeof seeded, id: string) =>
+      state.snapshot.tasks.find((task) => task.id === id)?.position;
+    expect([positionOf(seeded, "c"), positionOf(seeded, "b"), positionOf(seeded, "a")]).toEqual([
+      0, 1, 2,
+    ]);
+
+    // Swap the last two roots: c stays first, b and a move.
+    const state = workspaceReducer(seeded, {
+      type: "REORDER_TASKS",
+      listId: "list-1",
+      parentId: null,
+      orderedTaskIds: ["c", "a", "b"],
+      now: 99,
+    });
+
+    const updatedAtById = new Map(state.snapshot.tasks.map((task) => [task.id, task.updatedAt]));
+    expect(updatedAtById.get("c")).toBe(12); // unmoved sibling untouched
+    expect(updatedAtById.get("a")).toBe(99);
+    expect(updatedAtById.get("b")).toBe(99);
+    expect(updatedAtById.get("other")).toBe(13); // different parent group untouched
+    expect(positionOf(state, "a")).toBe(1);
+    expect(positionOf(state, "b")).toBe(2);
+  });
+
   it("reorders tasks, resets sortMode to manual, updates metadata, and clears completed", () => {
     let state = applyActions([
       {

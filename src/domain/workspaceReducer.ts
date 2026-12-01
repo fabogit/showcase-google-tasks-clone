@@ -567,14 +567,20 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         const nextPosition =
           explicitOrder !== undefined ? explicitOrder : baseUnmatchedOffset + task.position;
 
-        return {
-          ...task,
-          position: nextPosition,
-          updatedAt: action.now,
-        };
+        return { ...task, position: nextPosition };
       });
 
-      const nextTasks = normalizeTaskPositions(reordered);
+      // Only siblings whose final position actually changed are touched: bumping
+      // `updatedAt` on unmoved tasks would reshuffle Starred and search ordering,
+      // which tie-break on it.
+      const previousById = new Map(tasks.map((task) => [task.id, task]));
+      const nextTasks = normalizeTaskPositions(reordered).map((task) => {
+        const previous = previousById.get(task.id);
+        const isSibling = task.listId === action.listId && task.parentId === action.parentId;
+        return isSibling && previous && previous.position !== task.position
+          ? { ...task, updatedAt: action.now }
+          : task;
+      });
       const nextLists =
         action.parentId === null && list.sortMode !== "manual"
           ? lists.map((item) =>
