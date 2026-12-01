@@ -64,16 +64,6 @@ function compareRootTasks(a: TaskEntity, b: TaskEntity, sortMode: SortMode): num
   }
 }
 
-export function selectActiveTaskCount(tasks: readonly TaskEntity[], listId: string): number {
-  let count = 0;
-  for (const task of tasks) {
-    if (task.listId === listId && !task.isCompleted) {
-      count += 1;
-    }
-  }
-  return count;
-}
-
 export interface SidebarCounts {
   /** Active (not completed) starred tasks. */
   readonly starred: number;
@@ -83,8 +73,7 @@ export interface SidebarCounts {
 
 /**
  * Computes the sidebar badges (starred + per-list active counts) in a single pass over `tasks`,
- * without sorting. Equivalent to `selectStarredTasks(tasks).length` and
- * `selectActiveTaskCount(tasks, listId)` for every list.
+ * without sorting. The starred count equals `selectStarredTasks(tasks).length`.
  */
 export function selectSidebarCounts(tasks: readonly TaskEntity[]): SidebarCounts {
   let starred = 0;
