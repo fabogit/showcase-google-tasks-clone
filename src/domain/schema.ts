@@ -366,21 +366,16 @@ export function migrateLegacyV1Tasks(
 }
 
 /**
- * Resolves a workspace snapshot from raw v2 and/or legacy v1 payloads.
+ * Fallback half of the load flow, for callers that already tried (and failed) to parse the v2
+ * payload: tries to migrate legacy v1 tasks, then falls back to a fresh workspace.
+ * `hasInvalidV2` tells whether a v2 payload was present but unusable (drives the warning text).
  */
-export function parseOrMigrateWorkspace(
-  input: { readonly v2Raw?: unknown; readonly legacyV1Raw?: unknown },
+export function recoverWorkspace(
+  input: { readonly hasInvalidV2: boolean; readonly legacyV1Raw?: unknown },
   options?: WorkspaceFactoryOptions,
 ): ResolvedWorkspace {
-  const hasV2 = input.v2Raw !== undefined;
+  const { hasInvalidV2 } = input;
   const hasV1 = input.legacyV1Raw !== undefined;
-
-  if (hasV2) {
-    const parsedV2 = parseWorkspaceSnapshotV2(input.v2Raw);
-    if (parsedV2) {
-      return { snapshot: parsedV2, source: "v2" };
-    }
-  }
 
   if (hasV1) {
     const migrated = migrateLegacyV1Tasks(input.legacyV1Raw, options);
@@ -388,7 +383,7 @@ export function parseOrMigrateWorkspace(
       return {
         snapshot: migrated,
         source: "migrated-v1",
-        ...(hasV2
+        ...(hasInvalidV2
           ? {
               warning: "Stored workspace v2 data was invalid and recovered from legacy v1 tasks.",
             }
@@ -397,7 +392,7 @@ export function parseOrMigrateWorkspace(
     }
   }
 
-  if (hasV2 || hasV1) {
+  if (hasInvalidV2 || hasV1) {
     return {
       snapshot: createEmptyWorkspace(options),
       source: "fresh",
@@ -410,4 +405,23 @@ export function parseOrMigrateWorkspace(
     snapshot: createEmptyWorkspace(options),
     source: "fresh",
   };
+}
+
+/**
+ * Resolves a workspace snapshot from raw v2 and/or legacy v1 payloads.
+ */
+export function parseOrMigrateWorkspace(
+  input: { readonly v2Raw?: unknown; readonly legacyV1Raw?: unknown },
+  options?: WorkspaceFactoryOptions,
+): ResolvedWorkspace {
+  const hasV2 = input.v2Raw !== undefined;
+
+  if (hasV2) {
+    const parsedV2 = parseWorkspaceSnapshotV2(input.v2Raw);
+    if (parsedV2) {
+      return { snapshot: parsedV2, source: "v2" };
+    }
+  }
+
+  return recoverWorkspace({ hasInvalidV2: hasV2, legacyV1Raw: input.legacyV1Raw }, options);
 }

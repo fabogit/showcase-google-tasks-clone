@@ -1,7 +1,7 @@
 import {
   createEmptyWorkspace,
   isNewerSchemaVersion,
-  parseOrMigrateWorkspace,
+  recoverWorkspace,
   parseWorkspaceSnapshotV2,
   type WorkspaceFactoryOptions,
 } from "../domain/schema";
@@ -137,7 +137,12 @@ export class LocalStorageTaskRepository implements TaskRepository {
 
     const legacyV1Raw = legacyText !== null ? safeParseJson(legacyText) : undefined;
 
-    const resolved = parseOrMigrateWorkspace({ v2Raw, legacyV1Raw }, this.factoryOptions);
+    // A readable v2 payload already returned above, so any v2 text left here is unusable and
+    // there is no point parsing it a second time.
+    const resolved = recoverWorkspace(
+      { hasInvalidV2: v2Text !== null, legacyV1Raw },
+      this.factoryOptions,
+    );
 
     if (v2Text !== null) {
       // The v2 payload is unusable and the fallback below would overwrite it on

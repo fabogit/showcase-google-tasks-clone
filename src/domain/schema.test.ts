@@ -5,6 +5,7 @@ import {
   normalizeTaskPositions,
   parseOrMigrateWorkspace,
   parseWorkspaceSnapshotV2,
+  recoverWorkspace,
 } from "./schema";
 import { WORKSPACE_SCHEMA_VERSION, type TaskEntity } from "./types";
 
@@ -258,6 +259,44 @@ describe("schema validation and migration", () => {
     );
     expect(corruptedBoth.source).toBe("fresh");
     expect(corruptedBoth.warning).toBeTruthy();
+  });
+
+  describe("recoverWorkspace", () => {
+    const options = { now: () => 1, createId: () => "l" };
+
+    it("starts fresh without a warning when nothing was stored", () => {
+      const result = recoverWorkspace({ hasInvalidV2: false }, options);
+      expect(result.source).toBe("fresh");
+      expect(result.warning).toBeUndefined();
+    });
+
+    it("migrates legacy v1 tasks silently when no v2 payload existed", () => {
+      const result = recoverWorkspace(
+        { hasInvalidV2: false, legacyV1Raw: [{ id: "1", text: "Legacy", isCompleted: false }] },
+        options,
+      );
+      expect(result.source).toBe("migrated-v1");
+      expect(result.warning).toBeUndefined();
+    });
+
+    it("warns when legacy v1 tasks replace an unusable v2 payload", () => {
+      const result = recoverWorkspace(
+        { hasInvalidV2: true, legacyV1Raw: [{ id: "1", text: "Legacy", isCompleted: false }] },
+        options,
+      );
+      expect(result.source).toBe("migrated-v1");
+      expect(result.warning).toMatch(/v2 data was invalid/);
+    });
+
+    it("falls back to a fresh workspace with a warning when nothing is recoverable", () => {
+      expect(recoverWorkspace({ hasInvalidV2: true }, options)).toMatchObject({
+        source: "fresh",
+        warning: expect.stringMatching(/corrupted/),
+      });
+      expect(
+        recoverWorkspace({ hasInvalidV2: false, legacyV1Raw: { notAnArray: true } }, options),
+      ).toMatchObject({ source: "fresh", warning: expect.stringMatching(/corrupted/) });
+    });
   });
 
   describe("active subtask under a completed parent", () => {
