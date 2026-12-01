@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { TaskEntity, TaskListEntity } from "../domain/types";
 import TaskItem, { type TaskUpdatePatch } from "./TaskItem";
@@ -173,5 +173,31 @@ describe("TaskItem details editor autosave", () => {
     expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Done" })).toBeInTheDocument();
+  });
+});
+
+describe("TaskItem date freshness", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("updates the due chip and editor presets when midnight passes", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 1, 23, 59, 30));
+    renderItem({ ...TASK, dueDate: "2026-12-01" });
+
+    const chip = () => document.querySelector(".due-chip");
+    expect(chip()).toHaveClass("due-chip--today");
+    expect(chip()).toHaveTextContent("Today");
+    expect(screen.getByRole("button", { name: "Today" })).toHaveClass("active");
+
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+
+    expect(chip()).toHaveClass("due-chip--overdue");
+    expect(chip()).toHaveTextContent("Yesterday");
+    // Presets now point at the new today: the stored due date is no longer "Today".
+    expect(screen.getByRole("button", { name: "Today" })).not.toHaveClass("active");
   });
 });

@@ -5,14 +5,19 @@ import {
   type FormEvent,
   type KeyboardEvent,
   type ReactElement,
+  type RefObject,
 } from "react";
 import { selectActiveTaskCount, selectStarredTasks } from "../domain/selectors";
 import { MAX_LIST_TITLE_LENGTH, type TaskEntity, type TaskListEntity } from "../domain/types";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import { EditIcon, ListIcon, PlusIcon, StarIcon, TrashIcon } from "./Icons";
 
 export type SidebarActiveView =
   | { readonly kind: "list"; readonly listId: string }
   | { readonly kind: "starred" };
+
+/** Must match the `@media (max-width: 840px)` drawer breakpoint in App.css. */
+const MOBILE_DRAWER_MEDIA_QUERY = "(max-width: 840px)";
 
 interface SidebarProps {
   readonly lists: readonly TaskListEntity[];
@@ -24,6 +29,8 @@ interface SidebarProps {
   readonly onRenameList: (listId: string, title: string) => void;
   readonly onDeleteList: (listId: string) => void;
   readonly onCloseMobile: () => void;
+  /** Element (the menu button) that receives focus when Escape closes the drawer. */
+  readonly returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 export function Sidebar({
@@ -36,7 +43,11 @@ export function Sidebar({
   onRenameList,
   onDeleteList,
   onCloseMobile,
+  returnFocusRef,
 }: SidebarProps): ReactElement {
+  const isMobile = useMediaQuery(MOBILE_DRAWER_MEDIA_QUERY);
+  const isDrawerOpen = isMobile && isOpen;
+  const asideRef = useRef<HTMLElement>(null);
   const [isCreatingList, setIsCreatingList] = useState(false);
   const [newListTitle, setNewListTitle] = useState("");
   const createInputRef = useRef<HTMLInputElement>(null);
@@ -57,6 +68,30 @@ export function Sidebar({
     }
   }, [renamingListId]);
 
+  // Drawer (mobile): move focus inside when it opens.
+  useEffect(() => {
+    if (isDrawerOpen) {
+      asideRef.current?.querySelector<HTMLElement>("button, input")?.focus();
+    }
+  }, [isDrawerOpen]);
+
+  // Drawer (mobile): Escape closes it and hands focus back to the menu button.
+  useEffect(() => {
+    if (!isDrawerOpen) {
+      return;
+    }
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        onCloseMobile();
+        returnFocusRef?.current?.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isDrawerOpen, onCloseMobile, returnFocusRef]);
+
   const starredCount = selectStarredTasks(tasks).length;
   const canDeleteList = lists.length > 1;
 
@@ -73,6 +108,7 @@ export function Sidebar({
 
   const handleCreateKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Escape") {
+      event.preventDefault();
       setNewListTitle("");
       setIsCreatingList(false);
     }
@@ -102,6 +138,7 @@ export function Sidebar({
 
   const handleRenameKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Escape") {
+      event.preventDefault();
       cancelRenaming();
     }
   };
@@ -117,7 +154,13 @@ export function Sidebar({
         />
       ) : null}
 
-      <aside className={`app-sidebar ${isOpen ? "open" : ""}`}>
+      {/* A closed mobile drawer is only translated off-screen: `inert` removes its
+          controls from the tab order and the accessibility tree. */}
+      <aside
+        ref={asideRef}
+        className={`app-sidebar ${isOpen ? "open" : ""}`}
+        inert={isMobile && !isOpen}
+      >
         <nav className="sidebar-nav" aria-label="Task lists">
           <button
             type="button"

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type ReactElement } from "react";
+import { useCallback, useMemo, useRef, useState, type ReactElement } from "react";
 import AddTaskForm from "./components/AddTaskForm";
 import { CompletedSection } from "./components/CompletedSection";
 import { Header } from "./components/Header";
@@ -37,6 +37,7 @@ function App({ repository }: AppProps): ReactElement {
   const [lastVisitedListId, setLastVisitedListId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
 
   const { lists, tasks } = state.snapshot;
@@ -256,7 +257,7 @@ function App({ repository }: AppProps): ReactElement {
 
   const renderMainContent = (): ReactElement => {
     if (isHydrating) {
-      return <p className="empty-state">Loading tasks...</p>;
+      return <p className="empty-state">Loading tasks…</p>;
     }
 
     if (isSearching) {
@@ -394,6 +395,7 @@ function App({ repository }: AppProps): ReactElement {
         onThemePreferenceChange={setThemePreference}
         isSidebarOpen={isSidebarOpen}
         onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}
+        menuButtonRef={menuButtonRef}
       />
 
       <div className="workspace-body">
@@ -407,6 +409,7 @@ function App({ repository }: AppProps): ReactElement {
           onRenameList={handleRenameList}
           onDeleteList={handleDeleteList}
           onCloseMobile={() => setIsSidebarOpen(false)}
+          returnFocusRef={menuButtonRef}
         />
 
         <main className="app-main">

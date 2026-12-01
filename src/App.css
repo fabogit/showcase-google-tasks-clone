@@ -982,6 +982,8 @@
     transform: translateX(-100%);
     transition: transform var(--md-transition-standard);
     overflow-y: auto;
+    /* Do not scroll the page behind the drawer once its own scroll hits an edge. */
+    overscroll-behavior: contain;
   }
 
   .app-sidebar.open {
