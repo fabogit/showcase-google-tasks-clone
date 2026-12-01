@@ -17,6 +17,21 @@ describe("createSeedSnapshot", () => {
     expect(parsed).toEqual(snapshot);
   });
 
+  it("never leaves an active subtask under a completed parent", () => {
+    const { tasks } = createSeedSnapshot();
+    const byId = new Map(tasks.map((task) => [task.id, task]));
+    const violations = tasks.filter(
+      (task) =>
+        task.parentId !== null &&
+        !task.isCompleted &&
+        byId.get(task.parentId)?.isCompleted === true,
+    );
+    expect(violations).toEqual([]);
+    expect(
+      tasks.filter((task) => task.parentId !== null && task.isCompleted).length,
+    ).toBeGreaterThan(0);
+  });
+
   it("covers the requested shape: tasks, lists, subtasks, due dates, stars, completed", () => {
     const { tasks, lists } = createSeedSnapshot();
     expect(tasks).toHaveLength(1000);

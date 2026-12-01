@@ -86,6 +86,7 @@ export function createSeedSnapshot(options: SeedOptions = {}): WorkspaceSnapshot
   }
 
   const tasks: TaskEntity[] = [];
+  const tasksById = new Map<string, TaskEntity>();
   const rootIdsByList = new Map<string, string[]>();
   const positionByGroup = new Map<string, number>();
 
@@ -111,11 +112,19 @@ export function createSeedSnapshot(options: SeedOptions = {}): WorkspaceSnapshot
       dueDate = toCalendarDate(new Date(2026, 10, 15 + Math.floor(random() * 90) - 45));
     }
 
-    const isCompleted = random() < COMPLETED_RATIO;
+    // Always draw, so the RNG sequence (and every other field) is independent of the override below.
+    const drawnCompleted = random() < COMPLETED_RATIO;
     const createdAt = BASE_TIMESTAMP + index * 1000;
     const updatedAt = createdAt + Math.floor(random() * 500);
 
-    tasks.push({
+    // Domain invariant: an active subtask never sits under a completed parent (loading such a
+    // snapshot reopens the parent). Cascade the parent's completion instead.
+    const parent = parentId === null ? undefined : tasksById.get(parentId);
+    const cascadeClosed = parent?.isCompleted === true;
+    const isCompleted = drawnCompleted || cascadeClosed;
+    const completedAt = cascadeClosed ? parent.completedAt : isCompleted ? updatedAt : null;
+
+    const task: TaskEntity = {
       id,
       listId: list.id,
       parentId,
@@ -127,8 +136,10 @@ export function createSeedSnapshot(options: SeedOptions = {}): WorkspaceSnapshot
       position,
       createdAt,
       updatedAt,
-      completedAt: isCompleted ? updatedAt : null,
-    });
+      completedAt,
+    };
+    tasks.push(task);
+    tasksById.set(id, task);
   }
 
   return {
