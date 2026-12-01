@@ -23,6 +23,12 @@ export interface UseWorkspaceResult {
   readonly dismissStorageWarning: () => void;
 }
 
+/** Delays before each retry of a failed `load()` (1 initial attempt + 3 retries). */
+const LOAD_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000];
+
+const LOAD_FAILED_WARNING =
+  "Failed to load saved tasks. Your stored data is left untouched, and changes in this session will not be saved.";
+
 function formatStorageSaveError(error: unknown): string {
   if (error instanceof StorageError) {
     switch (error.code) {
@@ -61,29 +67,45 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
 
   useEffect(() => {
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
-    void activeRepository
-      .load()
-      .then((result) => {
-        if (cancelled) {
-          return;
-        }
-        skipNextSaveSnapshotRef.current = result.snapshot;
-        dispatch({ type: "HYDRATE", snapshot: result.snapshot });
-        setStorageWarning(result.warning ?? null);
-        setPersistence(result.persistence ?? "enabled");
-        setHydratedRepository(activeRepository);
-      })
-      .catch(() => {
-        if (cancelled) {
-          return;
-        }
-        setStorageWarning("Failed to load saved tasks. Running with a fresh workspace.");
-        setHydratedRepository(activeRepository);
-      });
+    const attemptLoad = (retryIndex: number) => {
+      activeRepository
+        .load()
+        .then((result) => {
+          if (cancelled) {
+            return;
+          }
+          skipNextSaveSnapshotRef.current = result.snapshot;
+          dispatch({ type: "HYDRATE", snapshot: result.snapshot });
+          setStorageWarning(result.warning ?? null);
+          setPersistence(result.persistence ?? "enabled");
+          setHydratedRepository(activeRepository);
+        })
+        .catch(() => {
+          if (cancelled) {
+            return;
+          }
+          if (retryIndex < LOAD_RETRY_DELAYS_MS.length) {
+            retryTimer = setTimeout(
+              () => attemptLoad(retryIndex + 1),
+              LOAD_RETRY_DELAYS_MS[retryIndex],
+            );
+            return;
+          }
+          // Saving the random initial workspace now would overwrite data we
+          // merely failed to read: run session-only instead.
+          setStorageWarning(LOAD_FAILED_WARNING);
+          setPersistence("disabled");
+          setHydratedRepository(activeRepository);
+        });
+    };
+
+    attemptLoad(0);
 
     return () => {
       cancelled = true;
+      clearTimeout(retryTimer);
     };
   }, [activeRepository]);
 
