@@ -1,4 +1,4 @@
-import { compareCalendarDates } from "./calendarDate";
+import { compareNullableDueDates } from "./calendarDate";
 import type { SortMode, TaskEntity, TaskListEntity } from "./types";
 
 export interface TaskTreeItem {
@@ -51,14 +51,8 @@ function compareRootTasks(a: TaskEntity, b: TaskEntity, sortMode: SortMode): num
       return a.position - b.position;
 
     case "dueDate": {
-      if (a.dueDate && b.dueDate) {
-        const cmp = compareCalendarDates(a.dueDate, b.dueDate);
-        if (cmp !== 0) return cmp;
-      } else if (a.dueDate && !b.dueDate) {
-        return -1;
-      } else if (!a.dueDate && b.dueDate) {
-        return 1;
-      }
+      const cmp = compareNullableDueDates(a.dueDate, b.dueDate);
+      if (cmp !== 0) return cmp;
       return a.position - b.position;
     }
 
@@ -112,14 +106,8 @@ export function selectStarredTasks(tasks: readonly TaskEntity[]): TaskEntity[] {
     .filter((task) => !task.isCompleted && task.isStarred)
     .slice()
     .sort((a, b) => {
-      if (a.dueDate && b.dueDate) {
-        const cmp = compareCalendarDates(a.dueDate, b.dueDate);
-        if (cmp !== 0) return cmp;
-      } else if (a.dueDate && !b.dueDate) {
-        return -1;
-      } else if (!a.dueDate && b.dueDate) {
-        return 1;
-      }
+      const cmp = compareNullableDueDates(a.dueDate, b.dueDate);
+      if (cmp !== 0) return cmp;
       return b.updatedAt - a.updatedAt;
     });
 }

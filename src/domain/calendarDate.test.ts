@@ -3,6 +3,7 @@ import {
   addCalendarDays,
   classifyDueDate,
   compareCalendarDates,
+  compareNullableDueDates,
   formatDueDateLabel,
   isCalendarDate,
   toCalendarDate,
@@ -40,6 +41,15 @@ describe("calendarDate", () => {
     expect(compareCalendarDates("2026-11-25", "2026-11-26")).toBe(-1);
     expect(compareCalendarDates("2026-11-26", "2026-11-26")).toBe(0);
     expect(compareCalendarDates("2026-11-27", "2026-11-26")).toBe(1);
+  });
+
+  it("orders optional due dates ascending with undated entries last", () => {
+    expect(compareNullableDueDates("2026-11-25", "2026-11-26")).toBe(-1);
+    expect(compareNullableDueDates("2026-11-27", "2026-11-26")).toBe(1);
+    expect(compareNullableDueDates("2026-11-26", "2026-11-26")).toBe(0);
+    expect(compareNullableDueDates("2026-11-26", null)).toBe(-1);
+    expect(compareNullableDueDates(null, "2026-11-26")).toBe(1);
+    expect(compareNullableDueDates(null, null)).toBe(0);
   });
 
   it("classifies overdue, today, tomorrow, and upcoming due dates", () => {
