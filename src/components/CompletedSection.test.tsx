@@ -50,4 +50,17 @@ describe("CompletedSection", () => {
 
     expect(screen.getByText("Yesterday", { selector: ".completed-due-label" })).toBeInTheDocument();
   });
+
+  it("only references the list through aria-controls while it exists", () => {
+    renderSection([{ task: TASK, subtasks: [], activeParentTitle: null }]);
+    const toggle = screen.getByRole("button", { name: "Completed (1)" });
+
+    expect(toggle).not.toHaveAttribute("aria-controls");
+    expect(document.getElementById("completed-tasks-list")).toBeNull();
+
+    fireEvent.click(toggle);
+
+    expect(toggle).toHaveAttribute("aria-controls", "completed-tasks-list");
+    expect(document.getElementById("completed-tasks-list")).not.toBeNull();
+  });
 });

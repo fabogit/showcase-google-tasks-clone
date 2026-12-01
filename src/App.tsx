@@ -257,7 +257,7 @@ function App({ repository }: AppProps): ReactElement {
 
   const renderMainContent = (): ReactElement => {
     if (isHydrating) {
-      return <p className="empty-state">Loading tasks...</p>;
+      return <p className="empty-state">Loading tasks…</p>;
     }
 
     if (isSearching) {

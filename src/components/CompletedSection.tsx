@@ -80,7 +80,7 @@ export function CompletedSection({
           type="button"
           className="completed-toggle-button"
           aria-expanded={isOpen}
-          aria-controls="completed-tasks-list"
+          aria-controls={isOpen ? "completed-tasks-list" : undefined}
           onClick={() => setIsOpen((prev) => !prev)}
         >
           {isOpen ? <ChevronDownIcon /> : <ChevronRightIcon />}
