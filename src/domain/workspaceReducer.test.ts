@@ -943,4 +943,255 @@ describe("workspaceReducer", () => {
       expect(workspaceReducer(moved, { type: "UNDO" }).snapshot).toBe(initial.snapshot);
     });
   });
+
+  describe("no-op guards", () => {
+    // list-1: r1 (with subtask s1), r2, c1 (completed). list-2: x1. A pending undo exists too, so
+    // a guard that wrongly rebuilt the state would also visibly drop it.
+    const seeded = () =>
+      applyActions([
+        { type: "ADD_LIST", id: "list-2", title: "Work", now: 1 },
+        { type: "ADD_TASK", id: "r1", listId: "list-1", title: "Root one", now: 2 },
+        { type: "ADD_TASK", id: "r2", listId: "list-1", title: "Root two", now: 3 },
+        { type: "ADD_TASK", id: "s1", listId: "list-1", parentId: "r1", title: "Sub", now: 4 },
+        { type: "ADD_TASK", id: "c1", listId: "list-1", title: "Done", now: 5 },
+        { type: "ADD_TASK", id: "x1", listId: "list-2", title: "Elsewhere", now: 6 },
+        { type: "TOGGLE_TASK_COMPLETED", taskId: "c1", now: 7, undoId: "u-seed" },
+      ]);
+
+    const cases: ReadonlyArray<readonly [string, WorkspaceAction]> = [
+      ["ADD_LIST with a blank title", { type: "ADD_LIST", id: "l3", title: "   ", now: 10 }],
+      ["ADD_LIST with an existing id", { type: "ADD_LIST", id: "list-2", title: "Dup", now: 10 }],
+      [
+        "RENAME_LIST on an unknown list",
+        { type: "RENAME_LIST", listId: "ghost", title: "X", now: 10 },
+      ],
+      [
+        "RENAME_LIST to a blank title",
+        { type: "RENAME_LIST", listId: "list-2", title: "  ", now: 10 },
+      ],
+      [
+        "RENAME_LIST to the current title",
+        { type: "RENAME_LIST", listId: "list-2", title: " Work ", now: 10 },
+      ],
+      [
+        "DELETE_LIST on an unknown list",
+        { type: "DELETE_LIST", listId: "ghost", now: 10, undoId: "u" },
+      ],
+      [
+        "SET_LIST_SORT_MODE on an unknown list",
+        { type: "SET_LIST_SORT_MODE", listId: "ghost", sortMode: "title", now: 10 },
+      ],
+      [
+        "SET_LIST_SORT_MODE to the current mode",
+        { type: "SET_LIST_SORT_MODE", listId: "list-2", sortMode: "manual", now: 10 },
+      ],
+      [
+        "ADD_TASK with a blank title",
+        { type: "ADD_TASK", id: "n", listId: "list-1", title: " ", now: 10 },
+      ],
+      [
+        "ADD_TASK in an unknown list",
+        { type: "ADD_TASK", id: "n", listId: "ghost", title: "T", now: 10 },
+      ],
+      [
+        "ADD_TASK with an existing id",
+        { type: "ADD_TASK", id: "r1", listId: "list-1", title: "T", now: 10 },
+      ],
+      [
+        "ADD_TASK under a missing parent",
+        { type: "ADD_TASK", id: "n", listId: "list-1", parentId: "ghost", title: "T", now: 10 },
+      ],
+      [
+        "ADD_TASK under a parent in another list",
+        { type: "ADD_TASK", id: "n", listId: "list-1", parentId: "x1", title: "T", now: 10 },
+      ],
+      [
+        "ADD_TASK under a subtask (depth 2)",
+        { type: "ADD_TASK", id: "n", listId: "list-1", parentId: "s1", title: "T", now: 10 },
+      ],
+      [
+        "ADD_TASK under a completed parent",
+        { type: "ADD_TASK", id: "n", listId: "list-1", parentId: "c1", title: "T", now: 10 },
+      ],
+      [
+        "UPDATE_TASK on an unknown task",
+        { type: "UPDATE_TASK", taskId: "ghost", patch: { title: "X" }, now: 10 },
+      ],
+      [
+        "UPDATE_TASK with a blank title",
+        { type: "UPDATE_TASK", taskId: "r1", patch: { title: "   " }, now: 10 },
+      ],
+      [
+        "UPDATE_TASK that changes nothing",
+        { type: "UPDATE_TASK", taskId: "r1", patch: { title: "Root one", notes: "" }, now: 10 },
+      ],
+      [
+        "TOGGLE_TASK_COMPLETED on an unknown task",
+        { type: "TOGGLE_TASK_COMPLETED", taskId: "ghost", now: 10, undoId: "u" },
+      ],
+      [
+        "TOGGLE_TASK_STARRED on an unknown task",
+        { type: "TOGGLE_TASK_STARRED", taskId: "ghost", now: 10 },
+      ],
+      [
+        "DELETE_TASK on an unknown task",
+        { type: "DELETE_TASK", taskId: "ghost", now: 10, undoId: "u" },
+      ],
+      [
+        "CLEAR_COMPLETED_TASKS on an unknown list",
+        { type: "CLEAR_COMPLETED_TASKS", listId: "ghost", now: 10, undoId: "u" },
+      ],
+      [
+        "CLEAR_COMPLETED_TASKS on a list with nothing completed",
+        { type: "CLEAR_COMPLETED_TASKS", listId: "list-2", now: 10, undoId: "u" },
+      ],
+      [
+        "MOVE_TASK_TO_LIST for an unknown task",
+        {
+          type: "MOVE_TASK_TO_LIST",
+          taskId: "ghost",
+          targetListId: "list-2",
+          now: 10,
+          undoId: "u",
+        },
+      ],
+      [
+        "MOVE_TASK_TO_LIST into the task's own list",
+        { type: "MOVE_TASK_TO_LIST", taskId: "r1", targetListId: "list-1", now: 10, undoId: "u" },
+      ],
+      [
+        "MOVE_TASK_TO_LIST into an unknown list",
+        { type: "MOVE_TASK_TO_LIST", taskId: "r1", targetListId: "ghost", now: 10, undoId: "u" },
+      ],
+      [
+        "INDENT_TASK for an unknown task",
+        { type: "INDENT_TASK", taskId: "ghost", targetParentId: "r2", now: 10, undoId: "u" },
+      ],
+      [
+        "INDENT_TASK under an unknown parent",
+        { type: "INDENT_TASK", taskId: "r2", targetParentId: "ghost", now: 10, undoId: "u" },
+      ],
+      [
+        "INDENT_TASK under itself",
+        { type: "INDENT_TASK", taskId: "r2", targetParentId: "r2", now: 10, undoId: "u" },
+      ],
+      [
+        "INDENT_TASK across lists",
+        { type: "INDENT_TASK", taskId: "r2", targetParentId: "x1", now: 10, undoId: "u" },
+      ],
+      [
+        "INDENT_TASK on a task that is already a subtask",
+        { type: "INDENT_TASK", taskId: "s1", targetParentId: "r2", now: 10, undoId: "u" },
+      ],
+      [
+        "INDENT_TASK under a subtask",
+        { type: "INDENT_TASK", taskId: "r2", targetParentId: "s1", now: 10, undoId: "u" },
+      ],
+      [
+        "INDENT_TASK under a completed parent",
+        { type: "INDENT_TASK", taskId: "r2", targetParentId: "c1", now: 10, undoId: "u" },
+      ],
+      [
+        "INDENT_TASK of a task that has subtasks",
+        { type: "INDENT_TASK", taskId: "r1", targetParentId: "r2", now: 10, undoId: "u" },
+      ],
+      [
+        "OUTDENT_TASK for an unknown task",
+        { type: "OUTDENT_TASK", taskId: "ghost", now: 10, undoId: "u" },
+      ],
+      ["OUTDENT_TASK on a root task", { type: "OUTDENT_TASK", taskId: "r1", now: 10, undoId: "u" }],
+      [
+        "REORDER_TASKS in an unknown list",
+        {
+          type: "REORDER_TASKS",
+          listId: "ghost",
+          parentId: null,
+          orderedTaskIds: ["r1"],
+          now: 10,
+          undoId: "u",
+        },
+      ],
+    ];
+
+    it.each(cases)("%s returns the very same state", (_label, action) => {
+      const state = seeded();
+      expect(state.undoEntry).not.toBeNull();
+
+      expect(workspaceReducer(state, action)).toBe(state);
+    });
+
+    it("UNDO and DISMISS_UNDO without a pending undo return the same state", () => {
+      const state = createInitialWorkspaceState(
+        createEmptyWorkspace({ now: () => 1, createId: () => "list-1" }),
+      );
+
+      expect(workspaceReducer(state, { type: "UNDO" })).toBe(state);
+      expect(workspaceReducer(state, { type: "DISMISS_UNDO" })).toBe(state);
+    });
+
+    it("DISMISS_UNDO drops the pending undo but keeps the snapshot", () => {
+      const state = seeded();
+
+      const dismissed = workspaceReducer(state, { type: "DISMISS_UNDO" });
+
+      expect(dismissed.undoEntry).toBeNull();
+      expect(dismissed.snapshot).toBe(state.snapshot);
+    });
+  });
+
+  describe("defensive input handling", () => {
+    const threeRoots = () =>
+      applyActions([
+        { type: "ADD_TASK", id: "a", listId: "list-1", title: "A", now: 1 },
+        { type: "ADD_TASK", id: "b", listId: "list-1", title: "B", now: 2 },
+        { type: "ADD_TASK", id: "c", listId: "list-1", title: "C", now: 3 },
+      ]);
+    // Newest first: c, b, a.
+
+    it("REORDER_TASKS honours the first occurrence of a duplicated id", () => {
+      const state = threeRoots();
+
+      const reordered = workspaceReducer(state, {
+        type: "REORDER_TASKS",
+        listId: "list-1",
+        parentId: null,
+        orderedTaskIds: ["a", "c", "a", "b"],
+        now: 10,
+        undoId: "u",
+      });
+
+      const order = [...reordered.snapshot.tasks]
+        .sort((x, y) => x.position - y.position)
+        .map((task) => task.id);
+      expect(order).toEqual(["a", "c", "b"]);
+    });
+
+    it("OUTDENT_TASK promotes a subtask whose parent no longer exists without moving it", () => {
+      const base = applyActions([
+        { type: "ADD_TASK", id: "p", listId: "list-1", title: "P", now: 1 },
+        { type: "ADD_TASK", id: "s", listId: "list-1", parentId: "p", title: "S", now: 2 },
+        { type: "ADD_TASK", id: "z", listId: "list-1", title: "Z", now: 3 },
+      ]);
+      // Hand-built: the reducer accepts any state, and a parent can vanish from a hydrated one.
+      const orphaned = {
+        ...base,
+        snapshot: {
+          ...base.snapshot,
+          tasks: base.snapshot.tasks.filter((task) => task.id !== "p"),
+        },
+      };
+
+      const next = workspaceReducer(orphaned, {
+        type: "OUTDENT_TASK",
+        taskId: "s",
+        now: 10,
+        undoId: "u",
+      });
+
+      const promoted = next.snapshot.tasks.find((task) => task.id === "s");
+      expect(promoted?.parentId).toBeNull();
+      expect(next.undoEntry?.label).toBe("Moved to top level");
+      expect(new Set(next.snapshot.tasks.map((task) => task.position)).size).toBe(2);
+    });
+  });
 });
