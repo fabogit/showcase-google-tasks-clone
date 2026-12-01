@@ -115,20 +115,32 @@ function TaskDetailsEditor({
     titleInputRef.current?.focus();
   }, []);
 
-  // Autosave: drafts are committed on blur and when the editor unmounts, which
-  // covers every close path (Done, Escape, Edit re-click, another task opened,
-  // task completed or moved). The unmount cleanup reads the latest values via a ref.
+  // Autosave: drafts are committed on blur, when the editor unmounts (which covers
+  // every close path: Done, Escape, Edit re-click, another task opened, task
+  // completed or moved) and when the page gets hidden (tab close, app switch on
+  // mobile). Cleanups and listeners read the latest values via a ref.
   const latestRef = useRef({ task, titleDraft, notesDraft, onUpdateTask });
   useLayoutEffect(() => {
     latestRef.current = { task, titleDraft, notesDraft, onUpdateTask };
   });
   useEffect(() => {
-    return () => {
+    const flushDraft = () => {
       const latest = latestRef.current;
       const patch = buildDraftPatch(latest.task, latest.titleDraft, latest.notesDraft);
       if (patch) {
         latest.onUpdateTask(latest.task.id, patch);
       }
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushDraft();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      flushDraft();
     };
   }, []);
 

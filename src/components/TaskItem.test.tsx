@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { TaskEntity, TaskListEntity } from "../domain/types";
 import TaskItem, { type TaskUpdatePatch } from "./TaskItem";
 
@@ -83,6 +83,56 @@ describe("TaskItem details editor autosave", () => {
 
     expect(onUpdateTask).toHaveBeenCalledTimes(1);
     expect(onUpdateTask).toHaveBeenCalledWith("t1", { title: "Buy oat milk" });
+  });
+
+  describe("page visibility", () => {
+    const setVisibility = (state: DocumentVisibilityState) => {
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue(state);
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("flushes pending drafts when the page becomes hidden, without closing the editor", () => {
+      const { onUpdateTask } = renderItem();
+
+      fireEvent.change(screen.getByLabelText('Edit title for "Buy milk"'), {
+        target: { value: "Buy oat milk" },
+      });
+      fireEvent.change(screen.getByLabelText("Task notes"), { target: { value: "Unsweetened" } });
+      setVisibility("hidden");
+
+      expect(onUpdateTask).toHaveBeenCalledTimes(1);
+      expect(onUpdateTask).toHaveBeenCalledWith("t1", {
+        title: "Buy oat milk",
+        notes: "Unsweetened",
+      });
+      expect(screen.getByLabelText("Task notes")).toBeInTheDocument();
+    });
+
+    it("does not flush when the page becomes visible or nothing changed", () => {
+      const { onUpdateTask } = renderItem();
+
+      setVisibility("hidden");
+      expect(onUpdateTask).not.toHaveBeenCalled();
+
+      fireEvent.change(screen.getByLabelText("Task notes"), { target: { value: "Draft" } });
+      setVisibility("visible");
+      expect(onUpdateTask).not.toHaveBeenCalled();
+    });
+
+    it("stops listening once the editor is closed", () => {
+      const { onUpdateTask, rerenderWith } = renderItem();
+
+      fireEvent.change(screen.getByLabelText("Task notes"), { target: { value: "Draft" } });
+      rerenderWith(TASK, false);
+      expect(onUpdateTask).toHaveBeenCalledTimes(1); // the unmount commit
+
+      setVisibility("hidden");
+      expect(onUpdateTask).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("keeps the previous title when the draft is empty", () => {
