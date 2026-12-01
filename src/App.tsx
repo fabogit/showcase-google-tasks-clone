@@ -9,11 +9,8 @@ import TaskList from "./components/TaskList";
 import { TaskTreeList } from "./components/TaskTreeList";
 import { UndoSnackbar } from "./components/UndoSnackbar";
 import { isSortMode } from "./domain/schema";
-import {
-  selectGlobalSearchResults,
-  selectListTaskGroups,
-  selectStarredTasks,
-} from "./domain/selectors";
+import { selectGlobalSearchResults, selectStarredTasks } from "./domain/selectors";
+import { createStableListGroupsSelector } from "./domain/stableListGroups";
 import type { SortMode } from "./domain/types";
 import { useTheme } from "./hooks/useTheme";
 import { useWorkspace } from "./hooks/useWorkspace";
@@ -78,7 +75,12 @@ function App({ repository }: AppProps): ReactElement {
     [activeView.kind, tasks],
   );
 
-  const listGroups = useMemo(() => selectListTaskGroups(tasks, activeList), [activeList, tasks]);
+  // Keeps the previous result so unchanged items keep their identity and memoized children skip.
+  const [selectListGroups] = useState(createStableListGroupsSelector);
+  const listGroups = useMemo(
+    () => selectListGroups(tasks, activeList),
+    [activeList, selectListGroups, tasks],
+  );
 
   const handleSelectView = (view: ActiveView) => {
     setSelectedView(view);
