@@ -1,4 +1,5 @@
 import { createId as defaultCreateId } from "../utils/id";
+import { isRecord } from "../utils/isRecord";
 import { isCalendarDate } from "./calendarDate";
 import {
   DEFAULT_LIST_TITLE,
@@ -20,10 +21,6 @@ export interface ResolvedWorkspace {
   readonly snapshot: WorkspaceSnapshotV2;
   readonly source: WorkspaceLoadSource;
   readonly warning?: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isFiniteNumber(value: unknown): value is number {

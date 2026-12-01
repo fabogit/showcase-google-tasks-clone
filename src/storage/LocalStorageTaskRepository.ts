@@ -6,6 +6,7 @@ import {
   type WorkspaceFactoryOptions,
 } from "../domain/schema";
 import type { WorkspaceSnapshotV2 } from "../domain/types";
+import { isRecord } from "../utils/isRecord";
 import { StorageError, type LoadWorkspaceResult, type TaskRepository } from "./TaskRepository";
 
 export const WORKSPACE_V2_STORAGE_KEY = "googleTasksClone.workspace.v2";
@@ -19,10 +20,6 @@ export interface LocalStorageTaskRepositoryOptions {
   readonly eventTarget?: Pick<Window, "addEventListener" | "removeEventListener"> | null;
   readonly now?: () => number;
   readonly createId?: () => string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }
 
 function getDefaultStorage(): Storage | null {
