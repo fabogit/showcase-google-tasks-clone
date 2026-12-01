@@ -5,13 +5,19 @@ import type { WorkspaceSnapshotV2 } from "../domain/types";
 import {
   StorageError,
   type LoadWorkspaceResult,
+  type SaveResult,
   type StorageErrorCode,
   type TaskRepository,
 } from "../storage/TaskRepository";
 import { useWorkspace } from "./useWorkspace";
 
+/** A save that found nothing to merge: the store now holds exactly what was sent. */
+function saved(snapshot: WorkspaceSnapshotV2): Promise<SaveResult> {
+  return Promise.resolve({ snapshot, notices: [] });
+}
+
 function createMockRepository(load: () => Promise<LoadWorkspaceResult>) {
-  const save = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<void>>(() => Promise.resolve());
+  const save = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<SaveResult>>(saved);
   const loadMock = vi.fn<() => Promise<LoadWorkspaceResult>>(load);
   const repository: TaskRepository = {
     load: loadMock,
@@ -179,9 +185,9 @@ describe("useWorkspace load retry", () => {
 
 describe("useWorkspace cross-tab sync", () => {
   function createSubscribableRepository() {
-    let emit: ((snapshot: WorkspaceSnapshotV2) => void) | undefined;
+    let emit: ((snapshot: WorkspaceSnapshotV2, base: WorkspaceSnapshotV2) => void) | undefined;
     const unsubscribe = vi.fn<() => void>();
-    const save = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<void>>(() => Promise.resolve());
+    const save = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<SaveResult>>(saved);
     const repository: TaskRepository = {
       load: () => Promise.resolve({ snapshot: freshSnapshot(), source: "v2" }),
       save,
@@ -194,7 +200,8 @@ describe("useWorkspace cross-tab sync", () => {
       repository,
       save,
       unsubscribe,
-      emit: (snapshot: WorkspaceSnapshotV2) => emit?.(snapshot),
+      emit: (snapshot: WorkspaceSnapshotV2, base: WorkspaceSnapshotV2 = freshSnapshot()) =>
+        emit?.(snapshot, base),
     };
   }
 
@@ -396,9 +403,9 @@ describe("useWorkspace remote deletion of a task being edited", () => {
 
   async function setup(
     initial: LoadWorkspaceResult = { snapshot: withTask, source: "v2" },
-    save: TaskRepository["save"] = () => Promise.resolve(),
+    save: TaskRepository["save"] = saved,
   ) {
-    let emit: ((snapshot: WorkspaceSnapshotV2) => void) | undefined;
+    let emit: ((snapshot: WorkspaceSnapshotV2, base: WorkspaceSnapshotV2) => void) | undefined;
     const repository: TaskRepository = {
       load: () => Promise.resolve(initial),
       save,
@@ -411,7 +418,8 @@ describe("useWorkspace remote deletion of a task being edited", () => {
     await waitFor(() => expect(hook.result.current.isHydrating).toBe(false));
     return {
       ...hook,
-      emit: (snapshot: WorkspaceSnapshotV2) => act(() => emit?.(snapshot)),
+      emit: (snapshot: WorkspaceSnapshotV2, base: WorkspaceSnapshotV2 = initial.snapshot) =>
+        act(() => emit?.(snapshot, base)),
     };
   }
 

@@ -9,6 +9,17 @@ import {
   WORKSPACE_V2_STORAGE_KEY,
 } from "./storage/LocalStorageTaskRepository";
 
+/**
+ * What another tab does: write the store, then the browser notifies the other tabs. The store
+ * is written too because the repository trusts it over the event (an event can be stale).
+ */
+function receiveRemoteWrite(newValue: string) {
+  act(() => {
+    window.localStorage.setItem(WORKSPACE_V2_STORAGE_KEY, newValue);
+    window.dispatchEvent(new StorageEvent("storage", { key: WORKSPACE_V2_STORAGE_KEY, newValue }));
+  });
+}
+
 describe("App Google Tasks core workflows", () => {
   it("supports adding, expanding details, updating notes/due dates, and deleting with undo", async () => {
     const user = userEvent.setup();
@@ -485,14 +496,7 @@ describe("App Google Tasks core workflows", () => {
       ],
     };
 
-    act(() => {
-      window.dispatchEvent(
-        new StorageEvent("storage", {
-          key: WORKSPACE_V2_STORAGE_KEY,
-          newValue: JSON.stringify(remoteSnapshot),
-        }),
-      );
-    });
+    receiveRemoteWrite(JSON.stringify(remoteSnapshot));
 
     expect(
       await screen.findByRole("heading", { level: 2, name: "Remote List" }),
@@ -513,21 +517,16 @@ describe("App Google Tasks core workflows", () => {
     }
 
     function receiveRemoteSnapshot(tasks: unknown[], listId: string) {
-      act(() => {
-        window.dispatchEvent(
-          new StorageEvent("storage", {
-            key: WORKSPACE_V2_STORAGE_KEY,
-            newValue: JSON.stringify({
-              schemaVersion: WORKSPACE_SCHEMA_VERSION,
-              updatedAt: 999,
-              lists: [
-                { id: listId, title: "My Tasks", sortMode: "manual", createdAt: 1, updatedAt: 999 },
-              ],
-              tasks,
-            }),
-          }),
-        );
-      });
+      receiveRemoteWrite(
+        JSON.stringify({
+          schemaVersion: WORKSPACE_SCHEMA_VERSION,
+          updatedAt: 999,
+          lists: [
+            { id: listId, title: "My Tasks", sortMode: "manual", createdAt: 1, updatedAt: 999 },
+          ],
+          tasks,
+        }),
+      );
     }
 
     it("warns, keeps the draft copyable and frees it on dismiss", async () => {
