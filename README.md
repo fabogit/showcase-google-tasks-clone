@@ -64,6 +64,7 @@
 - **Unified Toolchain:** [Vite+](https://viteplus.dev/) (`vite-plus@^1.8.0` bundling Vite 8 / Rolldown, Vitest 5, Oxlint, Oxfmt), `@vitejs/plugin-react` (`^6.3.0`)
 - **Language & Type Checking:** [TypeScript](https://www.typescriptlang.org/) (`^7.0.2`), `oxlint-tsgolint` (`^7.0.2009`), `@types/react` (`^19.3.2`), `@types/react-dom` (`^19.3.0`)
 - **Testing:** Vitest (`vp test`), [`@testing-library/react`](https://testing-library.com/) (`^16.3.3`), `@testing-library/jest-dom` (`^8.0.0`), `@testing-library/user-event` (`^14.6.13`), `@testing-library/dom` (`^10.4.0`), `jsdom` (`^31.0.1`)
+- **React Compiler (experimental, `[TECHNICAL DEBT]`):** native Rust port through `oxc-transform-react` (pinned **exactly** to `0.156.0`, enabled with `react({ compiler: true })` in `vite.config.ts`). See [React Compiler](#react-compiler-experimental) below.
 - **ID Generation:** Native Web Crypto `createId()` (`src/utils/id.ts`, `crypto.randomUUID()` with RFC 4122 v4 `crypto.getRandomValues()` fallback)
 - **Package Manager:** [pnpm](https://pnpm.io/) (`pnpm-workspace.yaml` with Vite+ core/vitest overrides)
 
@@ -184,6 +185,20 @@ pnpm test:watch
 pnpm build
 pnpm preview
 ```
+
+#### React Compiler (experimental)
+
+Components are auto-memoized by the native React Compiler (`oxc-transform-react`). Both oxc and
+`@vitejs/plugin-react` label it experimental, so it is a **`[TECHNICAL DEBT]`** dependency:
+
+- Pinned to an exact 0.x version (no caret). `@vitejs/plugin-react` declares a narrow peer range
+  (`>=0.152 <0.157`); upgrade by hand and respect `minimumReleaseAge`.
+- The dev-only "reset memo cache on HMR" option is unsupported by the Rust port: after a hot edit a stale
+  memo cache can survive, so do a full reload when dev behaviour looks wrong. Production is unaffected.
+- On every upgrade run `node scripts/react-compiler-diagnostics.mjs` (exits non-zero on any bail-out,
+  diagnostic or if nothing is memoized), then `pnpm test`, `pnpm perf` and `pnpm build`.
+- Rollback: set `compiler: false` (or remove it) in `vite.config.ts` and `vitest.perf.config.ts`; no source
+  change is required because components do not depend on the compiler.
 
 ---
 
