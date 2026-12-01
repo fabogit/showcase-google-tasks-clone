@@ -331,4 +331,95 @@ describe("LocalStorageTaskRepository", () => {
     );
     expect(listener).toHaveBeenCalledTimes(1);
   });
+
+  describe("save failure mapping", () => {
+    const snapshot = createEmptyWorkspace({ now: () => 1, createId: () => "l1" });
+
+    it("rejects with ACCESS_DENIED when storage is unavailable", async () => {
+      const repo = new LocalStorageTaskRepository({ storage: null });
+      await expect(repo.save(snapshot)).rejects.toMatchObject({
+        name: "StorageError",
+        code: "ACCESS_DENIED",
+      });
+    });
+
+    it("rejects with SERIALIZATION_ERROR when the snapshot cannot be stringified", async () => {
+      const repo = new LocalStorageTaskRepository({ storage: createMemoryStorage() });
+      const circular: Record<string, unknown> = {};
+      circular.self = circular;
+
+      await expect(repo.save(circular as unknown as WorkspaceSnapshotV2)).rejects.toMatchObject({
+        code: "SERIALIZATION_ERROR",
+      });
+    });
+
+    it("rejects with UNKNOWN for an unclassified write failure and keeps the cause", async () => {
+      const cause = new Error("disk on fire");
+      const storage = createMemoryStorage();
+      storage.setItem = () => {
+        throw cause;
+      };
+      const repo = new LocalStorageTaskRepository({ storage });
+
+      await expect(repo.save(snapshot)).rejects.toMatchObject({ code: "UNKNOWN", cause });
+    });
+
+    it.each([
+      ["a plain record with name QuotaExceededError", { name: "QuotaExceededError" }],
+      ["a legacy numeric code 22", { code: 22 }],
+      ["a legacy Firefox code 1014", { code: 1014 }],
+    ])("classifies %s as QUOTA_EXCEEDED", async (_label, thrown) => {
+      const storage = createMemoryStorage();
+      storage.setItem = () => {
+        // Cross-realm errors are not Error instances.
+        throw thrown;
+      };
+      const repo = new LocalStorageTaskRepository({ storage });
+
+      await expect(repo.save(snapshot)).rejects.toMatchObject({ code: "QUOTA_EXCEEDED" });
+    });
+
+    it("classifies a non-DOMException SecurityError as ACCESS_DENIED", async () => {
+      const storage = createMemoryStorage();
+      storage.setItem = () => {
+        throw { name: "SecurityError" };
+      };
+      const repo = new LocalStorageTaskRepository({ storage });
+
+      await expect(repo.save(snapshot)).rejects.toMatchObject({ code: "ACCESS_DENIED" });
+    });
+  });
+
+  describe("subscribe edge cases", () => {
+    it("returns a no-op unsubscribe when there is no event target", () => {
+      const repo = new LocalStorageTaskRepository({
+        storage: createMemoryStorage(),
+        eventTarget: null,
+      });
+      const unsubscribe = repo.subscribe(vi.fn<(snapshot: WorkspaceSnapshotV2) => void>());
+      expect(() => unsubscribe()).not.toThrow();
+    });
+
+    it("ignores a removal event (newValue null) and a well-formed but invalid snapshot", () => {
+      const target = new EventTarget();
+      const repo = new LocalStorageTaskRepository({
+        storage: createMemoryStorage(),
+        eventTarget: target as unknown as Pick<Window, "addEventListener" | "removeEventListener">,
+      });
+      const listener = vi.fn<(snapshot: WorkspaceSnapshotV2) => void>();
+      repo.subscribe(listener);
+
+      target.dispatchEvent(
+        new StorageEvent("storage", { key: WORKSPACE_V2_STORAGE_KEY, newValue: null }),
+      );
+      target.dispatchEvent(
+        new StorageEvent("storage", {
+          key: WORKSPACE_V2_STORAGE_KEY,
+          newValue: JSON.stringify({ schemaVersion: 2, lists: [], tasks: [] }),
+        }),
+      );
+
+      expect(listener).not.toHaveBeenCalled();
+    });
+  });
 });
