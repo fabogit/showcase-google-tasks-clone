@@ -27,7 +27,7 @@ export const SWITCH_TARGET_LIST_TITLE = "Work";
 export function createInMemoryRepository(snapshot: WorkspaceSnapshotV2): TaskRepository {
   return {
     load: () => Promise.resolve({ snapshot, source: "v2" }),
-    save: () => Promise.resolve(),
+    save: (saved) => Promise.resolve({ snapshot: saved, notices: [] }),
     subscribe: () => () => {},
   };
 }

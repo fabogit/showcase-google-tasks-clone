@@ -1,0 +1,619 @@
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { createEmptyWorkspace } from "../domain/schema";
+import type { TaskEntity, WorkspaceSnapshotV2 } from "../domain/types";
+import type { WorkspaceAction } from "../domain/workspaceReducer";
+import {
+  LocalStorageTaskRepository,
+  WORKSPACE_V2_STORAGE_KEY,
+} from "../storage/LocalStorageTaskRepository";
+import {
+  StorageError,
+  type RemoteChangeListener,
+  type SaveResult,
+  type TaskRepository,
+} from "../storage/TaskRepository";
+import { createSharedStore, type SharedStore, type SimulatedTab } from "../test/sharedStorage";
+import { useWorkspace } from "./useWorkspace";
+
+const LIST = "list-1";
+
+function task(id: string, overrides: Partial<TaskEntity> = {}): TaskEntity {
+  return {
+    id,
+    listId: LIST,
+    parentId: null,
+    title: id,
+    notes: "",
+    dueDate: null,
+    isCompleted: false,
+    isStarred: false,
+    position: 0,
+    createdAt: 1,
+    updatedAt: 1,
+    completedAt: null,
+    ...overrides,
+  };
+}
+
+function workspace(tasks: readonly TaskEntity[], updatedAt = 1): WorkspaceSnapshotV2 {
+  return {
+    ...createEmptyWorkspace({ now: () => 1, createId: () => LIST }),
+    updatedAt,
+    tasks,
+  };
+}
+
+const start = workspace([task("a", { position: 0 }), task("b", { position: 1 })]);
+
+/** A repository whose `save` and remote events the test drives by hand. */
+async function setup(save: (snapshot: WorkspaceSnapshotV2) => Promise<SaveResult>) {
+  let emit: RemoteChangeListener | undefined;
+  const saveMock = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<SaveResult>>(save);
+  const repository: TaskRepository = {
+    load: () => Promise.resolve({ snapshot: start, source: "v2" }),
+    save: saveMock,
+    subscribe: (listener) => {
+      emit = listener;
+      return () => {};
+    },
+  };
+  const hook = renderHook(() => useWorkspace(repository));
+  await waitFor(() => expect(hook.result.current.isHydrating).toBe(false));
+  return {
+    ...hook,
+    save: saveMock,
+    emit: (remote: WorkspaceSnapshotV2, base: WorkspaceSnapshotV2 = start) =>
+      act(() => emit?.(remote, base)),
+    dispatch: (action: WorkspaceAction) => act(() => hook.result.current.dispatch(action)),
+  };
+}
+
+const kept = (snapshot: WorkspaceSnapshotV2): Promise<SaveResult> =>
+  Promise.resolve({ snapshot, notices: [] });
+
+const rename = (taskId: string, title: string, now: number): WorkspaceAction => ({
+  type: "UPDATE_TASK",
+  taskId,
+  patch: { title },
+  now,
+});
+
+describe("useWorkspace merging remote changes", () => {
+  it("merges an event into unsaved local changes and writes the result", async () => {
+    const { result, emit, dispatch, save } = await setup(kept);
+    dispatch(rename("a", "A local", 5));
+    save.mockClear();
+    // The remote tab renamed b and (like the local one) started from `start`.
+    const remote = workspace(
+      [task("a", { position: 0 }), task("b", { position: 1, title: "B remote", updatedAt: 6 })],
+      6,
+    );
+
+    emit(remote, start);
+
+    const titles = result.current.state.snapshot.tasks.map((item) => item.title);
+    expect(titles).toEqual(["A local", "B remote"]);
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0]?.[0]).toBe(result.current.state.snapshot);
+  });
+
+  it("adopts the remote snapshot as is, without writing it back, when nothing is unsaved", async () => {
+    const { result, emit, save } = await setup(kept);
+    const remote = workspace([task("a", { position: 0 }), task("n", { position: 1 })], 7);
+
+    emit(remote, start);
+
+    expect(result.current.state.snapshot).toBe(remote);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("clears undo when a merge changes the shown state", async () => {
+    const { result, emit, dispatch } = await setup(kept);
+    dispatch({ type: "DELETE_TASK", taskId: "a", now: 5, undoId: "u1" });
+    expect(result.current.state.undoEntry).not.toBeNull();
+
+    emit(
+      workspace(
+        [task("a", { position: 0 }), task("b", { position: 1, title: "B2", updatedAt: 6 })],
+        6,
+      ),
+    );
+
+    expect(result.current.state.undoEntry).toBeNull();
+  });
+
+  describe("a remote change that the shown state already absorbs (merge result is the local snapshot)", () => {
+    // Local deleted "a" (clock 7); the other tab starred it (clock 6). Deletion wins, so the screen
+    // is unchanged.
+    const starredElsewhere = workspace(
+      [task("a", { position: 0, isStarred: true, updatedAt: 6 }), task("b", { position: 1 })],
+      6,
+    );
+
+    it("clears undo anyway: it would restore a snapshot that does not descend from the store", async () => {
+      const { result, emit, dispatch } = await setup(kept);
+      dispatch({ type: "DELETE_TASK", taskId: "a", now: 7, undoId: "u1" });
+      const shown = result.current.state.snapshot;
+
+      emit(starredElsewhere);
+
+      expect(result.current.state.snapshot).toBe(shown);
+      expect(result.current.state.undoEntry).toBeNull();
+    });
+
+    it("writes the shown state, which is no longer the stored one", async () => {
+      const { emit, dispatch, save } = await setup(kept);
+      dispatch({ type: "DELETE_TASK", taskId: "a", now: 7, undoId: "u1" });
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+      emit(starredElsewhere);
+
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+      expect(save.mock.calls[1]?.[0].tasks.map((item) => item.id)).toEqual(["b"]);
+    });
+
+    it("leaves undo alone when the remote text changed but its content did not", async () => {
+      const { result, emit, dispatch, save } = await setup(kept);
+      dispatch({ type: "DELETE_TASK", taskId: "a", now: 7, undoId: "u1" });
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+      emit(structuredClone(start));
+
+      expect(result.current.state.undoEntry).not.toBeNull();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(save).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("keeps undo when the save finds nothing to merge (same reference back)", async () => {
+    const { result, dispatch, save } = await setup(kept);
+
+    dispatch({ type: "DELETE_TASK", taskId: "a", now: 5, undoId: "u1" });
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+    expect(result.current.state.undoEntry).not.toBeNull();
+    act(() => result.current.dispatch({ type: "UNDO" }));
+    expect(result.current.state.snapshot.tasks.map((item) => item.id)).toEqual(["a", "b"]);
+  });
+
+  it("clears undo when a save merged another tab's changes in", async () => {
+    const merged = workspace([task("b", { position: 0, title: "B remote", updatedAt: 6 })], 6);
+    const { result, dispatch } = await setup(() =>
+      Promise.resolve({ snapshot: merged, notices: [] }),
+    );
+
+    dispatch({ type: "DELETE_TASK", taskId: "a", now: 5, undoId: "u1" });
+
+    await waitFor(() => expect(result.current.state.snapshot).toBe(merged));
+    expect(result.current.state.undoEntry).toBeNull();
+  });
+
+  it("adopts what a save returns and does not write it again", async () => {
+    const merged = workspace(
+      [task("a", { position: 0, title: "A local" }), task("b", { position: 1, title: "B remote" })],
+      9,
+    );
+    const { result, dispatch, save } = await setup(() =>
+      Promise.resolve({ snapshot: merged, notices: [] }),
+    );
+
+    dispatch(rename("a", "A local", 5));
+
+    await waitFor(() => expect(result.current.state.snapshot).toBe(merged));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the merge notices next to other warnings and clears them on dismiss", async () => {
+    const merged = workspace([task("a")], 9);
+    const notices = [
+      { kind: "tasks-moved", fromListTitle: "Work", toListTitle: "My Tasks", count: 2 },
+      { kind: "list-kept", listTitle: "Home" },
+    ] as const;
+    const { result, dispatch } = await setup(() => Promise.resolve({ snapshot: merged, notices }));
+
+    dispatch(rename("a", "A2", 5));
+
+    await waitFor(() => expect(result.current.storageWarning).not.toBeNull());
+    expect(result.current.storageWarning).toBe(
+      '2 tasks in "Work", a list deleted in another tab, were moved to "My Tasks". Two tabs deleted different lists at the same time: "Home" was kept so the workspace is never empty.',
+    );
+
+    act(() => result.current.dismissStorageWarning());
+    expect(result.current.storageWarning).toBeNull();
+  });
+
+  it("uses the singular form for a single moved task", async () => {
+    const notices = [
+      { kind: "tasks-moved", fromListTitle: "Work", toListTitle: "My Tasks", count: 1 },
+    ] as const;
+    const { result, dispatch } = await setup(() =>
+      Promise.resolve({ snapshot: workspace([task("a")], 9), notices }),
+    );
+
+    dispatch(rename("a", "A2", 5));
+
+    await waitFor(() =>
+      expect(result.current.storageWarning).toBe(
+        '1 task in "Work", a list deleted in another tab, was moved to "My Tasks".',
+      ),
+    );
+  });
+
+  it("does not say a task moved onto a list of the same name", async () => {
+    // Two tabs that both started from an empty store each have their own "My Tasks".
+    const notices = [
+      { kind: "tasks-moved", fromListTitle: "My Tasks", toListTitle: "My Tasks", count: 3 },
+    ] as const;
+    const { result, dispatch } = await setup(() =>
+      Promise.resolve({ snapshot: workspace([task("a")], 9), notices }),
+    );
+
+    dispatch(rename("a", "A2", 5));
+
+    await waitFor(() =>
+      expect(result.current.storageWarning).toBe(
+        '3 tasks in "My Tasks", a list deleted in another tab, were moved to another list also named "My Tasks".',
+      ),
+    );
+  });
+
+  it("derives the remotely deleted tasks from the merge result of a save too", async () => {
+    const merged = workspace([task("b", { position: 0 })], 9);
+    const { result, dispatch } = await setup(() =>
+      Promise.resolve({ snapshot: merged, notices: [] }),
+    );
+    dispatch(rename("b", "B2", 5));
+    await waitFor(() => expect(result.current.state.snapshot).toBe(merged));
+
+    let rejected = false;
+    act(() => {
+      rejected = result.current.rejectEditOfRemotelyDeletedTask("a", { notes: "typed" });
+    });
+
+    expect(rejected).toBe(true);
+    expect(result.current.storageWarning).toContain('"a" was deleted in another tab');
+  });
+
+  describe("a persistence-disabled session", () => {
+    it("mirrors the store without merging or writing", async () => {
+      let emit: RemoteChangeListener | undefined;
+      const save = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<SaveResult>>(kept);
+      const repository: TaskRepository = {
+        load: () => Promise.resolve({ snapshot: start, source: "v2", persistence: "disabled" }),
+        save,
+        subscribe: (listener) => {
+          emit = listener;
+          return () => {};
+        },
+      };
+      const { result } = renderHook(() => useWorkspace(repository));
+      await waitFor(() => expect(result.current.isHydrating).toBe(false));
+      act(() => result.current.dispatch(rename("a", "A local", 5)));
+      const remote = workspace([task("n")], 9);
+
+      act(() => emit?.(remote, start));
+
+      expect(result.current.state.snapshot).toBe(remote);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(save).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("save failures that need a decision", () => {
+    it("stops saving and says why when the store holds a newer schema", async () => {
+      const save = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<SaveResult>>(
+        (): Promise<SaveResult> => {
+          throw new StorageError("UNSUPPORTED_SCHEMA", "newer");
+        },
+      );
+      const { result, dispatch } = await setup(save);
+
+      dispatch(rename("a", "A2", 5));
+      await waitFor(() => expect(result.current.persistence).toBe("disabled"));
+      expect(result.current.storageWarning).toContain("newer version of the app");
+
+      dispatch(rename("a", "A3", 6));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(save).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps persistence enabled and explains a failed merge", async () => {
+      const save = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<SaveResult>>(
+        (): Promise<SaveResult> => {
+          throw new StorageError("MERGE_FAILED", "boom");
+        },
+      );
+      const { result, dispatch } = await setup(save);
+
+      dispatch(rename("a", "A2", 5));
+
+      await waitFor(() => expect(result.current.storageWarning).toContain("Could not merge"));
+      expect(result.current.persistence).toBe("enabled");
+    });
+
+    it("falls back to the remote version, with a warning, when merging an event throws", async () => {
+      const { result, emit, dispatch } = await setup(kept);
+      dispatch(rename("a", "A local", 5)); // local differs from the base, so a real merge runs
+      let reads = 0;
+      const remote: WorkspaceSnapshotV2 = {
+        ...workspace([task("n")], 9),
+        get tasks() {
+          reads += 1;
+          if (reads === 1) {
+            throw new Error("unreadable");
+          }
+          return [task("n")];
+        },
+      };
+
+      emit(remote, start);
+
+      expect(result.current.state.snapshot).toBe(remote);
+      expect(result.current.storageWarning).toContain("could not be merged");
+    });
+  });
+
+  describe("a save that is still pending while the tab changes", () => {
+    it("replays the later edit on top of what the pending save merged in", async () => {
+      const resolvers: ((result: SaveResult) => void)[] = [];
+      const { result, dispatch, save } = await setup(
+        () => new Promise<SaveResult>((resolve) => resolvers.push(resolve)),
+      );
+
+      dispatch(rename("a", "A local", 5));
+      await waitFor(() => expect(resolvers).toHaveLength(1));
+      const sent = save.mock.calls[0]?.[0];
+      // While the first save is pending the user edits again.
+      dispatch(rename("b", "B later", 6));
+      expect(save).toHaveBeenCalledTimes(1); // saves never overlap: the second one waits
+
+      // The first save comes back having merged a change made in another tab.
+      const merged = workspace(
+        [
+          task("a", { position: 0, title: "A local", updatedAt: 5 }),
+          task("b", { position: 1 }),
+          task("remote", { position: 2, title: "Added elsewhere", createdAt: 4 }),
+        ],
+        8,
+      );
+      expect(sent).toBeDefined();
+      await act(async () => {
+        resolvers[0]?.({ snapshot: merged, notices: [] });
+        await Promise.resolve();
+      });
+
+      const titles = result.current.state.snapshot.tasks.map((item) => item.title);
+      expect(titles).toEqual(["A local", "B later", "Added elsewhere"]);
+      // The rebased state differs from what the store holds, so it is written next.
+      await waitFor(() => expect(resolvers.length).toBeGreaterThanOrEqual(2));
+      const lastSent = save.mock.calls.at(-1)?.[0];
+      expect(lastSent?.tasks.map((item) => item.title)).toEqual([
+        "A local",
+        "B later",
+        "Added elsewhere",
+      ]);
+    });
+  });
+});
+
+describe("two tabs sharing one storage", () => {
+  const KEY = WORKSPACE_V2_STORAGE_KEY;
+
+  async function openTab(shared: SharedStore) {
+    const tab: SimulatedTab = shared.createTab();
+    const repository = new LocalStorageTaskRepository({
+      storage: tab.storage,
+      eventTarget: tab.eventTarget,
+    });
+    const hook = renderHook(() => useWorkspace(repository));
+    await waitFor(() => expect(hook.result.current.isHydrating).toBe(false));
+    return {
+      tab,
+      hook,
+      get snapshot() {
+        return hook.result.current.state.snapshot;
+      },
+      // Async: lets the save that the change triggers run, as it would in a real tab.
+      dispatch: (action: WorkspaceAction) =>
+        act(async () => {
+          hook.result.current.dispatch(action);
+        }),
+    };
+  }
+
+  async function openTwoTabs(initial: WorkspaceSnapshotV2 = start) {
+    const shared = createSharedStore(KEY);
+    shared.seed(KEY, JSON.stringify(initial));
+    return { shared, one: await openTab(shared), two: await openTab(shared) };
+  }
+
+  /** Delivers events until the tabs go quiet; fails if they keep writing to each other. */
+  async function settle(shared: SharedStore, ...tabs: SimulatedTab[]) {
+    for (let round = 0; round < 20; round += 1) {
+      const writesBefore = shared.allWrites.length;
+      await act(async () => {
+        for (const tab of tabs) {
+          tab.deliverEvents();
+        }
+        await Promise.resolve();
+      });
+      if (
+        tabs.every((tab) => tab.pendingEvents.length === 0) &&
+        shared.allWrites.length === writesBefore
+      ) {
+        return;
+      }
+    }
+    throw new Error("The tabs never went quiet: they keep writing to each other (ping-pong).");
+  }
+
+  it("converges on the union of edits made in both tabs before either event arrived", async () => {
+    const { shared, one, two } = await openTwoTabs();
+
+    await one.dispatch(rename("a", "A from one", 5));
+    await two.dispatch({
+      type: "UPDATE_TASK",
+      taskId: "b",
+      patch: { notes: "B from two" },
+      now: 6,
+    });
+    await settle(shared, one.tab, two.tab);
+
+    const expected = [
+      ["a", "A from one", ""],
+      ["b", "b", "B from two"],
+    ];
+    const view = (snapshot: WorkspaceSnapshotV2) =>
+      snapshot.tasks.map((item) => [item.id, item.title, item.notes]);
+    expect(view(one.snapshot)).toEqual(expected);
+    expect(view(two.snapshot)).toEqual(expected);
+    expect(JSON.parse(shared.read(KEY) ?? "null")).toEqual(one.snapshot);
+    expect(one.snapshot).toEqual(two.snapshot);
+  });
+
+  it("does not ping-pong: a merge is written once and the other tab adopts it silently", async () => {
+    const { shared, one, two } = await openTwoTabs();
+
+    await one.dispatch(rename("a", "A from one", 5));
+    await two.dispatch(rename("b", "B from two", 6));
+    // One write per tab so far; settling must add at most the merge of the tab that lost the race.
+    expect(shared.allWrites).toHaveLength(2);
+    await settle(shared, one.tab, two.tab);
+
+    expect(shared.allWrites.length).toBeLessThanOrEqual(3);
+  });
+
+  it("a tab with nothing unsaved just adopts the other tab's write", async () => {
+    const { shared, one, two } = await openTwoTabs();
+
+    await one.dispatch(rename("a", "A from one", 5));
+    await settle(shared, one.tab, two.tab);
+
+    expect(shared.allWrites).toHaveLength(1);
+    expect(two.snapshot).toEqual(one.snapshot);
+    expect(two.snapshot.tasks[0]?.title).toBe("A from one");
+  });
+
+  it("keeps converging over a sequence of concurrent edits", async () => {
+    const { shared, one, two } = await openTwoTabs();
+
+    for (let step = 0; step < 4; step += 1) {
+      await one.dispatch(rename("a", `A ${step}`, 10 + step));
+      await two.dispatch({ type: "TOGGLE_TASK_STARRED", taskId: "b", now: 20 + step });
+      await one.dispatch({
+        type: "ADD_TASK",
+        id: `n1-${step}`,
+        listId: LIST,
+        title: `one ${step}`,
+        now: 30 + step,
+      });
+      await two.dispatch({
+        type: "ADD_TASK",
+        id: `n2-${step}`,
+        listId: LIST,
+        title: `two ${step}`,
+        now: 30 + step,
+      });
+      await settle(shared, one.tab, two.tab);
+
+      expect(one.snapshot).toEqual(two.snapshot);
+    }
+    expect(one.snapshot.tasks).toHaveLength(2 + 8);
+  });
+
+  it("a task deleted in one tab and edited in the other is deleted in both", async () => {
+    const { shared, one, two } = await openTwoTabs();
+
+    await one.dispatch({ type: "DELETE_TASK", taskId: "a", now: 5, undoId: "u1" });
+    await two.dispatch(rename("a", "A edited", 6));
+    await settle(shared, one.tab, two.tab);
+
+    expect(one.snapshot.tasks.map((item) => item.id)).toEqual(["b"]);
+    expect(two.snapshot).toEqual(one.snapshot);
+  });
+
+  it("a list deleted in one tab while the other adds tasks to it: tasks move to the first list, with a notice", async () => {
+    const twoLists: WorkspaceSnapshotV2 = {
+      ...start,
+      lists: [
+        ...start.lists,
+        { id: "l2", title: "Work", sortMode: "manual", createdAt: 2, updatedAt: 2 },
+      ],
+    };
+    const { shared, one, two } = await openTwoTabs(twoLists);
+
+    await one.dispatch({ type: "DELETE_LIST", listId: "l2", now: 5, undoId: "u1" });
+    await two.dispatch({ type: "ADD_TASK", id: "n", listId: "l2", title: "New in Work", now: 6 });
+    await settle(shared, one.tab, two.tab);
+
+    for (const tab of [one, two]) {
+      expect(tab.snapshot.lists.map((item) => item.id)).toEqual([LIST]);
+      expect(tab.snapshot.tasks.find((item) => item.id === "n")?.listId).toBe(LIST);
+    }
+    expect(one.snapshot).toEqual(two.snapshot);
+    // The tab that performed the merge says so (which one that is depends on who wrote last).
+    const warnings = [one, two].map((tab) => tab.hook.result.current.storageWarning);
+    expect(warnings.filter((text) => text?.includes("a list deleted in another tab"))).toHaveLength(
+      1,
+    );
+  });
+
+  it("undo after a remote change that deletion absorbed cannot bring back what the other tab wrote away", async () => {
+    // Found in review. Tab two deletes "a" but its write fails; tab one stars "a" and saves;
+    // tab two receives the event (deletion wins, so its screen does not change), undoes, and
+    // edits "b". Undo used to restore a snapshot unrelated to the store, and the next save took
+    // the repository's fast path and overwrote tab one's star without merging.
+    const { shared, one, two } = await openTwoTabs();
+    const failOnce = vi.spyOn(two.tab.storage, "setItem").mockImplementationOnce(() => {
+      throw new DOMException("Full", "QuotaExceededError");
+    });
+    await two.dispatch({ type: "DELETE_TASK", taskId: "a", now: 7, undoId: "u1" });
+    failOnce.mockRestore();
+    expect(JSON.parse(shared.read(KEY) ?? "null")).toEqual(start);
+
+    await one.dispatch({ type: "TOGGLE_TASK_STARRED", taskId: "a", now: 6 });
+    await settle(shared, one.tab, two.tab);
+
+    // Deletion wins everywhere, undo is gone, and the deletion reached the store.
+    expect(two.hook.result.current.state.undoEntry).toBeNull();
+    await two.dispatch({ type: "UNDO" });
+    expect(two.snapshot.tasks.map((item) => item.id)).toEqual(["b"]);
+
+    await two.dispatch(rename("b", "B2", 8));
+    await settle(shared, one.tab, two.tab);
+
+    const expected = [["b", "B2"]];
+    const view = (snapshot: WorkspaceSnapshotV2) =>
+      snapshot.tasks.map((item) => [item.id, item.title]);
+    expect(view(JSON.parse(shared.read(KEY) ?? "null"))).toEqual(expected);
+    expect(view(one.snapshot)).toEqual(expected);
+    expect(view(two.snapshot)).toEqual(expected);
+  });
+
+  it("a remote deletion of the task being edited is still detected through the merge", async () => {
+    const { shared, one, two } = await openTwoTabs();
+
+    await one.dispatch({ type: "DELETE_TASK", taskId: "a", now: 5, undoId: "u1" });
+    await settle(shared, one.tab, two.tab);
+
+    let rejected = false;
+    act(() => {
+      rejected = two.hook.result.current.rejectEditOfRemotelyDeletedTask("a", { notes: "draft" });
+    });
+    expect(rejected).toBe(true);
+    expect(two.hook.result.current.recoverableDraft).toBe("draft");
+  });
+});

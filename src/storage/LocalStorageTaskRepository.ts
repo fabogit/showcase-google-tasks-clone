@@ -6,8 +6,15 @@ import {
   type WorkspaceFactoryOptions,
 } from "../domain/schema";
 import type { WorkspaceSnapshotV2 } from "../domain/types";
+import { mergeWorkspaces } from "../domain/workspaceMerge";
 import { isRecord } from "../utils/isRecord";
-import { StorageError, type LoadWorkspaceResult, type TaskRepository } from "./TaskRepository";
+import {
+  StorageError,
+  type LoadWorkspaceResult,
+  type RemoteChangeListener,
+  type SaveResult,
+  type TaskRepository,
+} from "./TaskRepository";
 
 export const WORKSPACE_V2_STORAGE_KEY = "googleTasksClone.workspace.v2";
 export const LEGACY_V1_STORAGE_KEY = "gugleTascTasks";
@@ -75,6 +82,11 @@ export class LocalStorageTaskRepository implements TaskRepository {
   private readonly storage: Storage | null;
   private readonly eventTarget: Pick<Window, "addEventListener" | "removeEventListener"> | null;
   private readonly factoryOptions: WorkspaceFactoryOptions;
+  // What this tab last read from or wrote to the store: the raw text (to skip all parsing when
+  // the store did not change) and its parsed form (the base of the next three-way merge).
+  // `base` is null until `load()` ran: with no common ancestor there is nothing to merge.
+  private lastText: string | null = null;
+  private base: WorkspaceSnapshotV2 | null = null;
 
   constructor(options?: LocalStorageTaskRepositoryOptions) {
     this.storage = options && options.storage !== undefined ? options.storage : getDefaultStorage();
@@ -95,6 +107,9 @@ export class LocalStorageTaskRepository implements TaskRepository {
       return {
         snapshot: createEmptyWorkspace(this.factoryOptions),
         source: "fresh",
+        // "Memory-only" has to be enforced: were saving left enabled, a later save would run with
+        // no base and could overwrite the real data this session never managed to read.
+        persistence: "disabled",
         warning: "Local storage is unavailable. Running in memory-only mode.",
       };
     }
@@ -106,6 +121,7 @@ export class LocalStorageTaskRepository implements TaskRepository {
       return {
         snapshot: createEmptyWorkspace(this.factoryOptions),
         source: "fresh",
+        persistence: "disabled",
         warning: "Local storage access was denied. Running in memory-only mode.",
       };
     }
@@ -114,6 +130,8 @@ export class LocalStorageTaskRepository implements TaskRepository {
     if (v2Raw !== undefined && v2Raw !== CORRUPT_JSON_SENTINEL) {
       const parsedV2 = parseWorkspaceSnapshotV2(v2Raw);
       if (parsedV2) {
+        this.base = parsedV2;
+        this.lastText = v2Text;
         return { snapshot: parsedV2, source: "v2" };
       }
     }
@@ -143,6 +161,10 @@ export class LocalStorageTaskRepository implements TaskRepository {
       { hasInvalidV2: v2Text !== null, legacyV1Raw },
       this.factoryOptions,
     );
+    // The recovered workspace is this tab's starting point even if it is never persisted: a tab
+    // that starts empty must adopt another tab's data on its first event, not union with it.
+    this.base = resolved.snapshot;
+    this.lastText = v2Text;
 
     if (v2Text !== null) {
       // The v2 payload is unusable and the fallback below would overwrite it on
@@ -204,14 +226,40 @@ export class LocalStorageTaskRepository implements TaskRepository {
     return resolved;
   }
 
-  async save(snapshot: WorkspaceSnapshotV2): Promise<void> {
+  async save(snapshot: WorkspaceSnapshotV2): Promise<SaveResult> {
     if (!this.storage) {
       throw new StorageError("ACCESS_DENIED", "Local storage is unavailable in this environment.");
     }
 
+    let currentText: string | null;
+    try {
+      currentText = this.storage.getItem(WORKSPACE_V2_STORAGE_KEY);
+    } catch (error) {
+      throw this.toStorageError(error);
+    }
+
+    // Without a base (`load()` never completed) there is no way to tell what the store's content
+    // means relative to this snapshot: overwriting it could destroy data this tab never read.
+    // `load()` reports persistence "disabled" in every case where it leaves no base, so this is
+    // only reachable by calling `save()` before `load()`; an empty store has nothing to protect.
+    const baseSnapshot = this.base;
+    if (baseSnapshot === null && currentText !== null) {
+      throw new StorageError(
+        "UNKNOWN",
+        "save() was called before load() and the store already holds data: refusing to overwrite it.",
+      );
+    }
+
+    // Fast path: the store still holds exactly what this tab last read or wrote, so there is
+    // nothing to merge and nothing to parse.
+    let result: SaveResult = { snapshot, notices: [] };
+    if (currentText !== null && currentText !== this.lastText && baseSnapshot !== null) {
+      result = this.mergeWithStored(baseSnapshot, snapshot, currentText);
+    }
+
     let serialized: string;
     try {
-      serialized = JSON.stringify(snapshot);
+      serialized = JSON.stringify(result.snapshot);
     } catch (error) {
       throw new StorageError(
         "SERIALIZATION_ERROR",
@@ -220,32 +268,80 @@ export class LocalStorageTaskRepository implements TaskRepository {
       );
     }
 
-    try {
-      this.storage.setItem(WORKSPACE_V2_STORAGE_KEY, serialized);
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        throw new StorageError(
-          "QUOTA_EXCEEDED",
-          "Local storage quota exceeded while saving workspace.",
-          error,
-        );
+    // The merge can end up equal to what is stored (the other tab already had every change):
+    // writing it again would only wake the other tabs for nothing.
+    if (serialized !== currentText) {
+      try {
+        this.storage.setItem(WORKSPACE_V2_STORAGE_KEY, serialized);
+      } catch (error) {
+        throw this.toStorageError(error);
       }
-      if (isSecurityError(error)) {
-        throw new StorageError(
-          "ACCESS_DENIED",
-          "Local storage access denied while saving workspace.",
-          error,
-        );
-      }
+    }
+
+    this.lastText = serialized;
+    this.base = result.snapshot;
+    return result;
+  }
+
+  /**
+   * Merges `local` with what another tab stored. Throws instead of writing whenever overwriting
+   * could destroy data: a newer schema is never touched, unreadable data is backed up first.
+   */
+  private mergeWithStored(
+    base: WorkspaceSnapshotV2,
+    local: WorkspaceSnapshotV2,
+    storedText: string,
+  ): SaveResult {
+    const storedJson = safeParseJson(storedText);
+    if (isNewerSchemaVersion(storedJson)) {
       throw new StorageError(
-        "UNKNOWN",
-        "Unexpected error while saving workspace to local storage.",
-        error,
+        "UNSUPPORTED_SCHEMA",
+        `Saved data under "${WORKSPACE_V2_STORAGE_KEY}" was written by a newer version of the app.`,
       );
+    }
+
+    const stored =
+      storedJson === CORRUPT_JSON_SENTINEL ? null : parseWorkspaceSnapshotV2(storedJson);
+    if (stored === null) {
+      if (this.backupRawPayload(storedText) === null) {
+        throw new StorageError(
+          "UNKNOWN",
+          `Saved data under "${WORKSPACE_V2_STORAGE_KEY}" is unreadable and could not be backed up.`,
+        );
+      }
+      return { snapshot: local, notices: [] };
+    }
+
+    try {
+      return mergeWorkspaces(base, local, stored);
+    } catch (error) {
+      throw new StorageError("MERGE_FAILED", "Failed to merge concurrent changes.", error);
     }
   }
 
-  subscribe(listener: (snapshot: WorkspaceSnapshotV2) => void): () => void {
+  private toStorageError(error: unknown): StorageError {
+    if (isQuotaExceededError(error)) {
+      return new StorageError(
+        "QUOTA_EXCEEDED",
+        "Local storage quota exceeded while saving workspace.",
+        error,
+      );
+    }
+    if (isSecurityError(error)) {
+      return new StorageError(
+        "ACCESS_DENIED",
+        "Local storage access denied while saving workspace.",
+        error,
+      );
+    }
+    return new StorageError(
+      "UNKNOWN",
+      "Unexpected error while saving workspace to local storage.",
+      error,
+    );
+  }
+
+  subscribe(listener: RemoteChangeListener): () => void {
     if (!this.eventTarget) {
       return () => {};
     }
@@ -255,14 +351,31 @@ export class LocalStorageTaskRepository implements TaskRepository {
         return;
       }
 
-      const parsedJson = safeParseJson(event.newValue);
+      // An event can arrive late: this tab may have merged and written since. Trust the store
+      // over the event, or a stale event would roll the merge back and the tabs would diverge.
+      let text = event.newValue;
+      try {
+        text = this.storage?.getItem(WORKSPACE_V2_STORAGE_KEY) ?? text;
+      } catch {
+        // Keep the event's own value.
+      }
+      if (text === this.lastText) {
+        return;
+      }
+
+      const parsedJson = safeParseJson(text);
       if (parsedJson === CORRUPT_JSON_SENTINEL) {
         return;
       }
 
       const validSnapshot = parseWorkspaceSnapshotV2(parsedJson);
       if (validSnapshot) {
-        listener(validSnapshot);
+        // Before `load()` there is no ancestor: the snapshot stands in for it, which tells the
+        // listener "nothing known to merge" and leaves the (not yet loaded) state alone.
+        const previousBase = this.base ?? validSnapshot;
+        this.lastText = text;
+        this.base = validSnapshot;
+        listener(validSnapshot, previousBase);
       }
     };
 
