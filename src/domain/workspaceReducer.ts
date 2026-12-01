@@ -341,7 +341,9 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         });
       }
 
-      // Reopening a root task also reopens all of its completed subtasks.
+      // Reopening a root task reopens only the subtasks closed by the completion
+      // cascade, which stamps them with the parent's exact `completedAt`; subtasks
+      // the user completed independently (earlier timestamp) keep their progress.
       // Reopening a subtask also reopens its completed parent so no active
       // subtask remains orphaned under a completed parent.
       const reopenParentId = target.parentId;
@@ -355,7 +357,13 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             updatedAt: action.now,
           };
         }
-        if (isReopeningRoot && task.parentId === target.id && task.isCompleted) {
+        if (
+          isReopeningRoot &&
+          task.parentId === target.id &&
+          task.isCompleted &&
+          task.completedAt !== null &&
+          task.completedAt === target.completedAt
+        ) {
           return {
             ...task,
             isCompleted: false,

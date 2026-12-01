@@ -193,7 +193,7 @@ describe("workspaceReducer", () => {
     expect(byId.get("p1")?.isCompleted).toBe(false);
     expect(byId.get("c2")?.isCompleted).toBe(true);
 
-    // Completing parent again completes remaining active child, and reopening parent reopens all subtasks
+    // Completing parent again completes the remaining active child (c1, now=40).
     state = workspaceReducer(state, {
       type: "TOGGLE_TASK_COMPLETED",
       taskId: "p1",
@@ -202,13 +202,54 @@ describe("workspaceReducer", () => {
     });
     expect(state.snapshot.tasks.every((t) => t.isCompleted)).toBe(true);
 
+    // Reopening the parent only reopens the subtask closed by this cascade (c1).
+    // c2 was completed at now=20, i.e. before this cascade, so it stays completed.
     state = workspaceReducer(state, {
       type: "TOGGLE_TASK_COMPLETED",
       taskId: "p1",
       now: 50,
       undoId: "u4",
     });
-    expect(state.snapshot.tasks.every((t) => !t.isCompleted)).toBe(true);
+    const reopened = new Map(state.snapshot.tasks.map((t) => [t.id, t]));
+    expect(reopened.get("p1")?.isCompleted).toBe(false);
+    expect(reopened.get("c1")?.isCompleted).toBe(false);
+    expect(reopened.get("c2")?.isCompleted).toBe(true);
+  });
+
+  it("reopening a parent keeps subtasks that were completed independently", () => {
+    let state = applyActions([
+      { type: "ADD_TASK", id: "p", listId: "list-1", title: "Parent", now: 10 },
+      { type: "ADD_TASK", id: "done", listId: "list-1", parentId: "p", title: "Done", now: 11 },
+      { type: "ADD_TASK", id: "open", listId: "list-1", parentId: "p", title: "Open", now: 12 },
+    ]);
+
+    // The user finishes one subtask on its own, then completes the parent.
+    state = workspaceReducer(state, {
+      type: "TOGGLE_TASK_COMPLETED",
+      taskId: "done",
+      now: 20,
+      undoId: "u1",
+    });
+    state = workspaceReducer(state, {
+      type: "TOGGLE_TASK_COMPLETED",
+      taskId: "p",
+      now: 30,
+      undoId: "u2",
+    });
+    let byId = new Map(state.snapshot.tasks.map((t) => [t.id, t]));
+    expect(byId.get("done")?.completedAt).toBe(20);
+    expect(byId.get("open")?.completedAt).toBe(30); // closed by the cascade
+
+    state = workspaceReducer(state, {
+      type: "TOGGLE_TASK_COMPLETED",
+      taskId: "p",
+      now: 40,
+      undoId: "u3",
+    });
+    byId = new Map(state.snapshot.tasks.map((t) => [t.id, t]));
+    expect(byId.get("p")).toMatchObject({ isCompleted: false, completedAt: null });
+    expect(byId.get("open")).toMatchObject({ isCompleted: false, completedAt: null });
+    expect(byId.get("done")).toMatchObject({ isCompleted: true, completedAt: 20 });
   });
 
   it("deletes parent + subtasks atomically and supports undo + dismiss", () => {
