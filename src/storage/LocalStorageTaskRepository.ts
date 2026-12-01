@@ -154,10 +154,12 @@ export class LocalStorageTaskRepository implements TaskRepository {
         };
       }
       const prefix = resolved.warning ? `${resolved.warning} ` : "";
-      return await this.finalizeResolved({
-        ...resolved,
-        warning: `${prefix}The original data was copied to "${backupKey}".`,
-      });
+      // Persist the fallback right away: otherwise the unreadable payload stays in
+      // place and every reload before the first user edit would back it up again.
+      return await this.finalizeResolved(
+        { ...resolved, warning: `${prefix}The original data was copied to "${backupKey}".` },
+        { persistFresh: true },
+      );
     }
 
     return await this.finalizeResolved(resolved);
@@ -177,16 +179,23 @@ export class LocalStorageTaskRepository implements TaskRepository {
     }
   }
 
-  private async finalizeResolved(resolved: LoadWorkspaceResult): Promise<LoadWorkspaceResult> {
-    if (resolved.source === "migrated-v1") {
+  private async finalizeResolved(
+    resolved: LoadWorkspaceResult,
+    options?: { readonly persistFresh: boolean },
+  ): Promise<LoadWorkspaceResult> {
+    const failureNote =
+      resolved.source === "migrated-v1"
+        ? "Migrated legacy tasks, but failed to persist v2 workspace to local storage."
+        : resolved.source === "fresh" && options?.persistFresh
+          ? "Started a fresh workspace, but failed to persist it to local storage."
+          : null;
+
+    if (failureNote !== null) {
       try {
         await this.save(resolved.snapshot);
       } catch {
         const prefix = resolved.warning ? `${resolved.warning} ` : "";
-        return {
-          ...resolved,
-          warning: `${prefix}Migrated legacy tasks, but failed to persist v2 workspace to local storage.`,
-        };
+        return { ...resolved, warning: `${prefix}${failureNote}` };
       }
     }
 

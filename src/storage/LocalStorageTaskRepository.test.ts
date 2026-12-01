@@ -111,6 +111,52 @@ describe("LocalStorageTaskRepository", () => {
       expect(storage.getItem(BACKUP_KEY)).toBe("{not-valid-json");
     });
 
+    it("creates a single backup across repeated loads of the same corrupt payload", async () => {
+      const storage = createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{not-valid-json" });
+      const backupKeys = () =>
+        Array.from({ length: storage.length }, (_, index) => storage.key(index)).filter((key) =>
+          key?.startsWith(WORKSPACE_V2_BACKUP_KEY_PREFIX),
+        );
+
+      const first = await createRepo(storage).load();
+      expect(first.source).toBe("fresh");
+      expect(backupKeys()).toEqual([BACKUP_KEY]);
+      // The fresh workspace replaced the unreadable payload straight away.
+      expect(JSON.parse(storage.getItem(WORKSPACE_V2_STORAGE_KEY) ?? "null")).toMatchObject({
+        schemaVersion: 2,
+      });
+
+      let later = 400;
+      const second = await new LocalStorageTaskRepository({
+        storage,
+        now: () => (later += 100),
+        createId: () => "other-list",
+      }).load();
+      expect(second.source).toBe("v2");
+      expect(second.snapshot.lists[0].id).toBe("fresh-list");
+      expect(backupKeys()).toEqual([BACKUP_KEY]);
+      expect(storage.getItem(BACKUP_KEY)).toBe("{not-valid-json");
+    });
+
+    it("warns when the fresh workspace cannot be persisted after a successful backup", async () => {
+      const storage = createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{broken" });
+      const originalSetItem = storage.setItem.bind(storage);
+      storage.setItem = (key, value) => {
+        if (key === WORKSPACE_V2_STORAGE_KEY) {
+          throw new DOMException("Full", "QuotaExceededError");
+        }
+        originalSetItem(key, value);
+      };
+
+      const result = await createRepo(storage).load();
+
+      expect(result.source).toBe("fresh");
+      expect(result.persistence ?? "enabled").toBe("enabled");
+      expect(result.warning).toContain(BACKUP_KEY);
+      expect(result.warning).toContain("failed to persist");
+      expect(storage.getItem(BACKUP_KEY)).toBe("{broken");
+    });
+
     it("backs up a structurally invalid v2 payload verbatim", async () => {
       const invalid = JSON.stringify({ schemaVersion: 2, lists: [], tasks: [] });
       const storage = createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: invalid });
