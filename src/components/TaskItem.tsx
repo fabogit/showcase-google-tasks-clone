@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -83,22 +84,31 @@ function isEditableElement(target: EventTarget | null): boolean {
   );
 }
 
+/** Title and notes as the editor last saw them: the reference every draft is diffed against. */
+interface DraftBaseline {
+  readonly title: string;
+  readonly notes: string;
+}
+
 /**
  * Title/notes patch needed to persist the editor drafts, or `null` when there is
- * nothing to save. An empty (whitespace-only) title keeps the previous title.
+ * nothing to save. Each field is compared with its own baseline, NOT with the
+ * current task: a field the user never touched is therefore never written, so a
+ * change made to it from another tab survives. An empty (whitespace-only) title
+ * keeps the previous title.
  */
 function buildDraftPatch(
-  task: TaskEntity,
+  baseline: DraftBaseline,
   titleDraft: string,
   notesDraft: string,
 ): TaskUpdatePatch | null {
   const trimmedTitle = titleDraft.trim();
   const patch: { title?: string; notes?: string } = {};
 
-  if (trimmedTitle && trimmedTitle !== task.title) {
+  if (trimmedTitle && trimmedTitle !== baseline.title) {
     patch.title = trimmedTitle;
   }
-  if (notesDraft !== task.notes) {
+  if (notesDraft !== baseline.notes) {
     patch.notes = notesDraft;
   }
 
@@ -114,7 +124,34 @@ function TaskDetailsEditor({
 }: TaskDetailsEditorProps): ReactElement {
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [notesDraft, setNotesDraft] = useState(task.notes);
+  const [baseline, setBaseline] = useState<DraftBaseline>({
+    title: task.title,
+    notes: task.notes,
+  });
   const titleInputRef = useRef<HTMLInputElement>(null);
+
+  // Remote changes (another tab) arrive as a new `task`. Conflict policy, per field:
+  // - untouched draft (equal to the baseline): follow the remote value, so the
+  //   editor shows fresh data and a later flush does not write the old one back;
+  // - touched draft: the local draft wins. It is the most recent user edit, and the
+  //   flush writes only that field, so the other field keeps its remote value.
+  // Adjusting state while rendering (instead of in an effect) avoids a stale frame.
+  const titleUntouched = titleDraft === baseline.title;
+  const notesUntouched = notesDraft === baseline.notes;
+  const followRemoteTitle = titleUntouched && task.title !== baseline.title;
+  const followRemoteNotes = notesUntouched && task.notes !== baseline.notes;
+  if (followRemoteTitle || followRemoteNotes) {
+    setBaseline({
+      title: followRemoteTitle ? task.title : baseline.title,
+      notes: followRemoteNotes ? task.notes : baseline.notes,
+    });
+    if (followRemoteTitle) {
+      setTitleDraft(task.title);
+    }
+    if (followRemoteNotes) {
+      setNotesDraft(task.notes);
+    }
+  }
 
   useEffect(() => {
     titleInputRef.current?.focus();
@@ -124,41 +161,55 @@ function TaskDetailsEditor({
   // every close path: Done, Escape, Edit re-click, another task opened, task
   // completed or moved) and when the page gets hidden (tab close, app switch on
   // mobile). Cleanups and listeners read the latest values via a ref.
-  const latestRef = useRef({ task, titleDraft, notesDraft, onUpdateTask });
+  const latestRef = useRef({ task, baseline, titleDraft, notesDraft, onUpdateTask });
   useLayoutEffect(() => {
-    latestRef.current = { task, titleDraft, notesDraft, onUpdateTask };
+    latestRef.current = { task, baseline, titleDraft, notesDraft, onUpdateTask };
   });
+
+  // Writes the changed fields. `advanceBaseline` moves the baseline to what was just
+  // saved, so the same edit is not written twice (skipped on unmount: the state is
+  // discarded anyway). Reads only the ref and a stable setter, hence safe in `[]` effects.
+  const flushDraft = useCallback((advanceBaseline: boolean): void => {
+    const latest = latestRef.current;
+    const patch = buildDraftPatch(latest.baseline, latest.titleDraft, latest.notesDraft);
+    if (!patch) {
+      return;
+    }
+    latest.onUpdateTask(latest.task.id, patch);
+    if (advanceBaseline) {
+      const nextBaseline = {
+        title: patch.title ?? latest.baseline.title,
+        notes: patch.notes ?? latest.baseline.notes,
+      };
+      // Also move the ref right away: a close before the next render must not see the
+      // old baseline and write the same edit again.
+      latestRef.current = { ...latest, baseline: nextBaseline };
+      setBaseline(nextBaseline);
+    }
+  }, []);
   useEffect(() => {
-    const flushDraft = () => {
-      const latest = latestRef.current;
-      const patch = buildDraftPatch(latest.task, latest.titleDraft, latest.notesDraft);
-      if (patch) {
-        latest.onUpdateTask(latest.task.id, patch);
-      }
-    };
     const handleVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
-        flushDraft();
+        flushDraft(true);
       }
     };
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-      flushDraft();
+      flushDraft(false);
     };
-  }, []);
+  }, [flushDraft]);
 
   const today = useToday();
   const tomorrow = addCalendarDays(today, 1);
 
   const commitDraft = () => {
-    const patch = buildDraftPatch(task, titleDraft, notesDraft);
-    if (patch) {
-      onUpdateTask(task.id, patch);
-    }
+    flushDraft(true);
     if (!titleDraft.trim()) {
+      // An empty title is not an edit: show the task's current title again.
       setTitleDraft(task.title);
+      setBaseline((previous) => ({ ...previous, title: task.title }));
     }
   };
 
