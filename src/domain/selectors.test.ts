@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
-  selectActiveTaskCount,
   selectGlobalSearchResults,
   selectListTaskGroups,
   selectSidebarCounts,
@@ -113,8 +112,9 @@ const SAMPLE_TASKS: readonly TaskEntity[] = [
 
 describe("selectors", () => {
   it("counts active tasks per list excluding completed tasks", () => {
-    expect(selectActiveTaskCount(SAMPLE_TASKS, "l1")).toBe(3);
-    expect(selectActiveTaskCount(SAMPLE_TASKS, "l2")).toBe(2);
+    const { activeByListId } = selectSidebarCounts(SAMPLE_TASKS);
+    expect(activeByListId.get("l1")).toBe(3);
+    expect(activeByListId.get("l2")).toBe(2);
   });
 
   it("selects active starred tasks sorted by dueDate then updatedAt", () => {
@@ -291,14 +291,15 @@ describe("selectors", () => {
   });
 
   describe("selectSidebarCounts", () => {
-    it("matches the per-list active counts and the starred count of the legacy selectors", () => {
+    it("matches a naive per-list active count and the starred selector", () => {
       const counts = selectSidebarCounts(SAMPLE_TASKS);
 
       expect(counts.starred).toBe(selectStarredTasks(SAMPLE_TASKS).length);
       for (const list of [LIST_1, LIST_2]) {
-        expect(counts.activeByListId.get(list.id) ?? 0).toBe(
-          selectActiveTaskCount(SAMPLE_TASKS, list.id),
-        );
+        const naive = SAMPLE_TASKS.filter(
+          (task) => task.listId === list.id && !task.isCompleted,
+        ).length;
+        expect(counts.activeByListId.get(list.id) ?? 0).toBe(naive);
       }
     });
 

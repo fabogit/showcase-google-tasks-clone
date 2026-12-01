@@ -2,7 +2,12 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { createEmptyWorkspace } from "../domain/schema";
 import type { WorkspaceSnapshotV2 } from "../domain/types";
-import type { LoadWorkspaceResult, TaskRepository } from "../storage/TaskRepository";
+import {
+  StorageError,
+  type LoadWorkspaceResult,
+  type StorageErrorCode,
+  type TaskRepository,
+} from "../storage/TaskRepository";
 import { useWorkspace } from "./useWorkspace";
 
 function createMockRepository(load: () => Promise<LoadWorkspaceResult>) {
@@ -167,6 +172,205 @@ describe("useWorkspace load retry", () => {
     });
     unmount();
     await vi.advanceTimersByTimeAsync(5000);
+
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("useWorkspace cross-tab sync", () => {
+  function createSubscribableRepository() {
+    let emit: ((snapshot: WorkspaceSnapshotV2) => void) | undefined;
+    const unsubscribe = vi.fn<() => void>();
+    const save = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<void>>(() => Promise.resolve());
+    const repository: TaskRepository = {
+      load: () => Promise.resolve({ snapshot: freshSnapshot(), source: "v2" }),
+      save,
+      subscribe: (listener) => {
+        emit = listener;
+        return unsubscribe;
+      },
+    };
+    return {
+      repository,
+      save,
+      unsubscribe,
+      emit: (snapshot: WorkspaceSnapshotV2) => emit?.(snapshot),
+    };
+  }
+
+  const remoteSnapshot: WorkspaceSnapshotV2 = {
+    ...freshSnapshot(),
+    updatedAt: 50,
+    tasks: [
+      {
+        id: "remote-1",
+        listId: "list-1",
+        parentId: null,
+        title: "From another tab",
+        notes: "",
+        dueDate: null,
+        isCompleted: false,
+        isStarred: false,
+        position: 0,
+        createdAt: 50,
+        updatedAt: 50,
+        completedAt: null,
+      },
+    ],
+  };
+
+  it("applies a remote snapshot without echoing it back to storage", async () => {
+    const { repository, save, emit } = createSubscribableRepository();
+    const { result } = renderHook(() => useWorkspace(repository));
+    await waitFor(() => expect(result.current.isHydrating).toBe(false));
+
+    act(() => {
+      emit(remoteSnapshot);
+    });
+
+    expect(result.current.state.snapshot.tasks.map((task) => task.title)).toEqual([
+      "From another tab",
+    ]);
+    // Saving here would ping-pong the write between tabs forever.
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("still saves local edits made after a remote snapshot was applied", async () => {
+    const { repository, save, emit } = createSubscribableRepository();
+    const { result } = renderHook(() => useWorkspace(repository));
+    await waitFor(() => expect(result.current.isHydrating).toBe(false));
+
+    act(() => {
+      emit(remoteSnapshot);
+    });
+    act(() => {
+      result.current.dispatch({
+        type: "ADD_TASK",
+        id: "local-1",
+        listId: "list-1",
+        title: "Local edit",
+        now: 60,
+      });
+    });
+
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0]?.[0].tasks.map((task) => task.id)).toEqual(["remote-1", "local-1"]);
+  });
+
+  it("unsubscribes from the repository on unmount", async () => {
+    const { repository, unsubscribe } = createSubscribableRepository();
+    const { result, unmount } = renderHook(() => useWorkspace(repository));
+    await waitFor(() => expect(result.current.isHydrating).toBe(false));
+
+    unmount();
+
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("useWorkspace save failures", () => {
+  async function renderWithFailingSave(error: unknown) {
+    const { repository, save } = createMockRepository(() =>
+      Promise.resolve({ snapshot: freshSnapshot(), source: "v2" }),
+    );
+    save.mockRejectedValue(error);
+    const hook = renderHook(() => useWorkspace(repository));
+    await waitFor(() => expect(hook.result.current.isHydrating).toBe(false));
+
+    act(() => {
+      hook.result.current.dispatch({
+        type: "ADD_TASK",
+        id: "t1",
+        listId: "list-1",
+        title: "Milk",
+        now: 2,
+      });
+    });
+    return hook;
+  }
+
+  it.each<[StorageErrorCode, string]>([
+    ["QUOTA_EXCEEDED", "Storage quota exceeded"],
+    ["ACCESS_DENIED", "Local storage access is blocked"],
+    ["SERIALIZATION_ERROR", "Unable to serialize"],
+    ["UNKNOWN", "Failed to save workspace changes"],
+  ])("shows a specific warning for %s", async (code, expected) => {
+    const { result } = await renderWithFailingSave(new StorageError(code, "boom"));
+
+    await waitFor(() => expect(result.current.storageWarning).toContain(expected));
+    // A failed save must not discard the in-memory edit.
+    expect(result.current.state.snapshot.tasks).toHaveLength(1);
+  });
+
+  it("falls back to a generic warning for a non-StorageError rejection", async () => {
+    const { result } = await renderWithFailingSave(new Error("network"));
+
+    await waitFor(() =>
+      expect(result.current.storageWarning).toBe(
+        "Failed to save workspace changes to local storage.",
+      ),
+    );
+  });
+
+  it("lets the user dismiss the warning", async () => {
+    const { result } = await renderWithFailingSave(new StorageError("QUOTA_EXCEEDED", "full"));
+    await waitFor(() => expect(result.current.storageWarning).not.toBeNull());
+
+    act(() => {
+      result.current.dismissStorageWarning();
+    });
+
+    expect(result.current.storageWarning).toBeNull();
+  });
+});
+
+describe("useWorkspace unmount during load", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("ignores a load() that resolves after unmount", async () => {
+    let resolveLoad: ((result: LoadWorkspaceResult) => void) | undefined;
+    const { repository, save } = createMockRepository(
+      () =>
+        new Promise<LoadWorkspaceResult>((resolve) => {
+          resolveLoad = resolve;
+        }),
+    );
+    const { result, unmount } = renderHook(() => useWorkspace(repository));
+    const initialSnapshot = result.current.state.snapshot;
+
+    unmount();
+    await act(async () => {
+      resolveLoad?.({
+        snapshot: freshSnapshot(),
+        source: "v2",
+        warning: "must not surface",
+      });
+      await Promise.resolve();
+    });
+
+    expect(result.current.state.snapshot).toBe(initialSnapshot);
+    expect(result.current.isHydrating).toBe(true);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("ignores a load() that rejects after unmount without scheduling a retry", async () => {
+    vi.useFakeTimers();
+    let rejectLoad: ((reason: unknown) => void) | undefined;
+    const { repository, load } = createMockRepository(
+      () =>
+        new Promise<LoadWorkspaceResult>((_resolve, reject) => {
+          rejectLoad = reject;
+        }),
+    );
+    const { unmount } = renderHook(() => useWorkspace(repository));
+
+    unmount();
+    await act(async () => {
+      rejectLoad?.(new Error("late failure"));
+      await vi.advanceTimersByTimeAsync(5000);
+    });
 
     expect(load).toHaveBeenCalledTimes(1);
   });

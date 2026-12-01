@@ -94,6 +94,16 @@ export function compareCalendarDates(a: CalendarDate, b: CalendarDate): number {
 }
 
 /**
+ * Orders optional due dates ascending with undated entries last (`-1 | 0 | 1`).
+ */
+export function compareNullableDueDates(a: CalendarDate | null, b: CalendarDate | null): number {
+  if (a !== null && b !== null) return compareCalendarDates(a, b);
+  if (a !== null) return -1;
+  if (b !== null) return 1;
+  return 0;
+}
+
+/**
  * Classifies a due date relative to `today` (defaults to local today).
  */
 export function classifyDueDate(

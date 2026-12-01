@@ -12,6 +12,7 @@
     "fmt": "vp fmt",
     "fmt:check": "vp fmt --check",
     "test": "vp test run",
+    "test:coverage": "vp test run --coverage",
     "perf": "vp test run --config vitest.perf.config.ts",
     "test:watch": "vp test",
     "typecheck": "tsc -b --noEmit"
@@ -31,6 +32,7 @@
     "@types/react": "^19.3.2",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
+    "@vitest/coverage-v8": "5.1.1",
     "jsdom": "^31.0.1",
     "oxlint-tsgolint": "^7.0.2009",
     "typescript": "^7.0.2",

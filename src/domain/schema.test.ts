@@ -5,6 +5,7 @@ import {
   normalizeTaskPositions,
   parseOrMigrateWorkspace,
   parseWorkspaceSnapshotV2,
+  recoverWorkspace,
 } from "./schema";
 import { WORKSPACE_SCHEMA_VERSION, type TaskEntity } from "./types";
 
@@ -260,6 +261,44 @@ describe("schema validation and migration", () => {
     expect(corruptedBoth.warning).toBeTruthy();
   });
 
+  describe("recoverWorkspace", () => {
+    const options = { now: () => 1, createId: () => "l" };
+
+    it("starts fresh without a warning when nothing was stored", () => {
+      const result = recoverWorkspace({ hasInvalidV2: false }, options);
+      expect(result.source).toBe("fresh");
+      expect(result.warning).toBeUndefined();
+    });
+
+    it("migrates legacy v1 tasks silently when no v2 payload existed", () => {
+      const result = recoverWorkspace(
+        { hasInvalidV2: false, legacyV1Raw: [{ id: "1", text: "Legacy", isCompleted: false }] },
+        options,
+      );
+      expect(result.source).toBe("migrated-v1");
+      expect(result.warning).toBeUndefined();
+    });
+
+    it("warns when legacy v1 tasks replace an unusable v2 payload", () => {
+      const result = recoverWorkspace(
+        { hasInvalidV2: true, legacyV1Raw: [{ id: "1", text: "Legacy", isCompleted: false }] },
+        options,
+      );
+      expect(result.source).toBe("migrated-v1");
+      expect(result.warning).toMatch(/v2 data was invalid/);
+    });
+
+    it("falls back to a fresh workspace with a warning when nothing is recoverable", () => {
+      expect(recoverWorkspace({ hasInvalidV2: true }, options)).toMatchObject({
+        source: "fresh",
+        warning: expect.stringMatching(/corrupted/),
+      });
+      expect(
+        recoverWorkspace({ hasInvalidV2: false, legacyV1Raw: { notAnArray: true } }, options),
+      ).toMatchObject({ source: "fresh", warning: expect.stringMatching(/corrupted/) });
+    });
+  });
+
   describe("active subtask under a completed parent", () => {
     function rawTask(overrides: Record<string, unknown>) {
       return {
@@ -353,5 +392,79 @@ describe("schema validation and migration", () => {
     const normalized = normalizeTaskPositions(tasks);
     expect(normalized.find((t) => t.id === "a")?.position).toBe(0);
     expect(normalized.find((t) => t.id === "b")?.position).toBe(1);
+  });
+
+  describe("untrusted entity validation", () => {
+    const validList = { id: "l1", title: "Work", sortMode: "manual", createdAt: 1, updatedAt: 1 };
+    const validTask = {
+      id: "t1",
+      listId: "l1",
+      parentId: null,
+      title: "Task",
+      notes: "",
+      dueDate: null,
+      isCompleted: false,
+      isStarred: false,
+      position: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      completedAt: null,
+    };
+
+    function parse(overrides: { lists?: unknown[]; tasks?: unknown[]; updatedAt?: unknown }) {
+      return parseWorkspaceSnapshotV2({
+        schemaVersion: 2,
+        updatedAt: 99,
+        lists: [validList],
+        tasks: [],
+        ...overrides,
+      });
+    }
+
+    it.each([
+      ["a non-object entry", "nope"],
+      ["an empty id", { ...validList, id: "" }],
+      ["a blank title", { ...validList, title: "   " }],
+      ["an unknown sort mode", { ...validList, sortMode: "random" }],
+      ["a non-finite createdAt", { ...validList, createdAt: Number.NaN }],
+    ])("drops a list with %s and rejects the snapshot when none is left", (_label, list) => {
+      expect(parse({ lists: [list] })).toBeNull();
+    });
+
+    it("keeps the first of two lists sharing an id and drops invalid siblings", () => {
+      const snapshot = parse({
+        lists: [validList, { ...validList, title: "Duplicate" }, { ...validList, id: "" }],
+      });
+      expect(snapshot?.lists).toEqual([validList]);
+    });
+
+    it.each([
+      ["a task in an unknown list", { ...validTask, listId: "ghost" }],
+      ["a non-string notes field", { ...validTask, notes: 5 }],
+      ["a non-boolean isCompleted", { ...validTask, isCompleted: "yes" }],
+      ["a non-string parentId", { ...validTask, parentId: 3 }],
+      ["an empty-string parentId", { ...validTask, parentId: "" }],
+      ["an invalid dueDate", { ...validTask, dueDate: "2025-13-45" }],
+      ["a non-numeric completedAt", { ...validTask, completedAt: "later" }],
+      ["a duplicate id", validTask],
+    ])("drops a task with %s but keeps the valid one", (_label, task) => {
+      const snapshot = parse({ tasks: [validTask, task] });
+      expect(snapshot?.tasks.map((entry) => entry.id)).toEqual(["t1"]);
+    });
+
+    it("stamps completedAt from updatedAt when a completed task has none", () => {
+      const snapshot = parse({
+        tasks: [{ ...validTask, isCompleted: true, completedAt: null, updatedAt: 42 }],
+      });
+      expect(snapshot?.tasks[0]).toMatchObject({ isCompleted: true, completedAt: 42 });
+    });
+
+    it("falls back to the newest list timestamp when the root updatedAt is missing", () => {
+      const snapshot = parse({
+        lists: [validList, { ...validList, id: "l2", updatedAt: 7 }],
+        updatedAt: undefined,
+      });
+      expect(snapshot?.updatedAt).toBe(7);
+    });
   });
 });
