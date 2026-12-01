@@ -4,6 +4,7 @@ import type { WorkspaceSnapshotV2 } from "../domain/types";
 import {
   LEGACY_V1_STORAGE_KEY,
   LocalStorageTaskRepository,
+  WORKSPACE_V2_BACKUP_KEY_PREFIX,
   WORKSPACE_V2_STORAGE_KEY,
 } from "./LocalStorageTaskRepository";
 import { StorageError } from "./TaskRepository";
@@ -86,6 +87,102 @@ describe("LocalStorageTaskRepository", () => {
     const result = await repo.load();
     expect(result.source).toBe("fresh");
     expect(result.warning).toBeTruthy();
+  });
+
+  describe("unreadable v2 payload protection", () => {
+    const BACKUP_KEY = `${WORKSPACE_V2_BACKUP_KEY_PREFIX}300`;
+
+    function createRepo(storage: Storage) {
+      return new LocalStorageTaskRepository({
+        storage,
+        now: () => 300,
+        createId: () => "fresh-list",
+      });
+    }
+
+    it("backs up corrupt JSON before falling back and names the backup key", async () => {
+      const storage = createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{not-valid-json" });
+
+      const result = await createRepo(storage).load();
+
+      expect(result.source).toBe("fresh");
+      expect(result.persistence ?? "enabled").toBe("enabled");
+      expect(result.warning).toContain(BACKUP_KEY);
+      expect(storage.getItem(BACKUP_KEY)).toBe("{not-valid-json");
+    });
+
+    it("backs up a structurally invalid v2 payload verbatim", async () => {
+      const invalid = JSON.stringify({ schemaVersion: 2, lists: [], tasks: [] });
+      const storage = createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: invalid });
+
+      const result = await createRepo(storage).load();
+
+      expect(result.source).toBe("fresh");
+      expect(result.persistence ?? "enabled").toBe("enabled");
+      expect(result.warning).toContain(BACKUP_KEY);
+      expect(storage.getItem(BACKUP_KEY)).toBe(invalid);
+    });
+
+    it("disables persistence and leaves a future-version payload untouched", async () => {
+      const future = JSON.stringify({ schemaVersion: 3, lists: [], tasks: [], extra: true });
+      const storage = createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: future });
+
+      const result = await createRepo(storage).load();
+
+      expect(result.persistence).toBe("disabled");
+      expect(result.warning).toContain(WORKSPACE_V2_STORAGE_KEY);
+      expect(storage.getItem(WORKSPACE_V2_STORAGE_KEY)).toBe(future);
+      expect(storage.length).toBe(1);
+    });
+
+    it("does not migrate legacy v1 over a future-version payload", async () => {
+      const future = JSON.stringify({ schemaVersion: 9 });
+      const storage = createMemoryStorage({
+        [WORKSPACE_V2_STORAGE_KEY]: future,
+        [LEGACY_V1_STORAGE_KEY]: JSON.stringify([{ id: "a", text: "Milk", isCompleted: false }]),
+      });
+
+      const result = await createRepo(storage).load();
+
+      expect(result.persistence).toBe("disabled");
+      expect(storage.getItem(WORKSPACE_V2_STORAGE_KEY)).toBe(future);
+    });
+
+    it("disables persistence when the backup write fails (quota)", async () => {
+      const storage = createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{broken" });
+      const originalSetItem = storage.setItem.bind(storage);
+      storage.setItem = (key, value) => {
+        if (key.startsWith(WORKSPACE_V2_BACKUP_KEY_PREFIX)) {
+          throw new DOMException("Full", "QuotaExceededError");
+        }
+        originalSetItem(key, value);
+      };
+
+      const result = await createRepo(storage).load();
+
+      expect(result.persistence).toBe("disabled");
+      expect(result.warning).toContain("could not be backed up");
+      expect(storage.getItem(WORKSPACE_V2_STORAGE_KEY)).toBe("{broken");
+    });
+
+    it("does not overwrite unreadable data with a legacy migration when the backup fails", async () => {
+      const storage = createMemoryStorage({
+        [WORKSPACE_V2_STORAGE_KEY]: "{broken",
+        [LEGACY_V1_STORAGE_KEY]: JSON.stringify([{ id: "a", text: "Milk", isCompleted: false }]),
+      });
+      const originalSetItem = storage.setItem.bind(storage);
+      storage.setItem = (key, value) => {
+        if (key.startsWith(WORKSPACE_V2_BACKUP_KEY_PREFIX)) {
+          throw new DOMException("Full", "QuotaExceededError");
+        }
+        originalSetItem(key, value);
+      };
+
+      const result = await createRepo(storage).load();
+
+      expect(result.persistence).toBe("disabled");
+      expect(storage.getItem(WORKSPACE_V2_STORAGE_KEY)).toBe("{broken");
+    });
   });
 
   it("falls back to memory-only fresh workspace when storage is unavailable or throws", async () => {

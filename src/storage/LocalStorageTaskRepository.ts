@@ -1,5 +1,6 @@
 import {
   createEmptyWorkspace,
+  isNewerSchemaVersion,
   parseOrMigrateWorkspace,
   parseWorkspaceSnapshotV2,
   type WorkspaceFactoryOptions,
@@ -9,6 +10,7 @@ import { StorageError, type LoadWorkspaceResult, type TaskRepository } from "./T
 
 export const WORKSPACE_V2_STORAGE_KEY = "googleTasksClone.workspace.v2";
 export const LEGACY_V1_STORAGE_KEY = "gugleTascTasks";
+export const WORKSPACE_V2_BACKUP_KEY_PREFIX = `${WORKSPACE_V2_STORAGE_KEY}.backup-`;
 
 const CORRUPT_JSON_SENTINEL = Symbol("corrupt-json");
 
@@ -119,6 +121,16 @@ export class LocalStorageTaskRepository implements TaskRepository {
       }
     }
 
+    if (v2Text !== null && isNewerSchemaVersion(v2Raw)) {
+      // Written by a newer app version (e.g. after a deploy rollback): never overwrite it.
+      return {
+        snapshot: createEmptyWorkspace(this.factoryOptions),
+        source: "fresh",
+        persistence: "disabled",
+        warning: `Saved data under "${WORKSPACE_V2_STORAGE_KEY}" was written by a newer version of the app. It is left untouched and changes in this session will not be saved.`,
+      };
+    }
+
     let legacyText: string | null = null;
     try {
       legacyText = this.storage.getItem(LEGACY_V1_STORAGE_KEY);
@@ -130,6 +142,42 @@ export class LocalStorageTaskRepository implements TaskRepository {
 
     const resolved = parseOrMigrateWorkspace({ v2Raw, legacyV1Raw }, this.factoryOptions);
 
+    if (v2Text !== null) {
+      // The v2 payload is unusable and the fallback below would overwrite it on
+      // the next save: keep a raw copy first, or stop persisting if we cannot.
+      const backupKey = this.backupRawPayload(v2Text);
+      if (backupKey === null) {
+        return {
+          ...resolved,
+          persistence: "disabled",
+          warning: `Saved data under "${WORKSPACE_V2_STORAGE_KEY}" is unreadable and could not be backed up. It is left untouched and changes in this session will not be saved.`,
+        };
+      }
+      const prefix = resolved.warning ? `${resolved.warning} ` : "";
+      return await this.finalizeResolved({
+        ...resolved,
+        warning: `${prefix}The original data was copied to "${backupKey}".`,
+      });
+    }
+
+    return await this.finalizeResolved(resolved);
+  }
+
+  private backupRawPayload(rawText: string): string | null {
+    if (!this.storage) {
+      return null;
+    }
+    const now = this.factoryOptions.now ?? Date.now;
+    const backupKey = `${WORKSPACE_V2_BACKUP_KEY_PREFIX}${now()}`;
+    try {
+      this.storage.setItem(backupKey, rawText);
+      return backupKey;
+    } catch {
+      return null;
+    }
+  }
+
+  private async finalizeResolved(resolved: LoadWorkspaceResult): Promise<LoadWorkspaceResult> {
     if (resolved.source === "migrated-v1") {
       try {
         await this.save(resolved.snapshot);

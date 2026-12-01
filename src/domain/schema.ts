@@ -188,6 +188,19 @@ function parseTaskEntity(raw: unknown, validListIds: ReadonlySet<string>): TaskE
 }
 
 /**
+ * True when `raw` looks like a workspace written by a newer app version
+ * (numeric `schemaVersion` greater than the one this build supports).
+ * Such payloads must never be overwritten by this build.
+ */
+export function isNewerSchemaVersion(raw: unknown): boolean {
+  return (
+    isRecord(raw) &&
+    typeof raw.schemaVersion === "number" &&
+    raw.schemaVersion > WORKSPACE_SCHEMA_VERSION
+  );
+}
+
+/**
  * Strictly validates an untrusted value as a `WorkspaceSnapshotV2`.
  * Enforces 1-level subtask invariants, deduplicates IDs, and normalizes positions.
  */

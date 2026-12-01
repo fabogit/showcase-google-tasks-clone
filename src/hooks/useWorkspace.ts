@@ -7,13 +7,19 @@ import {
   type WorkspaceAction,
 } from "../domain/workspaceReducer";
 import { LocalStorageTaskRepository } from "../storage/LocalStorageTaskRepository";
-import { StorageError, type TaskRepository } from "../storage/TaskRepository";
+import {
+  StorageError,
+  type PersistenceStatus,
+  type TaskRepository,
+} from "../storage/TaskRepository";
 
 export interface UseWorkspaceResult {
   readonly state: WorkspaceState;
   readonly dispatch: React.Dispatch<WorkspaceAction>;
   readonly isHydrating: boolean;
   readonly storageWarning: string | null;
+  /** `disabled`: changes live only in this session and `save()` is never called. */
+  readonly persistence: PersistenceStatus;
   readonly dismissStorageWarning: () => void;
 }
 
@@ -48,6 +54,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   );
   const [hydratedRepository, setHydratedRepository] = useState<TaskRepository | null>(null);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const [persistence, setPersistence] = useState<PersistenceStatus>("enabled");
 
   const isHydrating = hydratedRepository !== activeRepository;
   const skipNextSaveSnapshotRef = useRef<WorkspaceSnapshotV2 | null>(null);
@@ -64,6 +71,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
         skipNextSaveSnapshotRef.current = result.snapshot;
         dispatch({ type: "HYDRATE", snapshot: result.snapshot });
         setStorageWarning(result.warning ?? null);
+        setPersistence(result.persistence ?? "enabled");
         setHydratedRepository(activeRepository);
       })
       .catch(() => {
@@ -87,7 +95,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   }, [activeRepository]);
 
   useEffect(() => {
-    if (isHydrating) {
+    if (isHydrating || persistence === "disabled") {
       return;
     }
     if (state.snapshot === skipNextSaveSnapshotRef.current) {
@@ -98,7 +106,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     void activeRepository.save(state.snapshot).catch((error: unknown) => {
       setStorageWarning(formatStorageSaveError(error));
     });
-  }, [activeRepository, isHydrating, state.snapshot]);
+  }, [activeRepository, isHydrating, persistence, state.snapshot]);
 
   const dismissStorageWarning = useCallback(() => {
     setStorageWarning(null);
@@ -109,6 +117,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     dispatch,
     isHydrating,
     storageWarning,
+    persistence,
     dismissStorageWarning,
   };
 }
