@@ -94,6 +94,7 @@
 #### Core Entities (`src/domain/types.ts`)
 
 ```typescript
+// Defined in src/domain/calendarDate.ts and imported by types.ts
 export type CalendarDate = `${number}-${string}-${string}`; // Local YYYY-MM-DD
 export type SortMode = "manual" | "dueDate" | "title";
 
@@ -135,6 +136,8 @@ export interface WorkspaceSnapshotV2 {
 | `googleTasksClone.workspace.v2` | `WorkspaceSnapshotV2` (JSON)        | Validated v2 lists and tasks workspace.                           |
 | `gugleTascTasks`                | `LegacyTaskV1[]` (JSON)             | Legacy v1 task array, automatically migrated to v2 on first load. |
 | `themePreference`               | `"light"` \| `"dark"` \| `"system"` | User theme preference synced across tabs and OS preferences.      |
+
+> **Known limitation: multi-tab editing.** Tabs stay in sync through `storage` events, but every save writes the whole workspace snapshot under a single key (last-writer-wins, no merge). If two tabs edit concurrently, the later write replaces the earlier one and a change can be lost. This is tracked in [#8](https://github.com/fabogit/showcase-google-tasks-clone/issues/8) (per-entity merge with tombstones).
 
 ---
 
