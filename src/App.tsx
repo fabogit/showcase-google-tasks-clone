@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState, type ReactElement } from "react";
+import { useCallback, useDeferredValue, useMemo, useRef, useState, type ReactElement } from "react";
 import AddTaskForm from "./components/AddTaskForm";
 import { CompletedSection } from "./components/CompletedSection";
 import { Header } from "./components/Header";
@@ -61,7 +61,11 @@ function App({ repository }: AppProps): ReactElement {
 
   const listTitleById = useMemo(() => new Map(lists.map((list) => [list.id, list.title])), [lists]);
 
-  const trimmedSearch = searchQuery.trim();
+  // The input stays bound to `searchQuery` (immediate); the results derive from the deferred value so
+  // a keystroke's urgent render does not wait on filtering and re-rendering the result list. Only
+  // effective together with the React Compiler, which lets the unchanged results subtree bail out.
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const trimmedSearch = deferredSearchQuery.trim();
   const isSearching = trimmedSearch.length > 0;
 
   const globalSearchResults = useMemo(
