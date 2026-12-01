@@ -11,6 +11,8 @@ export interface ScenarioResult {
   readonly commitCount: number;
   /** Component name → total renders over all commits (primary metric). */
   readonly totalRenders: Readonly<Record<string, number>>;
+  /** Component name → renders per individual commit, in commit order. */
+  readonly commitRenders: readonly Readonly<Record<string, number>>[];
   /** Component name → renders in the FIRST commit only (the urgent/input-visible one). */
   readonly firstCommitRenders: Readonly<Record<string, number>>;
   /** Sum of `<Profiler>` actualDuration in ms. Indicative only under jsdom. */
@@ -112,6 +114,7 @@ export async function createScenarioRunner(
         scenario,
         commitCount: commits.length,
         totalRenders: sumTallies(commits),
+        commitRenders: commits,
         firstCommitRenders: commits[0] ?? {},
         actualDurationMs: profilerDurations.reduce((sum, value) => sum + value, 0),
         firstCommitDurationMs: profilerDurations[0] ?? 0,
@@ -158,6 +161,11 @@ export function formatReport(results: readonly ScenarioResult[]): string {
       (name) => `${name}=${result.firstCommitRenders[name] ?? 0}`,
     );
     lines.push(`- ${result.scenario}: ${parts.join(", ")}`);
+  }
+  lines.push("", "TaskItem renders per commit, in commit order:");
+  for (const result of results) {
+    const perCommit = result.commitRenders.map((tally) => tally["TaskItem"] ?? 0);
+    lines.push(`- ${result.scenario}: [${perCommit.join(", ")}]`);
   }
   return lines.join("\n");
 }
