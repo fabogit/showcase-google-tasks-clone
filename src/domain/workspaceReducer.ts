@@ -1,11 +1,14 @@
 import type { CalendarDate } from "./calendarDate";
 import { normalizeTaskPositions } from "./schema";
-import type {
-  SortMode,
-  TaskEntity,
-  TaskListEntity,
-  WorkspaceSnapshotV2,
-  WorkspaceState,
+import {
+  MAX_LIST_TITLE_LENGTH,
+  MAX_TASK_NOTES_LENGTH,
+  MAX_TASK_TITLE_LENGTH,
+  type SortMode,
+  type TaskEntity,
+  type TaskListEntity,
+  type WorkspaceSnapshotV2,
+  type WorkspaceState,
 } from "./types";
 
 export type WorkspaceAction =
@@ -83,17 +86,20 @@ export type WorkspaceAction =
       readonly taskId: string;
       readonly targetListId: string;
       readonly now: number;
+      readonly undoId: string;
     }
   | {
       readonly type: "INDENT_TASK";
       readonly taskId: string;
       readonly targetParentId: string;
       readonly now: number;
+      readonly undoId: string;
     }
   | {
       readonly type: "OUTDENT_TASK";
       readonly taskId: string;
       readonly now: number;
+      readonly undoId: string;
     }
   | {
       readonly type: "REORDER_TASKS";
@@ -101,9 +107,30 @@ export type WorkspaceAction =
       readonly parentId: string | null;
       readonly orderedTaskIds: readonly string[];
       readonly now: number;
+      /** Only used when the reorder switches the list to manual sorting. */
+      readonly undoId: string;
     }
   | { readonly type: "UNDO" }
   | { readonly type: "DISMISS_UNDO" };
+
+/**
+ * Length cap for an edit of an existing field. Data saved before the limits
+ * existed may already be longer: it is never truncated (grandfathering), so an
+ * edit may shorten such a value but cannot make it longer than it currently is.
+ * New text (ADD_*) has no existing value and is capped at the plain limit.
+ */
+function editLimit(limit: number, currentValue: string): number {
+  return Math.max(limit, currentValue.length);
+}
+
+/** Trims, then clamps to `maxLength`; an empty result means "invalid title". */
+function normalizeTitle(value: string, maxLength: number): string {
+  return value.trim().slice(0, maxLength).trimEnd();
+}
+
+function clampNotes(value: string, maxLength: number = MAX_TASK_NOTES_LENGTH): string {
+  return value.slice(0, maxLength);
+}
 
 export function createInitialWorkspaceState(snapshot: WorkspaceSnapshotV2): WorkspaceState {
   return {
@@ -153,7 +180,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     }
 
     case "ADD_LIST": {
-      const title = action.title.trim();
+      const title = normalizeTitle(action.title, MAX_LIST_TITLE_LENGTH);
       if (!title || lists.some((list) => list.id === action.id)) {
         return state;
       }
@@ -170,13 +197,13 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     }
 
     case "RENAME_LIST": {
-      const title = action.title.trim();
-      if (!title) {
+      const target = lists.find((list) => list.id === action.listId);
+      if (!target) {
         return state;
       }
 
-      const target = lists.find((list) => list.id === action.listId);
-      if (!target || target.title === title) {
+      const title = normalizeTitle(action.title, editLimit(MAX_LIST_TITLE_LENGTH, target.title));
+      if (!title || target.title === title) {
         return state;
       }
 
@@ -222,7 +249,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     }
 
     case "ADD_TASK": {
-      const title = action.title.trim();
+      const title = normalizeTitle(action.title, MAX_TASK_TITLE_LENGTH);
       if (!title) {
         return state;
       }
@@ -251,7 +278,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         listId: action.listId,
         parentId,
         title,
-        notes: action.notes ?? "",
+        notes: clampNotes(action.notes ?? ""),
         dueDate: action.dueDate ?? null,
         isCompleted: false,
         isStarred: action.isStarred ?? false,
@@ -273,14 +300,20 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
 
       let nextTitle = target.title;
       if (action.patch.title !== undefined) {
-        const trimmedTitle = action.patch.title.trim();
+        const trimmedTitle = normalizeTitle(
+          action.patch.title,
+          editLimit(MAX_TASK_TITLE_LENGTH, target.title),
+        );
         if (!trimmedTitle) {
           return state;
         }
         nextTitle = trimmedTitle;
       }
 
-      const nextNotes = action.patch.notes !== undefined ? action.patch.notes : target.notes;
+      const nextNotes =
+        action.patch.notes !== undefined
+          ? clampNotes(action.patch.notes, editLimit(MAX_TASK_NOTES_LENGTH, target.notes))
+          : target.notes;
       const nextDueDate =
         action.patch.dueDate !== undefined ? action.patch.dueDate : target.dueDate;
 
@@ -341,7 +374,9 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         });
       }
 
-      // Reopening a root task also reopens all of its completed subtasks.
+      // Reopening a root task reopens only the subtasks closed by the completion
+      // cascade, which stamps them with the parent's exact `completedAt`; subtasks
+      // the user completed independently (earlier timestamp) keep their progress.
       // Reopening a subtask also reopens its completed parent so no active
       // subtask remains orphaned under a completed parent.
       const reopenParentId = target.parentId;
@@ -355,7 +390,13 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             updatedAt: action.now,
           };
         }
-        if (isReopeningRoot && task.parentId === target.id && task.isCompleted) {
+        if (
+          isReopeningRoot &&
+          task.parentId === target.id &&
+          task.isCompleted &&
+          task.completedAt !== null &&
+          task.completedAt === target.completedAt
+        ) {
           return {
             ...task,
             isCompleted: false,
@@ -474,7 +515,11 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       });
 
       const nextTasks = normalizeTaskPositions(movedTasks);
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now);
+      const targetList = lists.find((list) => list.id === action.targetListId);
+      return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
+        id: action.undoId,
+        label: `Moved to "${targetList?.title ?? ""}"`,
+      });
     }
 
     case "INDENT_TASK": {
@@ -510,7 +555,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       );
 
       const nextTasks = normalizeTaskPositions(indented);
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now);
+      return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
+        id: action.undoId,
+        label: `Made subtask of "${targetParent.title}"`,
+      });
     }
 
     case "OUTDENT_TASK": {
@@ -534,7 +582,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       );
 
       const nextTasks = normalizeTaskPositions(outdented);
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now);
+      return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
+        id: action.undoId,
+        label: "Moved to top level",
+      });
     }
 
     case "REORDER_TASKS": {
@@ -559,24 +610,38 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         const nextPosition =
           explicitOrder !== undefined ? explicitOrder : baseUnmatchedOffset + task.position;
 
-        return {
-          ...task,
-          position: nextPosition,
-          updatedAt: action.now,
-        };
+        return { ...task, position: nextPosition };
       });
 
-      const nextTasks = normalizeTaskPositions(reordered);
-      const nextLists =
-        action.parentId === null && list.sortMode !== "manual"
-          ? lists.map((item) =>
-              item.id === action.listId
-                ? { ...item, sortMode: "manual" as const, updatedAt: action.now }
-                : item,
-            )
-          : lists;
+      // Only siblings whose final position actually changed are touched: bumping
+      // `updatedAt` on unmoved tasks would reshuffle Starred and search ordering,
+      // which tie-break on it.
+      const previousById = new Map(tasks.map((task) => [task.id, task]));
+      const nextTasks = normalizeTaskPositions(reordered).map((task) => {
+        const previous = previousById.get(task.id);
+        const isSibling = task.listId === action.listId && task.parentId === action.parentId;
+        return isSibling && previous && previous.position !== task.position
+          ? { ...task, updatedAt: action.now }
+          : task;
+      });
+      const switchesToManual = action.parentId === null && list.sortMode !== "manual";
+      const nextLists = switchesToManual
+        ? lists.map((item) =>
+            item.id === action.listId
+              ? { ...item, sortMode: "manual" as const, updatedAt: action.now }
+              : item,
+          )
+        : lists;
 
-      return withUpdatedSnapshot(state, nextLists, nextTasks, action.now);
+      // A plain manual reorder is visible and trivially redone by dragging again;
+      // only the implicit Date/Title -> "My order" switch is surprising enough to undo.
+      return withUpdatedSnapshot(
+        state,
+        nextLists,
+        nextTasks,
+        action.now,
+        switchesToManual ? { id: action.undoId, label: "Sorting changed to My order" } : undefined,
+      );
     }
 
     case "UNDO": {

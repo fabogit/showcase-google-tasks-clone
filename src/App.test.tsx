@@ -49,6 +49,76 @@ describe("App Google Tasks core workflows", () => {
     expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
   });
 
+  it("files tasks created from Starred into the last visited list and shows its badge", async () => {
+    const user = userEvent.setup();
+    render(<App repository={new LocalStorageTaskRepository()} />);
+    await screen.findByText("No tasks yet. Add one!");
+
+    await user.click(screen.getByRole("button", { name: "Create new list" }));
+    await user.type(screen.getByLabelText("New list name"), "Work{Enter}");
+    const nav = screen.getByRole("navigation", { name: "Task lists" });
+
+    // Visit My Tasks, then Work (the last visited list), then Starred.
+    await user.click(within(nav).getByRole("button", { name: /^My Tasks/ }));
+    await user.click(within(nav).getByRole("button", { name: /^Work/ }));
+    await user.click(within(nav).getByRole("button", { name: /Starred/ }));
+    await user.type(screen.getByLabelText("New task text"), "Urgent call");
+    await user.click(screen.getByRole("button", { name: "Add Task" }));
+
+    const row = screen.getByText("Urgent call").closest(".task-item") as HTMLElement;
+    expect(within(row).getByText("Work", { selector: ".task-list-badge" })).toBeInTheDocument();
+
+    await user.click(within(nav).getByRole("button", { name: /^Work/ }));
+    expect(screen.getByText("Urgent call")).toBeInTheDocument();
+
+    // Starred falls back to the first list once the last visited one is deleted.
+    await user.click(screen.getByRole("button", { name: 'Delete list "Work"' }));
+    await user.click(within(nav).getByRole("button", { name: /Starred/ }));
+    await user.type(screen.getByLabelText("New task text"), "After delete");
+    await user.click(screen.getByRole("button", { name: "Add Task" }));
+    const fallbackRow = screen.getByText("After delete").closest(".task-item") as HTMLElement;
+    expect(
+      within(fallbackRow).getByText("My Tasks", { selector: ".task-list-badge" }),
+    ).toBeInTheDocument();
+  });
+
+  it("caps task, notes and list inputs at the Google Tasks limits", async () => {
+    const user = userEvent.setup();
+    render(<App repository={new LocalStorageTaskRepository()} />);
+    await screen.findByText("No tasks yet. Add one!");
+
+    expect(screen.getByLabelText("New task text")).toHaveAttribute("maxLength", "1024");
+
+    await user.type(screen.getByLabelText("New task text"), "Buy milk");
+    await user.click(screen.getByRole("button", { name: "Add Task" }));
+    await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+    expect(screen.getByLabelText('Edit title for "Buy milk"')).toHaveAttribute("maxLength", "1024");
+    expect(screen.getByLabelText("Task notes")).toHaveAttribute("maxLength", "8192");
+
+    await user.click(screen.getByRole("button", { name: "Create new list" }));
+    expect(screen.getByLabelText("New list name")).toHaveAttribute("maxLength", "1024");
+  });
+
+  it("offers Undo for indent and outdent with distinct snackbar labels", async () => {
+    const user = userEvent.setup();
+    render(<App repository={new LocalStorageTaskRepository()} />);
+    await screen.findByText("No tasks yet. Add one!");
+    for (const title of ["Parent", "Child"]) {
+      await user.type(screen.getByLabelText("New task text"), title);
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+    }
+    // Newest root is listed first: "Child" above "Parent", so "Parent" can indent under "Child".
+    await user.click(screen.getByRole("button", { name: 'Make "Parent" a subtask' }));
+    // dnd-kit adds its own live regions with role=status once subtasks exist.
+    expect(document.querySelector(".undo-snackbar")).toHaveTextContent('Made subtask of "Child"');
+
+    await user.click(screen.getByRole("button", { name: 'Move "Parent" to top level' }));
+    expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Moved to top level");
+
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.getByRole("button", { name: 'Move "Parent" to top level' })).toBeInTheDocument();
+  });
+
   describe("task details editor autosave", () => {
     async function renderWithTasks(...titles: string[]) {
       const user = userEvent.setup();
@@ -191,6 +261,14 @@ describe("App Google Tasks core workflows", () => {
       name: "My Tasks",
     }) as HTMLOptionElement;
     await user.selectOptions(moveSelect, myTasksOption.value);
+    expect(screen.queryByText("Quarterly report")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent('Moved to "My Tasks"');
+
+    // Undo brings it back to Work, then move it again
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.getByText("Quarterly report")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: 'Edit task "Quarterly report"' }));
+    await user.selectOptions(screen.getByLabelText("Move to list"), myTasksOption.value);
     expect(screen.queryByText("Quarterly report")).not.toBeInTheDocument();
 
     // Verify it appears in Starred with My Tasks badge, and add another starred task

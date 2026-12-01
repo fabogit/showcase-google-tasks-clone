@@ -251,4 +251,41 @@ describe("selectors", () => {
     expect(filtered.completedItems[0].task.id).toBe("cp-root");
     expect(filtered.completedItems[0].subtasks.map((s) => s.id)).toEqual(["cp-sub-1"]);
   });
+
+  it("exposes the total subtask count including completed and search-filtered subtasks", () => {
+    const base = {
+      listId: "l1",
+      notes: "",
+      dueDate: null,
+      isStarred: false,
+      position: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    } as const;
+    const tasks: TaskEntity[] = [
+      { ...base, id: "p", parentId: null, title: "Parent", isCompleted: false, completedAt: null },
+      { ...base, id: "a", parentId: "p", title: "Active", isCompleted: false, completedAt: null },
+      { ...base, id: "d", parentId: "p", title: "Done", isCompleted: true, completedAt: 5 },
+      {
+        ...base,
+        id: "q",
+        parentId: null,
+        title: "Childless",
+        isCompleted: false,
+        completedAt: null,
+      },
+    ];
+
+    const all = selectListTaskGroups(tasks, LIST_1);
+    const parent = all.activeItems.find((item) => item.task.id === "p");
+    expect(parent?.subtasks.map((s) => s.id)).toEqual(["a"]);
+    expect(parent?.totalSubtaskCount).toBe(2);
+    expect(all.activeItems.find((item) => item.task.id === "q")?.totalSubtaskCount).toBe(0);
+
+    // Searching narrows the visible subtasks but not the count used by the indent guard.
+    const filtered = selectListTaskGroups(tasks, LIST_1, "active");
+    expect(filtered.activeItems).toHaveLength(1);
+    expect(filtered.activeItems[0].subtasks.map((s) => s.id)).toEqual(["a"]);
+    expect(filtered.activeItems[0].totalSubtaskCount).toBe(2);
+  });
 });

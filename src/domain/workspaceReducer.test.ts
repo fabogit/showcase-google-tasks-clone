@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { createEmptyWorkspace } from "./schema";
+import { MAX_LIST_TITLE_LENGTH, MAX_TASK_NOTES_LENGTH, MAX_TASK_TITLE_LENGTH } from "./types";
 import {
   createInitialWorkspaceState,
   workspaceReducer,
@@ -121,15 +122,13 @@ describe("workspaceReducer", () => {
       { type: "UPDATE_TASK", taskId: "p", patch: { title: "P2" }, now: 30 },
       { type: "TOGGLE_TASK_STARRED", taskId: "p", now: 30 },
       { type: "TOGGLE_TASK_COMPLETED", taskId: "z", now: 30, undoId: "unused" }, // reopen
-      { type: "MOVE_TASK_TO_LIST", taskId: "p", targetListId: "list-2", now: 30 },
-      { type: "OUTDENT_TASK", taskId: "c", now: 30 },
-      { type: "INDENT_TASK", taskId: "x", targetParentId: "p", now: 30 },
       {
         type: "REORDER_TASKS",
         listId: "list-1",
         parentId: null,
         orderedTaskIds: ["x", "p"],
         now: 30,
+        undoId: "u-test",
       },
     ];
 
@@ -193,7 +192,7 @@ describe("workspaceReducer", () => {
     expect(byId.get("p1")?.isCompleted).toBe(false);
     expect(byId.get("c2")?.isCompleted).toBe(true);
 
-    // Completing parent again completes remaining active child, and reopening parent reopens all subtasks
+    // Completing parent again completes the remaining active child (c1, now=40).
     state = workspaceReducer(state, {
       type: "TOGGLE_TASK_COMPLETED",
       taskId: "p1",
@@ -202,13 +201,54 @@ describe("workspaceReducer", () => {
     });
     expect(state.snapshot.tasks.every((t) => t.isCompleted)).toBe(true);
 
+    // Reopening the parent only reopens the subtask closed by this cascade (c1).
+    // c2 was completed at now=20, i.e. before this cascade, so it stays completed.
     state = workspaceReducer(state, {
       type: "TOGGLE_TASK_COMPLETED",
       taskId: "p1",
       now: 50,
       undoId: "u4",
     });
-    expect(state.snapshot.tasks.every((t) => !t.isCompleted)).toBe(true);
+    const reopened = new Map(state.snapshot.tasks.map((t) => [t.id, t]));
+    expect(reopened.get("p1")?.isCompleted).toBe(false);
+    expect(reopened.get("c1")?.isCompleted).toBe(false);
+    expect(reopened.get("c2")?.isCompleted).toBe(true);
+  });
+
+  it("reopening a parent keeps subtasks that were completed independently", () => {
+    let state = applyActions([
+      { type: "ADD_TASK", id: "p", listId: "list-1", title: "Parent", now: 10 },
+      { type: "ADD_TASK", id: "done", listId: "list-1", parentId: "p", title: "Done", now: 11 },
+      { type: "ADD_TASK", id: "open", listId: "list-1", parentId: "p", title: "Open", now: 12 },
+    ]);
+
+    // The user finishes one subtask on its own, then completes the parent.
+    state = workspaceReducer(state, {
+      type: "TOGGLE_TASK_COMPLETED",
+      taskId: "done",
+      now: 20,
+      undoId: "u1",
+    });
+    state = workspaceReducer(state, {
+      type: "TOGGLE_TASK_COMPLETED",
+      taskId: "p",
+      now: 30,
+      undoId: "u2",
+    });
+    let byId = new Map(state.snapshot.tasks.map((t) => [t.id, t]));
+    expect(byId.get("done")?.completedAt).toBe(20);
+    expect(byId.get("open")?.completedAt).toBe(30); // closed by the cascade
+
+    state = workspaceReducer(state, {
+      type: "TOGGLE_TASK_COMPLETED",
+      taskId: "p",
+      now: 40,
+      undoId: "u3",
+    });
+    byId = new Map(state.snapshot.tasks.map((t) => [t.id, t]));
+    expect(byId.get("p")).toMatchObject({ isCompleted: false, completedAt: null });
+    expect(byId.get("open")).toMatchObject({ isCompleted: false, completedAt: null });
+    expect(byId.get("done")).toMatchObject({ isCompleted: true, completedAt: 20 });
   });
 
   it("deletes parent + subtasks atomically and supports undo + dismiss", () => {
@@ -269,6 +309,7 @@ describe("workspaceReducer", () => {
       taskId: "c",
       targetParentId: "b",
       now: 5,
+      undoId: "u-test",
     });
     expect(state.snapshot.tasks.find((t) => t.id === "c")?.parentId).toBe("b");
 
@@ -278,6 +319,7 @@ describe("workspaceReducer", () => {
       taskId: "b",
       targetParentId: "a",
       now: 6,
+      undoId: "u-test",
     });
     expect(blockedIndent).toBe(state);
 
@@ -287,6 +329,7 @@ describe("workspaceReducer", () => {
       taskId: "b",
       targetListId: "list-2",
       now: 7,
+      undoId: "u-test",
     });
     expect(state.snapshot.tasks.find((t) => t.id === "b")?.listId).toBe("list-2");
     expect(state.snapshot.tasks.find((t) => t.id === "c")?.listId).toBe("list-2");
@@ -297,8 +340,296 @@ describe("workspaceReducer", () => {
       type: "OUTDENT_TASK",
       taskId: "c",
       now: 8,
+      undoId: "u-test",
     });
     expect(state.snapshot.tasks.find((t) => t.id === "c")?.parentId).toBeNull();
+  });
+
+  describe("undo for structural actions", () => {
+    const seeded = () =>
+      applyActions([
+        { type: "ADD_LIST", id: "list-2", title: "Work", now: 5 },
+        { type: "ADD_TASK", id: "a", listId: "list-1", title: "Alpha", now: 10 },
+        { type: "ADD_TASK", id: "b", listId: "list-1", title: "Beta", now: 11 },
+      ]);
+    // Newest root goes on top, so the visual order is: b, a.
+
+    it("move to list registers an undo labelled with the target list", () => {
+      const before = seeded();
+      const moved = workspaceReducer(before, {
+        type: "MOVE_TASK_TO_LIST",
+        taskId: "a",
+        targetListId: "list-2",
+        now: 20,
+        undoId: "u-move",
+      });
+
+      expect(moved.undoEntry).toMatchObject({ id: "u-move", label: 'Moved to "Work"' });
+      expect(moved.snapshot.tasks.find((t) => t.id === "a")?.listId).toBe("list-2");
+
+      expect(workspaceReducer(moved, { type: "UNDO" }).snapshot).toBe(before.snapshot);
+    });
+
+    it("indent and outdent register their own undo with distinct labels", () => {
+      const before = seeded();
+      const indented = workspaceReducer(before, {
+        type: "INDENT_TASK",
+        taskId: "a",
+        targetParentId: "b",
+        now: 20,
+        undoId: "u-indent",
+      });
+      expect(indented.undoEntry).toMatchObject({
+        id: "u-indent",
+        label: 'Made subtask of "Beta"',
+      });
+      expect(indented.snapshot.tasks.find((t) => t.id === "a")?.parentId).toBe("b");
+      expect(workspaceReducer(indented, { type: "UNDO" }).snapshot).toBe(before.snapshot);
+
+      const outdented = workspaceReducer(indented, {
+        type: "OUTDENT_TASK",
+        taskId: "a",
+        now: 30,
+        undoId: "u-outdent",
+      });
+      expect(outdented.undoEntry).toMatchObject({
+        id: "u-outdent",
+        label: "Moved to top level",
+      });
+      expect(outdented.snapshot.tasks.find((t) => t.id === "a")?.parentId).toBeNull();
+      // Outdent is not the inverse of indent: its undo returns to the indented state.
+      expect(workspaceReducer(outdented, { type: "UNDO" }).snapshot).toBe(indented.snapshot);
+    });
+
+    it("reorder is undoable only when it switches Date/Title sorting to My order", () => {
+      const titleSorted = applyActions(
+        [{ type: "SET_LIST_SORT_MODE", listId: "list-1", sortMode: "title", now: 12 }],
+        seeded(),
+      );
+      const reorder = (state: typeof titleSorted, parentId: string | null, now: number) =>
+        workspaceReducer(state, {
+          type: "REORDER_TASKS",
+          listId: "list-1",
+          parentId,
+          orderedTaskIds: ["a", "b"],
+          now,
+          undoId: `u-reorder-${now}`,
+        });
+
+      const switched = reorder(titleSorted, null, 20);
+      expect(switched.snapshot.lists.find((l) => l.id === "list-1")?.sortMode).toBe("manual");
+      expect(switched.undoEntry).toMatchObject({
+        id: "u-reorder-20",
+        label: "Sorting changed to My order",
+      });
+      const undone = workspaceReducer(switched, { type: "UNDO" });
+      expect(undone.snapshot).toBe(titleSorted.snapshot);
+      expect(undone.snapshot.lists.find((l) => l.id === "list-1")?.sortMode).toBe("title");
+
+      // Already in My order: a plain reorder registers no undo (and clears any stale one).
+      const manualOrder = reorder(switched, null, 30);
+      expect(manualOrder.undoEntry).toBeNull();
+
+      // Reordering subtasks never changes the list sort mode, so no undo either.
+      const withSub = applyActions(
+        [
+          { type: "ADD_TASK", id: "s1", listId: "list-1", parentId: "a", title: "S1", now: 13 },
+          { type: "ADD_TASK", id: "s2", listId: "list-1", parentId: "a", title: "S2", now: 14 },
+        ],
+        titleSorted,
+      );
+      const subReordered = workspaceReducer(withSub, {
+        type: "REORDER_TASKS",
+        listId: "list-1",
+        parentId: "a",
+        orderedTaskIds: ["s2", "s1"],
+        now: 40,
+        undoId: "u-sub",
+      });
+      expect(subReordered.undoEntry).toBeNull();
+      expect(subReordered.snapshot.lists.find((l) => l.id === "list-1")?.sortMode).toBe("title");
+    });
+  });
+
+  it("clamps task titles, notes and list titles to the Google Tasks limits", () => {
+    const longTitle = "t".repeat(MAX_TASK_TITLE_LENGTH + 50);
+    const longNotes = "n".repeat(MAX_TASK_NOTES_LENGTH + 50);
+    const longListTitle = "l".repeat(MAX_LIST_TITLE_LENGTH + 50);
+
+    let state = applyActions([
+      { type: "ADD_LIST", id: "list-2", title: longListTitle, now: 10 },
+      {
+        type: "ADD_TASK",
+        id: "t1",
+        listId: "list-1",
+        title: longTitle,
+        notes: longNotes,
+        now: 11,
+      },
+      { type: "ADD_TASK", id: "t2", listId: "list-1", title: "Short", now: 12 },
+    ]);
+
+    const task = (id: string) => state.snapshot.tasks.find((t) => t.id === id);
+    expect(state.snapshot.lists[1].title).toHaveLength(MAX_LIST_TITLE_LENGTH);
+    expect(task("t1")?.title).toHaveLength(MAX_TASK_TITLE_LENGTH);
+    expect(task("t1")?.notes).toHaveLength(MAX_TASK_NOTES_LENGTH);
+
+    state = workspaceReducer(state, {
+      type: "UPDATE_TASK",
+      taskId: "t2",
+      patch: { title: longTitle, notes: longNotes },
+      now: 20,
+    });
+    expect(task("t2")?.title).toHaveLength(MAX_TASK_TITLE_LENGTH);
+    expect(task("t2")?.notes).toHaveLength(MAX_TASK_NOTES_LENGTH);
+
+    state = workspaceReducer(state, {
+      type: "RENAME_LIST",
+      listId: "list-1",
+      title: longListTitle,
+      now: 21,
+    });
+    expect(state.snapshot.lists[0].title).toHaveLength(MAX_LIST_TITLE_LENGTH);
+  });
+
+  describe("pre-limit (legacy) text is never truncated by an edit", () => {
+    const LEGACY_LENGTH = 1500;
+    const LEGACY_NOTES_LENGTH = 9000; // above the 8192 limit
+
+    function legacyState() {
+      const base = applyActions([
+        { type: "ADD_TASK", id: "t1", listId: "list-1", title: "placeholder", now: 10 },
+      ]);
+      const snapshot = {
+        ...base.snapshot,
+        lists: base.snapshot.lists.map((list) => ({ ...list, title: "L".repeat(LEGACY_LENGTH) })),
+        tasks: base.snapshot.tasks.map((task) => ({
+          ...task,
+          title: "T".repeat(LEGACY_LENGTH),
+          notes: "N".repeat(LEGACY_NOTES_LENGTH),
+        })),
+      };
+      return createInitialWorkspaceState(snapshot);
+    }
+
+    it("lets an edit shorten an oversized title or notes without cutting it to the limit", () => {
+      const state = workspaceReducer(legacyState(), {
+        type: "UPDATE_TASK",
+        taskId: "t1",
+        patch: { title: "T".repeat(1490), notes: "N".repeat(8500) },
+        now: 20,
+      });
+
+      const task = state.snapshot.tasks[0];
+      expect(task.title).toHaveLength(1490);
+      expect(task.notes).toHaveLength(8500);
+    });
+
+    it("cannot grow an oversized value beyond its current length", () => {
+      const state = workspaceReducer(legacyState(), {
+        type: "UPDATE_TASK",
+        taskId: "t1",
+        patch: { title: "T".repeat(1600), notes: "N".repeat(9500) },
+        now: 20,
+      });
+
+      const task = state.snapshot.tasks[0];
+      expect(task.title).toHaveLength(LEGACY_LENGTH);
+      expect(task.notes).toHaveLength(LEGACY_NOTES_LENGTH);
+    });
+
+    it("applies the same rule to list renames", () => {
+      const shortened = workspaceReducer(legacyState(), {
+        type: "RENAME_LIST",
+        listId: "list-1",
+        title: "S".repeat(1490),
+        now: 20,
+      });
+      expect(shortened.snapshot.lists[0].title).toHaveLength(1490);
+
+      const grown = workspaceReducer(legacyState(), {
+        type: "RENAME_LIST",
+        listId: "list-1",
+        title: "S".repeat(1600),
+        now: 20,
+      });
+      expect(grown.snapshot.lists[0].title).toHaveLength(LEGACY_LENGTH);
+    });
+
+    it("still caps new text and values that are within the limit", () => {
+      const state = workspaceReducer(
+        applyActions([{ type: "ADD_TASK", id: "t1", listId: "list-1", title: "Short", now: 10 }]),
+        {
+          type: "UPDATE_TASK",
+          taskId: "t1",
+          patch: { title: "x".repeat(2000), notes: "y".repeat(9000) },
+          now: 20,
+        },
+      );
+
+      expect(state.snapshot.tasks[0].title).toHaveLength(MAX_TASK_TITLE_LENGTH);
+      expect(state.snapshot.tasks[0].notes).toHaveLength(MAX_TASK_NOTES_LENGTH);
+
+      const added = workspaceReducer(state, {
+        type: "ADD_TASK",
+        id: "t2",
+        listId: "list-1",
+        title: "z".repeat(2000),
+        now: 30,
+      });
+      expect(added.snapshot.tasks.find((t) => t.id === "t2")?.title).toHaveLength(
+        MAX_TASK_TITLE_LENGTH,
+      );
+    });
+  });
+
+  it("keeps values exactly at the limit and never leaves trailing whitespace after clamping", () => {
+    const exact = "x".repeat(MAX_TASK_TITLE_LENGTH);
+    const padded = `${"y".repeat(MAX_TASK_TITLE_LENGTH - 1)} ${"z".repeat(10)}`;
+
+    const state = applyActions([
+      { type: "ADD_TASK", id: "a", listId: "list-1", title: exact, now: 10 },
+      { type: "ADD_TASK", id: "b", listId: "list-1", title: padded, now: 11 },
+    ]);
+
+    expect(state.snapshot.tasks.find((t) => t.id === "a")?.title).toBe(exact);
+    // The cut lands right after the space: it is trimmed away.
+    expect(state.snapshot.tasks.find((t) => t.id === "b")?.title).toBe(
+      "y".repeat(MAX_TASK_TITLE_LENGTH - 1),
+    );
+  });
+
+  it("reorder only bumps updatedAt on tasks whose position changed", () => {
+    // New root tasks are inserted on top: final order is c, b, a.
+    const seeded = applyActions([
+      { type: "ADD_TASK", id: "a", listId: "list-1", title: "A", now: 10 },
+      { type: "ADD_TASK", id: "b", listId: "list-1", title: "B", now: 11 },
+      { type: "ADD_TASK", id: "c", listId: "list-1", title: "C", now: 12 },
+      { type: "ADD_TASK", id: "other", listId: "list-1", parentId: "a", title: "Sub", now: 13 },
+    ]);
+    const positionOf = (state: typeof seeded, id: string) =>
+      state.snapshot.tasks.find((task) => task.id === id)?.position;
+    expect([positionOf(seeded, "c"), positionOf(seeded, "b"), positionOf(seeded, "a")]).toEqual([
+      0, 1, 2,
+    ]);
+
+    // Swap the last two roots: c stays first, b and a move.
+    const state = workspaceReducer(seeded, {
+      type: "REORDER_TASKS",
+      listId: "list-1",
+      parentId: null,
+      orderedTaskIds: ["c", "a", "b"],
+      now: 99,
+      undoId: "u-test",
+    });
+
+    const updatedAtById = new Map(state.snapshot.tasks.map((task) => [task.id, task.updatedAt]));
+    expect(updatedAtById.get("c")).toBe(12); // unmoved sibling untouched
+    expect(updatedAtById.get("a")).toBe(99);
+    expect(updatedAtById.get("b")).toBe(99);
+    expect(updatedAtById.get("other")).toBe(13); // different parent group untouched
+    expect(positionOf(state, "a")).toBe(1);
+    expect(positionOf(state, "b")).toBe(2);
   });
 
   it("reorders tasks, resets sortMode to manual, updates metadata, and clears completed", () => {
@@ -328,6 +659,7 @@ describe("workspaceReducer", () => {
         parentId: null,
         orderedTaskIds: ["t1", "t2"],
         now: 6,
+        undoId: "u-test",
       },
       {
         type: "TOGGLE_TASK_COMPLETED",

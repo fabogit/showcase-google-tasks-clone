@@ -33,6 +33,8 @@ function App({ repository }: AppProps): ReactElement {
     useWorkspace(repository);
 
   const [selectedView, setSelectedView] = useState<ActiveView | null>(null);
+  // Last list the user opened: where tasks created from the Starred view are filed.
+  const [lastVisitedListId, setLastVisitedListId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
@@ -75,6 +77,9 @@ function App({ repository }: AppProps): ReactElement {
 
   const handleSelectView = (view: ActiveView) => {
     setSelectedView(view);
+    if (view.kind === "list") {
+      setLastVisitedListId(view.listId);
+    }
     setExpandedTaskId(null);
   };
 
@@ -82,6 +87,7 @@ function App({ repository }: AppProps): ReactElement {
     const id = createId();
     dispatch({ type: "ADD_LIST", id, title, now: Date.now() });
     setSelectedView({ kind: "list", listId: id });
+    setLastVisitedListId(id);
     setExpandedTaskId(null);
   };
 
@@ -110,10 +116,12 @@ function App({ repository }: AppProps): ReactElement {
   };
 
   const handleAddStarredTask = (title: string) => {
+    // Last visited list, falling back to the first one if it was deleted or never set.
+    const targetList = lists.find((list) => list.id === lastVisitedListId) ?? lists[0];
     dispatch({
       type: "ADD_TASK",
       id: createId(),
-      listId: lists[0].id,
+      listId: targetList.id,
       title,
       isStarred: true,
       now: Date.now(),
@@ -162,6 +170,7 @@ function App({ repository }: AppProps): ReactElement {
       taskId,
       targetListId,
       now: Date.now(),
+      undoId: createId(),
     });
   };
 
@@ -212,6 +221,7 @@ function App({ repository }: AppProps): ReactElement {
       taskId,
       targetParentId,
       now: Date.now(),
+      undoId: createId(),
     });
   };
 
@@ -220,6 +230,7 @@ function App({ repository }: AppProps): ReactElement {
       type: "OUTDENT_TASK",
       taskId,
       now: Date.now(),
+      undoId: createId(),
     });
   };
 
@@ -230,6 +241,7 @@ function App({ repository }: AppProps): ReactElement {
       parentId,
       orderedTaskIds,
       now: Date.now(),
+      undoId: createId(),
     });
   };
 
