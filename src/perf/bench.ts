@@ -38,3 +38,36 @@ export function formatBenchTable(rows: readonly { label: string; stats: BenchSta
   }
   return lines.join("\n");
 }
+
+/**
+ * Like `bench` for an async operation. `before` runs untimed ahead of every sample (e.g. to let
+ * "another tab" write the store), so only `run` is measured.
+ */
+export async function benchAsync(
+  run: () => Promise<unknown>,
+  options: {
+    readonly before?: () => void;
+    readonly samples?: number;
+    readonly warmup?: number;
+  } = {},
+): Promise<BenchStats> {
+  const { before, samples = 30, warmup = 5 } = options;
+  for (let index = 0; index < warmup; index += 1) {
+    before?.();
+    await run();
+  }
+  const timings: number[] = [];
+  for (let index = 0; index < samples; index += 1) {
+    before?.();
+    const start = performance.now();
+    await run();
+    timings.push(performance.now() - start);
+  }
+  timings.sort((a, b) => a - b);
+  return {
+    medianMs: timings[Math.floor(timings.length / 2)],
+    minMs: timings[0],
+    maxMs: timings[timings.length - 1],
+    samples,
+  };
+}

@@ -1,10 +1,17 @@
 import type { ResolvedWorkspace } from "../domain/schema";
 import type { WorkspaceSnapshotV2 } from "../domain/types";
+import type { MergeNotice } from "../domain/workspaceMerge";
+
+export type { MergeNotice } from "../domain/workspaceMerge";
 
 export type StorageErrorCode =
   | "QUOTA_EXCEEDED"
   | "ACCESS_DENIED"
   | "SERIALIZATION_ERROR"
+  /** Another tab stored a workspace written by a newer app version: never overwritten. */
+  | "UNSUPPORTED_SCHEMA"
+  /** The stored data changed and could not be merged with this tab's: nothing was written. */
+  | "MERGE_FAILED"
   | "UNKNOWN";
 
 export class StorageError extends Error {
@@ -30,12 +37,36 @@ export interface LoadWorkspaceResult extends ResolvedWorkspace {
   readonly persistence?: PersistenceStatus;
 }
 
+export interface SaveResult {
+  /**
+   * What the store holds after the save. It is the SAME reference as the argument when nothing
+   * had to be merged; otherwise the caller must adopt it, because it already contains the
+   * changes another tab made.
+   */
+  readonly snapshot: WorkspaceSnapshotV2;
+  readonly notices: readonly MergeNotice[];
+}
+
+/**
+ * Called when another tab changed the store. `snapshot` is what the store now holds and `base`
+ * what this tab had last read or written before it: the common ancestor of this tab's state and
+ * `snapshot`, which the caller needs to merge them.
+ */
+export type RemoteChangeListener = (
+  snapshot: WorkspaceSnapshotV2,
+  base: WorkspaceSnapshotV2,
+) => void;
+
 /**
  * Asynchronous persistence contract designed so v2 LocalStorage can be swapped
  * cleanly for IndexedDB + BroadcastChannel without rewriting UI/domain code.
  */
 export interface TaskRepository {
   load(): Promise<LoadWorkspaceResult>;
-  save(snapshot: WorkspaceSnapshotV2): Promise<void>;
-  subscribe(listener: (snapshot: WorkspaceSnapshotV2) => void): () => void;
+  /**
+   * Persists `snapshot`, first merging in whatever another tab stored since this tab last
+   * read or wrote the store, so concurrent changes are not overwritten.
+   */
+  save(snapshot: WorkspaceSnapshotV2): Promise<SaveResult>;
+  subscribe(listener: RemoteChangeListener): () => void;
 }

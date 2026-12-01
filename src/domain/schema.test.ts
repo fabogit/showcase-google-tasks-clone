@@ -394,6 +394,40 @@ describe("schema validation and migration", () => {
     expect(normalized.find((t) => t.id === "b")?.position).toBe(1);
   });
 
+  it("orders exact (position, createdAt) ties by id on load, whatever the stored array order", () => {
+    const stored = (ids: readonly string[]) => ({
+      schemaVersion: 2,
+      updatedAt: 1,
+      lists: [{ id: "l1", title: "Work", sortMode: "manual", createdAt: 1, updatedAt: 1 }],
+      tasks: ids.map((id) => ({
+        id,
+        listId: "l1",
+        parentId: null,
+        title: id,
+        notes: "",
+        dueDate: null,
+        isCompleted: false,
+        isStarred: false,
+        position: 0,
+        createdAt: 5,
+        updatedAt: 5,
+        completedAt: null,
+      })),
+    });
+    const order = (ids: readonly string[]) =>
+      parseWorkspaceSnapshotV2(stored(ids))
+        ?.tasks.map((task) => [task.id, task.position] as const)
+        .sort((a, b) => a[1] - b[1]);
+
+    const expected = [
+      ["a", 0],
+      ["b", 1],
+      ["c", 2],
+    ];
+    expect(order(["c", "a", "b"])).toEqual(expected);
+    expect(order(["b", "c", "a"])).toEqual(expected);
+  });
+
   describe("untrusted entity validation", () => {
     const validList = { id: "l1", title: "Work", sortMode: "manual", createdAt: 1, updatedAt: 1 };
     const validTask = {

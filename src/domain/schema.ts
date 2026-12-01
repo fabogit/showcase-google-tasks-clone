@@ -61,7 +61,8 @@ export function createEmptyWorkspace(options?: WorkspaceFactoryOptions): Workspa
 
 /**
  * Normalizes sibling task `position` values into dense `0, 1, 2, ...` integers
- * within each `(listId, parentId)` group, preserving relative order.
+ * within each `(listId, parentId)` group, preserving relative order. Order: `position`, then
+ * `createdAt`, then `id`.
  */
 export function normalizeTaskPositions(tasks: readonly TaskEntity[]): TaskEntity[] {
   const groups = new Map<string, TaskEntity[]>();
@@ -83,7 +84,12 @@ export function normalizeTaskPositions(tasks: readonly TaskEntity[]): TaskEntity
       if (a.position !== b.position) {
         return a.position - b.position;
       }
-      return a.createdAt - b.createdAt;
+      if (a.createdAt !== b.createdAt) {
+        return a.createdAt - b.createdAt;
+      }
+      // Exact ties end on the id so the order never depends on the array order the caller
+      // happened to hold (two tabs merging the same data must agree).
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
 
     for (let index = 0; index < group.length; index += 1) {

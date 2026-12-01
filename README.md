@@ -14,7 +14,9 @@
   - **Pure Domain & Reducer Core (`src/domain/`):** `workspaceReducer` enforces list/task invariants (last-list deletion guard, 1-level subtask depth, cascading completion/reopen rules, atomic parent+subtask deletion and cross-list moves, single-step undo snapshots).
   - **Runtime Schema Validation & Automatic Migration (`src/domain/schema.ts`):** Untrusted storage payloads are validated with explicit type guards (zero unsafe `as` casts), and legacy v1 `gugleTascTasks` arrays are automatically migrated on load.
   - **Pluggable Async Persistence (`src/storage/TaskRepository.ts`):** `useWorkspace` coordinates async hydration, typed `StorageError` recovery banners, and cross-tab `storage` synchronization behind an IndexedDB-ready `TaskRepository` interface.
-  - **Timezone-Safe Local Calendar Dates (`src/domain/calendarDate.ts`):** Due dates use local `YYYY-MM-DD` strings (`CalendarDate`) rather than UTC timestamps to prevent timezone off-by-one shifts.
+  - **Cross-Tab Three-Way Merge (`src/domain/workspaceMerge.ts`):** `mergeWorkspaces(base, local, remote)` is a pure, symmetric field-level merge that repairs the invariants a merge can break and always returns a snapshot that passes `parseWorkspaceSnapshotV2`. `LocalStorageTaskRepository.save()` uses it as a read-merge-write, and `useWorkspace` uses it for remote events. Rules: [Cross-tab merge](#cross-tab-merge-rules).
+  - **Timezone-Safe Local Calendar Dates (`src/domain/calendarDate.ts`):** Due dates use local `YYYY-MM-DD` strings rather than UTC timestamps to prevent timezone off-by-one shifts. `CalendarDate` is a branded type: a plain `string` does not compile where one is expected, and values come from `isCalendarDate()` (type guard), `toCalendarDate(Date)` or the validating constructor `calendarDate("YYYY-MM-DD")`, which throws on impossible dates.
+  - **Shared Clock & Stable Render Inputs:** `useToday` (`src/hooks/useToday.ts`) is the single "today" source (one midnight timer shared by all subscribers, re-checked on `visibilitychange` and `focus`); `useMediaQuery` (`src/hooks/useMediaQuery.ts`) drives the mobile drawer; `stableListGroups` (`src/domain/stableListGroups.ts`) keeps unchanged per-list task groups referentially stable between renders, so memoized list components can skip them.
   - **Material Design 3 & Anti-FOUC Theming:** Native CSS custom properties in `src/styles/tokens.css` paired with an inline blocking `<head>` script in `index.html` and a hardened `useTheme` hook (`light` | `dark` | `system`).
 
 ### Component Hierarchy & Data Flow
@@ -50,8 +52,8 @@
                 ┌──────────────────────────────────────┐
                 │   TaskRepository (async contract)    │
                 │   └─ LocalStorageTaskRepository      │
-                │      (v1→v2 migration, cross-tab,    │
-                │       typed StorageError mapping)    │
+                │      (v1→v2 migration, read-merge-   │
+                │       write, typed StorageError)     │
                 └──────────────────────────────────────┘
 ```
 
@@ -63,7 +65,7 @@
 - **Drag & Drop:** [`@dnd-kit/core`](https://dndkit.com/) (`^6.3.1`), `@dnd-kit/sortable` (`^10.0.0`), `@dnd-kit/utilities` (`^3.2.2`)
 - **Unified Toolchain:** [Vite+](https://viteplus.dev/) (`vite-plus@^1.8.0` bundling Vite 8 / Rolldown, Vitest 5, Oxlint, Oxfmt), `@vitejs/plugin-react` (`^6.3.0`)
 - **Language & Type Checking:** [TypeScript](https://www.typescriptlang.org/) (`^7.0.2`), `oxlint-tsgolint` (`^7.0.2009`), `@types/react` (`^19.3.2`), `@types/react-dom` (`^19.3.0`)
-- **Testing:** Vitest (`vp test`), [`@testing-library/react`](https://testing-library.com/) (`^16.3.3`), `@testing-library/jest-dom` (`^8.0.0`), `@testing-library/user-event` (`^14.6.13`), `@testing-library/dom` (`^10.4.0`), `jsdom` (`^31.0.1`)
+- **Testing:** Vitest (`vp test`), [`@testing-library/react`](https://testing-library.com/) (`^16.3.3`), `@testing-library/jest-dom` (`^8.0.0`), `@testing-library/user-event` (`^14.6.13`), `@testing-library/dom` (`^10.4.0`), `jsdom` (`^31.0.1`), `@vitest/coverage-v8` (pinned **exactly** to `5.1.1`: it must match the `vitest` override in `pnpm-workspace.yaml`, so update both together)
 - **React Compiler (experimental, `[TECHNICAL DEBT]`):** native Rust port through `oxc-transform-react` (pinned **exactly** to `0.156.0`, enabled with `react({ compiler: true })` in `vite.config.ts`). See [React Compiler](#react-compiler-experimental) below.
 - **ID Generation:** Native Web Crypto `createId()` (`src/utils/id.ts`, `crypto.randomUUID()` with RFC 4122 v4 `crypto.getRandomValues()` fallback)
 - **Package Manager:** [pnpm](https://pnpm.io/) (`pnpm-workspace.yaml` with Vite+ core/vitest overrides)
@@ -73,22 +75,27 @@
 ## ✨ Features & Interfaces
 
 - **Multiple Task Lists:** Create, rename inline, switch, and delete lists (enforcing that at least one list always remains), with active task counter badges.
-- **Task Details & Due Dates:** Expandable inline editor (`TaskDetailsEditor`) for title, notes/details preview, `Today` / `Tomorrow` / date-picker / `Clear` controls with overdue/today/tomorrow visual chips, and moving tasks across lists.
-- **Starred View:** Toggle star status on any active task, view aggregated active starred tasks with list-origin badges, and create starred tasks directly from the `Starred` view.
-- **1-Level Subtasks & Hierarchy Controls:** Inline subtask creation under root tasks, indent and outdent actions with depth guards, and cascading completion/reopening between parent and subtasks.
+- **Task Details & Due Dates:** Expandable inline editor (`TaskDetailsEditor`) for title, notes/details preview, `Today` / `Tomorrow` / date-picker / `Clear` controls with overdue/today/tomorrow visual chips, and moving tasks across lists. Edits are autosaved: on blur, when the editor closes (`Done`, `Escape`, re-clicking Edit, opening another task) and when the page is hidden (`visibilitychange`). Only the fields you changed (title, notes) are written, so an edit made to the other field in another tab is kept; if you changed the same field, your draft wins. If the task is deleted in another tab while its editor is open, the deletion wins: a warning banner reports the discarded changes and offers a `Copy` button to recover them (the draft lives in memory until the banner is dismissed). The "today" / "overdue" labels refresh at local midnight and when the tab regains visibility or focus.
+- **Input Length Limits:** Task title 1024, task notes 8192 and list title 1024 characters (`src/domain/types.ts`), enforced both by the inputs (`maxLength`) and by the reducer. Values already stored above a limit are kept, not truncated: an edit may shorten them but cannot make them longer.
+- **Starred View:** Toggle star status on any active task, view aggregated active starred tasks with list-origin badges, and create starred tasks directly from the `Starred` view. A task created there goes to the last list visited in the current session (the first list if none was visited or it was deleted).
+- **1-Level Subtasks & Hierarchy Controls:** Inline subtask creation under root tasks, indent and outdent actions with depth guards (a task that has subtasks, even completed or search-hidden ones, cannot be indented), and cascading completion/reopening between parent and subtasks. Reopening a parent reopens only the subtasks closed by its own completion cascade (same `completedAt`); subtasks completed earlier on their own stay completed.
 - **Sorting & Accessible Reordering:** Per-list sorting (`My order`, `Date`, `Title`) plus pointer and keyboard drag-and-drop reordering (`@dnd-kit`) for both root tasks and subtasks.
 - **Global Search:** Live case-insensitive search across all lists matching task titles and notes, preserving subtask and list context badges.
-- **Completed Section & Undo Snackbar:** Collapsible `Completed (N)` section preserving parent/subtask hierarchy (plus parent context badges for completed subtasks of open parents), single-click cascading restore, and `Delete all completed`, paired with an accessible `<output>` Undo Snackbar for deletions, completions, list removals, and bulk clears.
-- **Extensibility Roadmap:** The async `TaskRepository` interface and `parseWorkspaceSnapshotV2` runtime validator allow drop-in future support for an `IndexedDbTaskRepository`, `BroadcastChannel` multi-tab sync, validated JSON Import/Export, and optional offline PWA caching.
+- **Completed Section & Undo Snackbar:** Collapsible `Completed (N)` section preserving parent/subtask hierarchy (plus parent context badges for completed subtasks of open parents), single-click cascading restore, and `Delete all completed`, paired with an accessible `<output>` Undo Snackbar. Undo is single-step and covers task and list deletion, completion, `Delete all completed`, move to another list, indent, outdent, and a drag reorder that implicitly switches a list from `Date`/`Title` to `My order`. The auto-hide timer (5 s) does not run while the pointer is over the snackbar or keyboard focus is inside it.
+- **Extensibility Roadmap:** Concurrent edits from several tabs are already merged on `localStorage` (schema stays v2, no tombstones; see [Cross-tab merge](#cross-tab-merge-rules)). The async `TaskRepository` interface and `parseWorkspaceSnapshotV2` runtime validator allow drop-in future support for an `IndexedDbTaskRepository`, `BroadcastChannel` and Web Locks (tracked in [#14](https://github.com/fabogit/showcase-google-tasks-clone/issues/14), only if the measured size or save cost demands it), validated JSON Import/Export, and optional offline PWA caching.
 
 ### ⌨️ Keyboard Shortcuts
 
-| Context                                     | Shortcut                            | Action                                                  |
-| ------------------------------------------- | ----------------------------------- | ------------------------------------------------------- |
-| Active root task row                        | `Ctrl + ]` / `Cmd + ]`              | Indent task into a subtask under the previous root task |
-| Active subtask row                          | `Ctrl + [` / `Cmd + [`              | Promote subtask back to top-level task                  |
-| Inline editors (lists / details / subtasks) | `Enter` / `Escape`                  | Commit changes / cancel editing                         |
-| Reorder drag handle                         | `Space` then `↑` / `↓` then `Space` | Pick up, move, and drop task or subtask                 |
+| Context                       | Shortcut                            | Action                                                                                                                                                                         |
+| ----------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Active root task row          | `Ctrl + ]` / `Cmd + ]`              | Indent task into a subtask under the previous root task. Not available (and the Indent button is hidden) for the first root task, completed tasks and tasks that have subtasks |
+| Active subtask row            | `Ctrl + [` / `Cmd + [`              | Promote subtask back to top-level task                                                                                                                                         |
+| Task details editor           | `Escape` / `Enter` (title field)    | Close the editor **and save** the changes (autosave, the only button is `Done`)                                                                                                |
+| List and subtask inline forms | `Enter` / `Escape`                  | Create or rename / cancel without saving                                                                                                                                       |
+| Sidebar drawer (mobile)       | `Escape`                            | Close the drawer and return focus to the menu button                                                                                                                           |
+| Reorder drag handle           | `Space` then `↑` / `↓` then `Space` | Pick up, move, and drop task or subtask                                                                                                                                        |
+
+The indent and outdent shortcuts are ignored while the focus is in a text field.
 
 ### Data Models & Storage Schema
 
@@ -132,13 +139,50 @@ export interface WorkspaceSnapshotV2 {
 
 #### Browser Storage Keys
 
-| Storage Key                     | Format                              | Description                                                       |
-| ------------------------------- | ----------------------------------- | ----------------------------------------------------------------- |
-| `googleTasksClone.workspace.v2` | `WorkspaceSnapshotV2` (JSON)        | Validated v2 lists and tasks workspace.                           |
-| `gugleTascTasks`                | `LegacyTaskV1[]` (JSON)             | Legacy v1 task array, automatically migrated to v2 on first load. |
-| `themePreference`               | `"light"` \| `"dark"` \| `"system"` | User theme preference synced across tabs and OS preferences.      |
+| Storage Key                                        | Format                                 | Description                                                                                                                                         |
+| -------------------------------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `googleTasksClone.workspace.v2`                    | `WorkspaceSnapshotV2` (JSON)           | Validated v2 lists and tasks workspace.                                                                                                             |
+| `gugleTascTasks`                                   | `LegacyTaskV1[]` (JSON)                | Legacy v1 task array, automatically migrated to v2 on first load.                                                                                   |
+| `themePreference`                                  | `"light"` \| `"dark"` \| `"system"`    | User theme preference synced across tabs and OS preferences.                                                                                        |
+| `googleTasksClone.workspace.v2.backup-<timestamp>` | Raw string (the unreadable v2 payload) | Copy of a v2 payload that failed validation, written before it is replaced by a fresh or migrated workspace. `<timestamp>` is `Date.now()` at load. |
 
-> **Known limitation: multi-tab editing.** Tabs stay in sync through `storage` events, but every save writes the whole workspace snapshot under a single key (last-writer-wins, no merge). If two tabs edit concurrently, the later write replaces the earlier one and a change can be lost. This is tracked in [#8](https://github.com/fabogit/showcase-google-tasks-clone/issues/8) (per-entity merge with tombstones).
+#### Load Safety (`src/storage/LocalStorageTaskRepository.ts`, `src/hooks/useWorkspace.ts`)
+
+- **Unreadable payload:** the raw text is copied to a backup key before the fallback workspace is saved over it. If the backup cannot be written, the original is left untouched and persistence is disabled for the session.
+- **Newer schema version:** a payload written by a newer version of the app (e.g. after a deploy rollback) is never overwritten: the session starts from a fresh workspace (one default `My Tasks` list, no tasks), shows a warning and does not save (persistence is disabled).
+- **Storage unavailable or access denied at load:** the session starts from a fresh workspace in memory, shows a warning and does not save (persistence is disabled), so that access coming back later cannot make the random initial workspace overwrite the real data.
+- **Failed load:** `load()` is attempted 3 times (initial try plus retries after 250 ms and 500 ms). If all fail, the stored data is left untouched, a warning is shown and persistence is disabled for the session.
+- **Same checks at save time:** `save()` re-reads the store first (see [Cross-tab merge](#cross-tab-merge-rules)). If another tab has since stored a newer schema version, it is not overwritten: the session shows a warning and persistence is disabled. If the stored text became unreadable, it is copied to a backup key before this tab's workspace replaces it, and if the backup fails nothing is written.
+
+> **Known limitation: multi-tab editing.** Edits made in different tabs are merged instead of the last writer winning: a save merges the changes another tab stored since this tab last read the workspace (field-level three-way merge, no tombstones, schema stays v2), and a `storage` event is merged into what the tab shows. What can still surprise you is listed under [Cross-tab merge](#cross-tab-merge-rules): the conflict rules work on the whole task, not on a field's own timestamp; a deletion always wins; a completed parent can be reopened; and the merge trusts every tab's clock only when the same field is edited in two tabs. The open details editor does not overwrite remote edits to fields you did not touch (see Task Details above). One narrow race is still open: an action made in this tab that React has not yet rendered, plus a `storage` event arriving in that same instant, can lose that action (see the last item under [Cross-tab merge](#cross-tab-merge-rules)).
+>
+> **Other known limitations**
+>
+> - Reopening a parent only reopens subtasks stamped with that completion's exact `completedAt`. A subtask closed by an _earlier_ cascade (e.g. parent completed, one subtask reopened, parent completed again) keeps the older timestamp, so it stays completed when the parent is reopened.
+> - Backup keys (`googleTasksClone.workspace.v2.backup-<timestamp>`) are never deleted by the app; remove them by hand from the browser storage if they pile up.
+> - The "last visited list" used for tasks created from the Starred view lives in memory only: it is lost on reload and the first list is used.
+
+#### Cross-tab merge rules
+
+Each tab remembers the last workspace it read from or wrote to `localStorage` (its _base_). `save()` re-reads the key: if the text is the one this tab last read or wrote it simply writes (no parsing, no merging); otherwise it merges `mergeWorkspaces(base, mine, stored)`, writes the result only if it differs from what is stored, and the tab adopts the merged workspace. A `storage` event is merged the same way, and a tab with nothing unsaved adopts the other tab's workspace as is and writes nothing, so two tabs never keep writing to each other. Events are checked against the current stored value, so a late event cannot roll a merge back. A session with persistence disabled does not merge and does not write: it only mirrors the store.
+
+What wins:
+
+- **A field changed in one tab wins** over the unchanged value in the other. Title, notes, due date and star are independent. Completion (`isCompleted` + `completedAt`) and placement (list + parent, with the position) are each chosen as one unit.
+- **The same field changed in both tabs:** the task (or list) with the newer `updatedAt` wins; on an exact tie a stable comparison of the two values decides, so both tabs always pick the same one.
+- **Deletions win over edits.** A task or list present in the base and missing in one tab is deleted, even if the other tab edited it. This includes a task moved out of a list that the other tab deleted: it disappears with the list.
+- **Tasks added to a list deleted in another tab** are moved to the first list, and the banner says so (`N tasks in "Work", a list deleted in another tab, were moved to "My Tasks"`; it also appears when two tabs that both started from an empty store each had their own default list, in which case the destination is described as another list with the same name). The notice appears in the tab that performs the merge, which is not necessarily the one where the list was deleted. If two tabs delete different lists and no list would remain, one is kept, with a notice.
+- **Undo** is cleared whenever another tab's change brings real content, even if the merge leaves what the tab shows untouched (for example your deletion wins over the other tab's edit): the undo step would otherwise restore a state that does not descend from what is now stored, and the next save could overwrite the other tab's change. A storage event whose content equals what this tab already knew, and a save that finds nothing to merge, leave it alone.
+- **Repairs** after a merge (the result always passes `parseWorkspaceSnapshotV2`), in this order: a task whose list is gone goes to the first list; a subtask whose parent is gone becomes a top-level task; a task whose parent is itself a subtask (concurrent indents: chains and cycles included) becomes top-level; a subtask follows its parent's list; an active subtask under a completed parent **reopens the parent** (so open work is never hidden, as when loading); duplicate positions are renumbered. Tasks promoted or moved this way go to the end of their group.
+
+Limits to know about:
+
+- **Conflicts compare the whole task's `updatedAt`, not the field's.** Schema v2 has no per-field timestamps. If tab A edits a title at t=10, and tab B edits the title at t=5 and the notes at t=20, B's older title wins because B's task is newer.
+- **Clock skew:** timestamps are used only when the same field is edited in both tabs, so a wrong clock cannot undo edits to other fields. But on such a conflict the tab whose clock is ahead always wins.
+- **A completed parent can be reopened:** if one tab completes a task while another adds a subtask to it, the parent comes back open and the completion is lost.
+- **Concurrent reorders are best effort:** the merged order may differ from both tabs' orders. Nothing is lost or duplicated.
+- **A local action that is not rendered yet can be lost.** The merge reads the workspace this tab last rendered. An action dispatched but not yet rendered, followed by a `storage` event handled before that render, is not part of the merge, and the event's version replaces it. The window is a fraction of a frame. Closing it needs the merge to run inside the reducer (a `MERGE_REMOTE` action); this is a planned follow-up, tracked in [#15](https://github.com/fabogit/showcase-google-tasks-clone/issues/15).
+- **If the stored data is wiped** (another tab, or "clear site data"), this tab writes its own copy again on the next change instead of treating the wipe as a deletion of everything. Keep that in mind for any future "reset" feature.
 
 ---
 
@@ -181,6 +225,16 @@ pnpm typecheck
 pnpm test
 pnpm test:watch
 
+# Same suite with v8 coverage (text + HTML report in coverage/, no threshold enforced)
+pnpm test:coverage
+
+# Performance benchmarks (reducer, selectors, persistence incl. the read-merge-write save, render counts): they print timing
+# tables and only assert sanity checks, never a time budget; not part of `pnpm test`
+pnpm perf
+
+# React Compiler bail-out check after upgrades: node scripts/react-compiler-diagnostics.mjs
+# (see the React Compiler section below)
+
 # Build production bundle to dist/ and preview locally
 pnpm build
 pnpm preview
@@ -199,6 +253,16 @@ Components are auto-memoized by the native React Compiler (`oxc-transform-react`
   diagnostic or if nothing is memoized), then `pnpm test`, `pnpm perf` and `pnpm build`.
 - Rollback: set `compiler: false` (or remove it) in `vite.config.ts` and `vitest.perf.config.ts`; no source
   change is required because components do not depend on the compiler.
+
+### Continuous Integration
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request and on pushes to `main` and `develop`: `pnpm install --frozen-lockfile`, `pnpm fmt:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test` and `pnpm build`. Third-party actions are pinned by commit SHA and the workflow has read-only `contents` permission. `pnpm perf` and `pnpm test:coverage` are not run in CI.
+
+### Security Headers & Deployment
+
+[`public/_headers`](public/_headers) is copied to `dist/` by the build and sets, for every path: `Content-Security-Policy` (`default-src 'self'`; `script-src 'self'` plus the SHA-256 hash of the inline theme script; `object-src`, `base-uri` and `form-action` `'none'`; `frame-ancestors 'none'`), `Strict-Transport-Security: max-age=31536000` (no `includeSubDomains` or `preload`), `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and `Permissions-Policy`. It also sets `Cache-Control` (`/index.html` revalidates, `/assets/*` is immutable). The file format is the one read by Netlify and Cloudflare Pages; the repository has no deploy configuration, so other hosts must set the same headers themselves.
+
+> **If you edit the inline `<script>` in `index.html`** (the anti-FOUC theme script), its hash changes and the browser will block it. Replace the `sha256-…` value in `script-src` of `public/_headers`. `src/deploy/securityHeaders.test.ts` fails with the expected value when the hash is stale. The test hashes the source `index.html`, so it must be pointed at `dist/index.html` if a build step ever rewrites the inline script.
 
 ---
 

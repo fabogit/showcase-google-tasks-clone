@@ -1,13 +1,14 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import { createEmptyWorkspace } from "../domain/schema";
-import type { WorkspaceSnapshotV2 } from "../domain/types";
+import type { TaskEntity, WorkspaceSnapshotV2 } from "../domain/types";
+import { createSharedStore, type SimulatedTab } from "../test/sharedStorage";
 import {
   LEGACY_V1_STORAGE_KEY,
   LocalStorageTaskRepository,
   WORKSPACE_V2_BACKUP_KEY_PREFIX,
   WORKSPACE_V2_STORAGE_KEY,
 } from "./LocalStorageTaskRepository";
-import { StorageError } from "./TaskRepository";
+import { StorageError, type RemoteChangeListener } from "./TaskRepository";
 
 function createMemoryStorage(initial?: Record<string, string>): Storage {
   const store = new Map<string, string>(Object.entries(initial ?? {}));
@@ -240,6 +241,7 @@ describe("LocalStorageTaskRepository", () => {
     const nullResult = await nullRepo.load();
     expect(nullResult.source).toBe("fresh");
     expect(nullResult.warning).toContain("unavailable");
+    expect(nullResult.persistence).toBe("disabled");
 
     const throwingStorage = createMemoryStorage();
     throwingStorage.getItem = () => {
@@ -253,6 +255,9 @@ describe("LocalStorageTaskRepository", () => {
     const blockedResult = await blockedRepo.load();
     expect(blockedResult.source).toBe("fresh");
     expect(blockedResult.warning).toContain("denied");
+    // The hook never calls save() on a disabled session: once access comes back, a save with no
+    // base would overwrite the real data this session never read.
+    expect(blockedResult.persistence).toBe("disabled");
   });
 
   it("maps QuotaExceededError and SecurityError to typed StorageError on save", async () => {
@@ -291,7 +296,7 @@ describe("LocalStorageTaskRepository", () => {
       eventTarget: target as unknown as Pick<Window, "addEventListener" | "removeEventListener">,
     });
 
-    const listener = vi.fn<(snapshot: WorkspaceSnapshotV2) => void>();
+    const listener = vi.fn<RemoteChangeListener>();
     const unsubscribe = repo.subscribe(listener);
 
     const validSnapshot = createEmptyWorkspace({
@@ -320,7 +325,8 @@ describe("LocalStorageTaskRepository", () => {
       }),
     );
     expect(listener).toHaveBeenCalledTimes(1);
-    expect(listener).toHaveBeenCalledWith(validSnapshot);
+    // No load() yet, so the snapshot itself stands in for the (unknown) base.
+    expect(listener).toHaveBeenCalledWith(validSnapshot, validSnapshot);
 
     unsubscribe();
     target.dispatchEvent(
@@ -396,7 +402,7 @@ describe("LocalStorageTaskRepository", () => {
         storage: createMemoryStorage(),
         eventTarget: null,
       });
-      const unsubscribe = repo.subscribe(vi.fn<(snapshot: WorkspaceSnapshotV2) => void>());
+      const unsubscribe = repo.subscribe(vi.fn<RemoteChangeListener>());
       expect(() => unsubscribe()).not.toThrow();
     });
 
@@ -406,7 +412,7 @@ describe("LocalStorageTaskRepository", () => {
         storage: createMemoryStorage(),
         eventTarget: target as unknown as Pick<Window, "addEventListener" | "removeEventListener">,
       });
-      const listener = vi.fn<(snapshot: WorkspaceSnapshotV2) => void>();
+      const listener = vi.fn<RemoteChangeListener>();
       repo.subscribe(listener);
 
       target.dispatchEvent(
@@ -421,5 +427,432 @@ describe("LocalStorageTaskRepository", () => {
 
       expect(listener).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("LocalStorageTaskRepository read-merge-write", () => {
+  const KEY = WORKSPACE_V2_STORAGE_KEY;
+
+  function task(id: string, overrides: Partial<TaskEntity> = {}): TaskEntity {
+    return {
+      id,
+      listId: "l1",
+      parentId: null,
+      title: id,
+      notes: "",
+      dueDate: null,
+      isCompleted: false,
+      isStarred: false,
+      position: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      completedAt: null,
+      ...overrides,
+    };
+  }
+
+  const initial: WorkspaceSnapshotV2 = {
+    schemaVersion: 2,
+    updatedAt: 1,
+    lists: [{ id: "l1", title: "My Tasks", sortMode: "manual", createdAt: 1, updatedAt: 1 }],
+    tasks: [task("a", { position: 0 }), task("b", { position: 1 })],
+  };
+
+  function edited(
+    snapshot: WorkspaceSnapshotV2,
+    id: string,
+    changes: Partial<TaskEntity>,
+  ): WorkspaceSnapshotV2 {
+    return {
+      ...snapshot,
+      updatedAt: changes.updatedAt ?? snapshot.updatedAt,
+      tasks: snapshot.tasks.map((item) => (item.id === id ? { ...item, ...changes } : item)),
+    };
+  }
+
+  /** Two tabs that both loaded `content` from the same store. */
+  async function openTabs(content: WorkspaceSnapshotV2 = initial) {
+    const shared = createSharedStore(KEY);
+    shared.seed(KEY, JSON.stringify(content));
+
+    async function openTab(tab: SimulatedTab) {
+      const repository = new LocalStorageTaskRepository({
+        storage: tab.storage,
+        eventTarget: tab.eventTarget,
+      });
+      const listener = vi.fn<RemoteChangeListener>();
+      repository.subscribe(listener);
+      const loaded = await repository.load();
+      return { repository, listener, tab, loaded };
+    }
+
+    const first = await openTab(shared.createTab());
+    const second = await openTab(shared.createTab());
+    return { shared, first, second };
+  }
+
+  it("takes the fast path when the store is unchanged: no parse and a plain write", async () => {
+    const { shared, first } = await openTabs();
+    const next = edited(initial, "a", { title: "A2", updatedAt: 5 });
+    const parse = vi.spyOn(JSON, "parse");
+
+    const result = await first.repository.save(next);
+
+    expect(parse).not.toHaveBeenCalled();
+    parse.mockRestore();
+    expect(result.snapshot).toBe(next);
+    expect(result.notices).toEqual([]);
+    expect(shared.read(KEY)).toBe(JSON.stringify(next));
+  });
+
+  it("merges a change another tab stored since the last read, and returns the merged snapshot", async () => {
+    const { shared, first, second } = await openTabs();
+    const fromFirst = edited(initial, "a", { title: "A from first", updatedAt: 5 });
+    const fromSecond = edited(initial, "b", { notes: "B from second", updatedAt: 6 });
+
+    await first.repository.save(fromFirst);
+    const result = await second.repository.save(fromSecond);
+
+    expect(result.snapshot).not.toBe(fromSecond);
+    expect(result.snapshot.tasks.map((item) => [item.id, item.title, item.notes])).toEqual([
+      ["a", "A from first", ""],
+      ["b", "b", "B from second"],
+    ]);
+    expect(shared.read(KEY)).toBe(JSON.stringify(result.snapshot));
+  });
+
+  it("does not write when the merge equals what is stored, and returns the stored data", async () => {
+    const { shared, first, second } = await openTabs();
+    const change = edited(initial, "a", { title: "Same edit", updatedAt: 5 });
+    await first.repository.save(change);
+    const writesBefore = shared.allWrites.length;
+
+    const result = await second.repository.save(
+      edited(initial, "a", { title: "Same edit", updatedAt: 5 }),
+    );
+
+    expect(shared.allWrites).toHaveLength(writesBefore);
+    expect(result.snapshot.tasks[0]).toMatchObject({ title: "Same edit" });
+  });
+
+  it("advances the base after a save: the next save is a fast path again", async () => {
+    const { shared, first, second } = await openTabs();
+    await first.repository.save(edited(initial, "a", { title: "A1", updatedAt: 5 }));
+    const merged = (
+      await second.repository.save(edited(initial, "b", { title: "B1", updatedAt: 6 }))
+    ).snapshot;
+    const parse = vi.spyOn(JSON, "parse");
+
+    const next = edited(merged, "b", { title: "B2", updatedAt: 7 });
+    const result = await second.repository.save(next);
+
+    expect(parse).not.toHaveBeenCalled();
+    parse.mockRestore();
+    expect(result.snapshot).toBe(next);
+    expect(shared.read(KEY)).toBe(JSON.stringify(next));
+  });
+
+  it("reports the notices of the merge", async () => {
+    const twoLists: WorkspaceSnapshotV2 = {
+      ...initial,
+      lists: [
+        ...initial.lists,
+        { id: "l2", title: "Work", sortMode: "manual", createdAt: 2, updatedAt: 2 },
+      ],
+      tasks: [task("a", { position: 0 })],
+    };
+    const { first, second } = await openTabs(twoLists);
+    await first.repository.save({
+      ...twoLists,
+      updatedAt: 5,
+      lists: [twoLists.lists[0]],
+    });
+
+    const result = await second.repository.save({
+      ...twoLists,
+      updatedAt: 6,
+      tasks: [...twoLists.tasks, task("n", { listId: "l2", createdAt: 6, updatedAt: 6 })],
+    });
+
+    expect(result.notices).toEqual([
+      { kind: "tasks-moved", fromListTitle: "Work", toListTitle: "My Tasks", count: 1 },
+    ]);
+    expect(result.snapshot.tasks.find((item) => item.id === "n")?.listId).toBe("l1");
+  });
+
+  it("keeps the base when a write fails, so the retry still merges against the right ancestor", async () => {
+    const { shared, first, second } = await openTabs();
+    await first.repository.save(edited(initial, "a", { title: "A1", updatedAt: 5 }));
+    const failing = vi.spyOn(second.tab.storage, "setItem").mockImplementationOnce(() => {
+      throw new DOMException("Full", "QuotaExceededError");
+    });
+    const mine = edited(initial, "b", { title: "B1", updatedAt: 6 });
+
+    await expect(second.repository.save(mine)).rejects.toMatchObject({ code: "QUOTA_EXCEEDED" });
+    failing.mockRestore();
+    const result = await second.repository.save(mine);
+
+    expect(result.snapshot.tasks.map((item) => item.title)).toEqual(["A1", "B1"]);
+    expect(shared.read(KEY)).toBe(JSON.stringify(result.snapshot));
+  });
+
+  describe("events", () => {
+    it("passes the remote snapshot with the base this tab had before it, and moves the base on", async () => {
+      const { shared, first, second } = await openTabs();
+      const one = edited(initial, "a", { title: "A1", updatedAt: 5 });
+      const two = edited(one, "a", { title: "A2", updatedAt: 6 });
+
+      await first.repository.save(one);
+      second.tab.deliverEvents();
+      await first.repository.save(two);
+      second.tab.deliverEvents();
+
+      expect(second.listener).toHaveBeenCalledTimes(2);
+      expect(second.listener.mock.calls[0]).toEqual([one, initial]);
+      expect(second.listener.mock.calls[1]).toEqual([two, one]);
+      expect(shared.read(KEY)).toBe(JSON.stringify(two));
+    });
+
+    it("ignores an event for what this tab already knows (its own merge, or a duplicate)", async () => {
+      const { first, second } = await openTabs();
+      const one = edited(initial, "a", { title: "A1", updatedAt: 5 });
+      await first.repository.save(one);
+      second.tab.deliverEvents();
+      second.listener.mockClear();
+
+      first.tab.storage.setItem(KEY, JSON.stringify(one)); // identical rewrite
+      second.tab.deliverEvents();
+
+      expect(second.listener).not.toHaveBeenCalled();
+    });
+
+    it("ignores a stale event: after this tab merged, an old event must not roll the merge back", async () => {
+      const { shared, first, second } = await openTabs();
+      const fromFirst = edited(initial, "a", { title: "A from first", updatedAt: 5 });
+      const fromSecond = edited(initial, "b", { notes: "B from second", updatedAt: 6 });
+      await first.repository.save(fromFirst);
+      // The event for the first tab's write is still in flight when the second tab saves.
+      const merged = (await second.repository.save(fromSecond)).snapshot;
+
+      second.tab.deliverEvents();
+
+      expect(second.listener).not.toHaveBeenCalled();
+      expect(shared.read(KEY)).toBe(JSON.stringify(merged));
+    });
+
+    it("trusts the store over the event when the event is behind", async () => {
+      const { shared, first, second } = await openTabs();
+      const one = edited(initial, "a", { title: "A1", updatedAt: 5 });
+      const two = edited(one, "a", { title: "A2", updatedAt: 6 });
+      await first.repository.save(one);
+      await first.repository.save(two);
+
+      second.tab.deliverEvents(); // two queued events, both older than or equal to the store
+
+      expect(second.listener).toHaveBeenCalledTimes(1);
+      expect(second.listener).toHaveBeenCalledWith(two, initial);
+      expect(shared.read(KEY)).toBe(JSON.stringify(two));
+    });
+  });
+
+  describe("stored data that cannot be merged", () => {
+    it("never overwrites a workspace written by a newer app version", async () => {
+      const { shared, first, second } = await openTabs();
+      await first.repository.save(initial);
+      const newer = JSON.stringify({ schemaVersion: 3, anything: true });
+      shared.seed(KEY, newer);
+
+      await expect(
+        second.repository.save(edited(initial, "a", { title: "A2", updatedAt: 5 })),
+      ).rejects.toMatchObject({ code: "UNSUPPORTED_SCHEMA" });
+
+      expect(shared.read(KEY)).toBe(newer);
+    });
+
+    it("backs up unreadable stored data before overwriting it", async () => {
+      const { shared, first } = await openTabs();
+      shared.seed(KEY, "{broken");
+      const next = edited(initial, "a", { title: "A2", updatedAt: 5 });
+
+      const result = await first.repository.save(next);
+
+      expect(result.snapshot).toBe(next);
+      expect(shared.read(KEY)).toBe(JSON.stringify(next));
+      const backupKeys = Array.from({ length: first.tab.storage.length }, (_, index) =>
+        first.tab.storage.key(index),
+      ).filter((key) => key?.startsWith(WORKSPACE_V2_BACKUP_KEY_PREFIX));
+      expect(backupKeys).toHaveLength(1);
+      expect(shared.read(backupKeys[0] ?? "")).toBe("{broken");
+    });
+
+    it("refuses to overwrite unreadable stored data it cannot back up", async () => {
+      const { shared, first } = await openTabs();
+      shared.seed(KEY, "{broken");
+      vi.spyOn(first.tab.storage, "setItem").mockImplementation(() => {
+        throw new DOMException("Full", "QuotaExceededError");
+      });
+
+      await expect(
+        first.repository.save(edited(initial, "a", { title: "A2", updatedAt: 5 })),
+      ).rejects.toMatchObject({ code: "UNKNOWN" });
+
+      expect(shared.read(KEY)).toBe("{broken");
+    });
+
+    it("rewrites the local workspace when the store was emptied", async () => {
+      const { shared, first } = await openTabs();
+      first.tab.storage.removeItem(KEY);
+      const next = edited(initial, "a", { title: "A2", updatedAt: 5 });
+
+      const result = await first.repository.save(next);
+
+      expect(result.snapshot).toBe(next);
+      expect(shared.read(KEY)).toBe(JSON.stringify(next));
+    });
+
+    it("rejects with MERGE_FAILED and writes nothing when the merge itself fails", async () => {
+      const { shared, first, second } = await openTabs();
+      await first.repository.save(edited(initial, "a", { title: "A1", updatedAt: 5 }));
+      const stored = shared.read(KEY);
+      const broken = { ...initial, lists: null } as unknown as WorkspaceSnapshotV2;
+
+      await expect(second.repository.save(broken)).rejects.toMatchObject({ code: "MERGE_FAILED" });
+
+      expect(shared.read(KEY)).toBe(stored);
+    });
+
+    it("rejects with ACCESS_DENIED when reading the store throws", async () => {
+      const { first } = await openTabs();
+      vi.spyOn(first.tab.storage, "getItem").mockImplementation(() => {
+        throw new DOMException("Denied", "SecurityError");
+      });
+
+      await expect(first.repository.save(initial)).rejects.toMatchObject({ code: "ACCESS_DENIED" });
+    });
+  });
+
+  describe("events as a browser sends them", () => {
+    it("ignores the removal of the key (newValue null) and keeps its state, so the next save rewrites the store", async () => {
+      const { shared, first, second } = await openTabs();
+      const next = edited(initial, "a", { title: "A2", updatedAt: 5 });
+
+      first.tab.storage.removeItem(KEY);
+      second.tab.deliverEvents();
+
+      expect(second.listener).not.toHaveBeenCalled();
+      // The store is empty, which a save treats as "nothing to merge": it writes what it has.
+      const result = await second.repository.save(next);
+      expect(result.snapshot).toBe(next);
+      expect(shared.read(KEY)).toBe(JSON.stringify(next));
+    });
+
+    it("ignores clear() (an event with no key)", async () => {
+      const { first, second } = await openTabs();
+
+      first.tab.storage.clear();
+      second.tab.deliverEvents();
+
+      expect(second.listener).not.toHaveBeenCalled();
+    });
+
+    it("does not call the listener for a write of the value this tab already knows", async () => {
+      const { first, second } = await openTabs();
+      const next = edited(initial, "a", { title: "A2", updatedAt: 5 });
+      await first.repository.save(next);
+      second.tab.deliverEvents();
+      expect(second.listener).toHaveBeenCalledTimes(1);
+
+      // Same text again: the browser fires no event at all, and the handler would ignore it.
+      await first.repository.save(next);
+      second.tab.deliverEvents();
+
+      expect(second.listener).toHaveBeenCalledTimes(1);
+    });
+
+    it("ignores an event carrying a newer schema and keeps its state: a later save still refuses to overwrite it", async () => {
+      const { shared, first, second } = await openTabs();
+      const newer = JSON.stringify({ schemaVersion: 3, anything: true });
+
+      first.tab.storage.setItem(KEY, newer);
+      second.tab.deliverEvents();
+
+      expect(second.listener).not.toHaveBeenCalled();
+      // Had the event moved `lastText` to the newer text, this save would see "nothing changed",
+      // take the fast path and overwrite data from a newer version of the app.
+      await expect(
+        second.repository.save(edited(initial, "a", { title: "A2", updatedAt: 5 })),
+      ).rejects.toMatchObject({ code: "UNSUPPORTED_SCHEMA" });
+      expect(shared.read(KEY)).toBe(newer);
+    });
+  });
+
+  it("refuses to save over existing data when the repository never loaded (no base to merge against)", async () => {
+    const shared = createSharedStore(KEY);
+    shared.seed(KEY, JSON.stringify(initial));
+    const tab = shared.createTab();
+    const repository = new LocalStorageTaskRepository({ storage: tab.storage });
+    const next = edited(initial, "a", { title: "A2", updatedAt: 5 });
+
+    await expect(repository.save(next)).rejects.toMatchObject({ code: "UNKNOWN" });
+
+    expect(shared.read(KEY)).toBe(JSON.stringify(initial));
+  });
+
+  it("saves without loading when the store is empty, since there is nothing to overwrite", async () => {
+    const shared = createSharedStore(KEY);
+    const tab = shared.createTab();
+    const repository = new LocalStorageTaskRepository({ storage: tab.storage });
+
+    const result = await repository.save(initial);
+
+    expect(result.snapshot).toBe(initial);
+    expect(shared.read(KEY)).toBe(JSON.stringify(initial));
+  });
+
+  it("does not overwrite real data when storage was denied at load and works again afterwards", async () => {
+    const shared = createSharedStore(KEY);
+    shared.seed(KEY, JSON.stringify(initial));
+    const tab = shared.createTab();
+    const getItem = vi.spyOn(tab.storage, "getItem").mockImplementation(() => {
+      throw new DOMException("Blocked", "SecurityError");
+    });
+    const repository = new LocalStorageTaskRepository({ storage: tab.storage });
+
+    const loaded = await repository.load();
+    getItem.mockRestore();
+
+    expect(loaded.persistence).toBe("disabled");
+    // Even a caller that ignored `persistence` cannot destroy the stored data.
+    await expect(repository.save(loaded.snapshot)).rejects.toMatchObject({ code: "UNKNOWN" });
+    expect(shared.read(KEY)).toBe(JSON.stringify(initial));
+  });
+
+  it("starts a tab on an empty store from its fresh workspace, so it adopts the first remote write", async () => {
+    const shared = createSharedStore(KEY);
+    const tabs = [shared.createTab(), shared.createTab()].map((tab, index) => {
+      const repository = new LocalStorageTaskRepository({
+        storage: tab.storage,
+        eventTarget: tab.eventTarget,
+        now: () => 1,
+        createId: () => `fresh-${index}`,
+      });
+      const listener = vi.fn<RemoteChangeListener>();
+      repository.subscribe(listener);
+      return { repository, tab, listener };
+    });
+    const [firstTab, secondTab] = tabs;
+    const firstLoad = await firstTab.repository.load();
+    const secondLoad = await secondTab.repository.load();
+
+    await firstTab.repository.save({
+      ...firstLoad.snapshot,
+      tasks: [task("x", { listId: "fresh-0" })],
+    });
+    secondTab.tab.deliverEvents();
+
+    expect(secondTab.listener).toHaveBeenCalledTimes(1);
+    // The base handed to the listener is this tab's own fresh workspace, which it has not
+    // touched: merging with it yields the remote data alone, with no duplicate default list.
+    expect(secondTab.listener.mock.calls[0]?.[1]).toBe(secondLoad.snapshot);
   });
 });
