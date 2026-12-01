@@ -67,6 +67,89 @@ describe("workspaceReducer", () => {
     expect(state.undoEntry).toBeNull();
   });
 
+  it("clears the pending undo when a later action registers no undo of its own", () => {
+    const base = applyActions([
+      { type: "ADD_TASK", id: "a", listId: "list-1", title: "A", now: 10 },
+      { type: "ADD_TASK", id: "b", listId: "list-1", title: "B", now: 11 },
+    ]);
+
+    // delete A -> star B -> Undo must not restore A while dropping B's star.
+    const afterDelete = workspaceReducer(base, {
+      type: "DELETE_TASK",
+      taskId: "a",
+      now: 20,
+      undoId: "undo-a",
+    });
+    expect(afterDelete.undoEntry?.label).toBe("Task deleted");
+
+    const afterStar = workspaceReducer(afterDelete, {
+      type: "TOGGLE_TASK_STARRED",
+      taskId: "b",
+      now: 21,
+    });
+    expect(afterStar.undoEntry).toBeNull();
+
+    const afterUndo = workspaceReducer(afterStar, { type: "UNDO" });
+    expect(afterUndo).toBe(afterStar);
+    expect(afterUndo.snapshot.tasks.find((task) => task.id === "b")?.isStarred).toBe(true);
+    expect(afterUndo.snapshot.tasks.some((task) => task.id === "a")).toBe(false);
+  });
+
+  it("clears the pending undo on every mutating action without its own undo", () => {
+    const seeded = applyActions([
+      { type: "ADD_LIST", id: "list-2", title: "Other", now: 9 },
+      { type: "ADD_TASK", id: "p", listId: "list-1", title: "P", now: 10 },
+      { type: "ADD_TASK", id: "c", listId: "list-1", parentId: "p", title: "C", now: 11 },
+      { type: "ADD_TASK", id: "x", listId: "list-1", title: "X", now: 12 },
+      { type: "ADD_TASK", id: "y", listId: "list-1", title: "Y", now: 13 },
+      { type: "ADD_TASK", id: "z", listId: "list-1", title: "Z", now: 14 },
+      { type: "TOGGLE_TASK_COMPLETED", taskId: "z", now: 15, undoId: "complete-z" },
+    ]);
+    const pending = workspaceReducer(seeded, {
+      type: "DELETE_TASK",
+      taskId: "y",
+      now: 20,
+      undoId: "delete-y",
+    });
+    expect(pending.undoEntry?.id).toBe("delete-y");
+
+    const mutations: readonly WorkspaceAction[] = [
+      { type: "ADD_LIST", id: "list-3", title: "Third", now: 30 },
+      { type: "RENAME_LIST", listId: "list-2", title: "Renamed", now: 30 },
+      { type: "SET_LIST_SORT_MODE", listId: "list-1", sortMode: "title", now: 30 },
+      { type: "ADD_TASK", id: "n", listId: "list-1", title: "N", now: 30 },
+      { type: "UPDATE_TASK", taskId: "p", patch: { title: "P2" }, now: 30 },
+      { type: "TOGGLE_TASK_STARRED", taskId: "p", now: 30 },
+      { type: "TOGGLE_TASK_COMPLETED", taskId: "z", now: 30, undoId: "unused" }, // reopen
+      { type: "MOVE_TASK_TO_LIST", taskId: "p", targetListId: "list-2", now: 30 },
+      { type: "OUTDENT_TASK", taskId: "c", now: 30 },
+      { type: "INDENT_TASK", taskId: "x", targetParentId: "p", now: 30 },
+      {
+        type: "REORDER_TASKS",
+        listId: "list-1",
+        parentId: null,
+        orderedTaskIds: ["x", "p"],
+        now: 30,
+      },
+    ];
+
+    const outcomes = mutations.map((action) => {
+      const next = workspaceReducer(pending, action);
+      return {
+        type: action.type,
+        changedSnapshot: next.snapshot !== pending.snapshot,
+        undoEntry: next.undoEntry,
+      };
+    });
+    expect(outcomes).toEqual(
+      mutations.map((action) => ({
+        type: action.type,
+        changedSnapshot: true,
+        undoEntry: null,
+      })),
+    );
+  });
+
   it("completes parent + subtasks together and reopens parent when uncompleting a subtask", () => {
     let state = applyActions([
       { type: "ADD_TASK", id: "p1", listId: "list-1", title: "Parent", now: 10 },
