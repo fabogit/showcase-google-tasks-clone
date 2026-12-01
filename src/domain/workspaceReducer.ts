@@ -113,13 +113,23 @@ export type WorkspaceAction =
   | { readonly type: "UNDO" }
   | { readonly type: "DISMISS_UNDO" };
 
+/**
+ * Length cap for an edit of an existing field. Data saved before the limits
+ * existed may already be longer: it is never truncated (grandfathering), so an
+ * edit may shorten such a value but cannot make it longer than it currently is.
+ * New text (ADD_*) has no existing value and is capped at the plain limit.
+ */
+function editLimit(limit: number, currentValue: string): number {
+  return Math.max(limit, currentValue.length);
+}
+
 /** Trims, then clamps to `maxLength`; an empty result means "invalid title". */
 function normalizeTitle(value: string, maxLength: number): string {
   return value.trim().slice(0, maxLength).trimEnd();
 }
 
-function clampNotes(value: string): string {
-  return value.slice(0, MAX_TASK_NOTES_LENGTH);
+function clampNotes(value: string, maxLength: number = MAX_TASK_NOTES_LENGTH): string {
+  return value.slice(0, maxLength);
 }
 
 export function createInitialWorkspaceState(snapshot: WorkspaceSnapshotV2): WorkspaceState {
@@ -187,13 +197,13 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     }
 
     case "RENAME_LIST": {
-      const title = normalizeTitle(action.title, MAX_LIST_TITLE_LENGTH);
-      if (!title) {
+      const target = lists.find((list) => list.id === action.listId);
+      if (!target) {
         return state;
       }
 
-      const target = lists.find((list) => list.id === action.listId);
-      if (!target || target.title === title) {
+      const title = normalizeTitle(action.title, editLimit(MAX_LIST_TITLE_LENGTH, target.title));
+      if (!title || target.title === title) {
         return state;
       }
 
@@ -290,7 +300,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
 
       let nextTitle = target.title;
       if (action.patch.title !== undefined) {
-        const trimmedTitle = normalizeTitle(action.patch.title, MAX_TASK_TITLE_LENGTH);
+        const trimmedTitle = normalizeTitle(
+          action.patch.title,
+          editLimit(MAX_TASK_TITLE_LENGTH, target.title),
+        );
         if (!trimmedTitle) {
           return state;
         }
@@ -298,7 +311,9 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       }
 
       const nextNotes =
-        action.patch.notes !== undefined ? clampNotes(action.patch.notes) : target.notes;
+        action.patch.notes !== undefined
+          ? clampNotes(action.patch.notes, editLimit(MAX_TASK_NOTES_LENGTH, target.notes))
+          : target.notes;
       const nextDueDate =
         action.patch.dueDate !== undefined ? action.patch.dueDate : target.dueDate;
 

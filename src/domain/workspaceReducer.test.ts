@@ -492,6 +492,97 @@ describe("workspaceReducer", () => {
     expect(state.snapshot.lists[0].title).toHaveLength(MAX_LIST_TITLE_LENGTH);
   });
 
+  describe("pre-limit (legacy) text is never truncated by an edit", () => {
+    const LEGACY_LENGTH = 1500;
+    const LEGACY_NOTES_LENGTH = 9000; // above the 8192 limit
+
+    function legacyState() {
+      const base = applyActions([
+        { type: "ADD_TASK", id: "t1", listId: "list-1", title: "placeholder", now: 10 },
+      ]);
+      const snapshot = {
+        ...base.snapshot,
+        lists: base.snapshot.lists.map((list) => ({ ...list, title: "L".repeat(LEGACY_LENGTH) })),
+        tasks: base.snapshot.tasks.map((task) => ({
+          ...task,
+          title: "T".repeat(LEGACY_LENGTH),
+          notes: "N".repeat(LEGACY_NOTES_LENGTH),
+        })),
+      };
+      return createInitialWorkspaceState(snapshot);
+    }
+
+    it("lets an edit shorten an oversized title or notes without cutting it to the limit", () => {
+      const state = workspaceReducer(legacyState(), {
+        type: "UPDATE_TASK",
+        taskId: "t1",
+        patch: { title: "T".repeat(1490), notes: "N".repeat(8500) },
+        now: 20,
+      });
+
+      const task = state.snapshot.tasks[0];
+      expect(task.title).toHaveLength(1490);
+      expect(task.notes).toHaveLength(8500);
+    });
+
+    it("cannot grow an oversized value beyond its current length", () => {
+      const state = workspaceReducer(legacyState(), {
+        type: "UPDATE_TASK",
+        taskId: "t1",
+        patch: { title: "T".repeat(1600), notes: "N".repeat(9500) },
+        now: 20,
+      });
+
+      const task = state.snapshot.tasks[0];
+      expect(task.title).toHaveLength(LEGACY_LENGTH);
+      expect(task.notes).toHaveLength(LEGACY_NOTES_LENGTH);
+    });
+
+    it("applies the same rule to list renames", () => {
+      const shortened = workspaceReducer(legacyState(), {
+        type: "RENAME_LIST",
+        listId: "list-1",
+        title: "S".repeat(1490),
+        now: 20,
+      });
+      expect(shortened.snapshot.lists[0].title).toHaveLength(1490);
+
+      const grown = workspaceReducer(legacyState(), {
+        type: "RENAME_LIST",
+        listId: "list-1",
+        title: "S".repeat(1600),
+        now: 20,
+      });
+      expect(grown.snapshot.lists[0].title).toHaveLength(LEGACY_LENGTH);
+    });
+
+    it("still caps new text and values that are within the limit", () => {
+      const state = workspaceReducer(
+        applyActions([{ type: "ADD_TASK", id: "t1", listId: "list-1", title: "Short", now: 10 }]),
+        {
+          type: "UPDATE_TASK",
+          taskId: "t1",
+          patch: { title: "x".repeat(2000), notes: "y".repeat(9000) },
+          now: 20,
+        },
+      );
+
+      expect(state.snapshot.tasks[0].title).toHaveLength(MAX_TASK_TITLE_LENGTH);
+      expect(state.snapshot.tasks[0].notes).toHaveLength(MAX_TASK_NOTES_LENGTH);
+
+      const added = workspaceReducer(state, {
+        type: "ADD_TASK",
+        id: "t2",
+        listId: "list-1",
+        title: "z".repeat(2000),
+        now: 30,
+      });
+      expect(added.snapshot.tasks.find((t) => t.id === "t2")?.title).toHaveLength(
+        MAX_TASK_TITLE_LENGTH,
+      );
+    });
+  });
+
   it("keeps values exactly at the limit and never leaves trailing whitespace after clamping", () => {
     const exact = "x".repeat(MAX_TASK_TITLE_LENGTH);
     const padded = `${"y".repeat(MAX_TASK_TITLE_LENGTH - 1)} ${"z".repeat(10)}`;
