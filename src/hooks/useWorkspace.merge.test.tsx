@@ -224,7 +224,7 @@ describe("useWorkspace merging remote changes", () => {
 
     await waitFor(() => expect(result.current.storageWarning).not.toBeNull());
     expect(result.current.storageWarning).toBe(
-      '2 tasks added to "Work" were moved to "My Tasks" because that list was deleted in another tab. Two tabs deleted different lists at the same time: "Home" was kept so the workspace is never empty.',
+      '2 tasks in "Work", a list deleted in another tab, were moved to "My Tasks". Two tabs deleted different lists at the same time: "Home" was kept so the workspace is never empty.',
     );
 
     act(() => result.current.dismissStorageWarning());
@@ -243,7 +243,25 @@ describe("useWorkspace merging remote changes", () => {
 
     await waitFor(() =>
       expect(result.current.storageWarning).toBe(
-        '1 task added to "Work" was moved to "My Tasks" because that list was deleted in another tab.',
+        '1 task in "Work", a list deleted in another tab, was moved to "My Tasks".',
+      ),
+    );
+  });
+
+  it("does not say a task moved onto a list of the same name", async () => {
+    // Two tabs that both started from an empty store each have their own "My Tasks".
+    const notices = [
+      { kind: "tasks-moved", fromListTitle: "My Tasks", toListTitle: "My Tasks", count: 3 },
+    ] as const;
+    const { result, dispatch } = await setup(() =>
+      Promise.resolve({ snapshot: workspace([task("a")], 9), notices }),
+    );
+
+    dispatch(rename("a", "A2", 5));
+
+    await waitFor(() =>
+      expect(result.current.storageWarning).toBe(
+        '3 tasks in "My Tasks", a list deleted in another tab, were moved to another list also named "My Tasks".',
       ),
     );
   });
@@ -548,7 +566,12 @@ describe("two tabs sharing one storage", () => {
     expect(one.snapshot).toEqual(two.snapshot);
     // The tab that performed the merge says so (which one that is depends on who wrote last).
     const warnings = [one, two].map((tab) => tab.hook.result.current.storageWarning);
-    expect(warnings.filter((text) => text?.includes('moved to "My Tasks"'))).toHaveLength(1);
+    expect(
+      warnings.filter(
+        (text) =>
+          text?.includes('were moved to "My Tasks"') || text?.includes('was moved to "My Tasks"'),
+      ),
+    ).toHaveLength(1);
   });
 
   it("undo after a remote change that deletion absorbed cannot bring back what the other tab wrote away", async () => {

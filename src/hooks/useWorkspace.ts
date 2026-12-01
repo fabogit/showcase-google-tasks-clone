@@ -67,8 +67,17 @@ function formatDiscardedDraftWarning(taskTitle: string, patch: DraftPatch): stri
 
 function formatMergeNotice(notice: MergeNotice): string {
   switch (notice.kind) {
-    case "tasks-moved":
-      return `${notice.count} task${notice.count === 1 ? "" : "s"} added to "${notice.fromListTitle}" ${notice.count === 1 ? "was" : "were"} moved to "${notice.toListTitle}" because that list was deleted in another tab.`;
+    case "tasks-moved": {
+      const noun = notice.count === 1 ? "task" : "tasks";
+      const verb = notice.count === 1 ? "was" : "were";
+      // Two tabs that both started from an empty store each created a default list with the same
+      // title: naming it twice would read as a task moved onto itself.
+      const destination =
+        notice.toListTitle === notice.fromListTitle
+          ? `another list also named "${notice.toListTitle}"`
+          : `"${notice.toListTitle}"`;
+      return `${notice.count} ${noun} in "${notice.fromListTitle}", a list deleted in another tab, ${verb} moved to ${destination}.`;
+    }
     case "list-kept":
       return `Two tabs deleted different lists at the same time: "${notice.listTitle}" was kept so the workspace is never empty.`;
   }
