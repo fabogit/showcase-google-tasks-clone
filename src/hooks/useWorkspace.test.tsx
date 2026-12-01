@@ -375,3 +375,212 @@ describe("useWorkspace unmount during load", () => {
     expect(load).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("useWorkspace remote deletion of a task being edited", () => {
+  const task = {
+    id: "t1",
+    listId: "list-1",
+    parentId: null,
+    title: "Buy milk",
+    notes: "",
+    dueDate: null,
+    isCompleted: false,
+    isStarred: false,
+    position: 0,
+    createdAt: 1,
+    updatedAt: 1,
+    completedAt: null,
+  };
+  const withTask: WorkspaceSnapshotV2 = { ...freshSnapshot(), tasks: [task] };
+  const withoutTask: WorkspaceSnapshotV2 = { ...freshSnapshot(), updatedAt: 9, tasks: [] };
+
+  async function setup(
+    initial: LoadWorkspaceResult = { snapshot: withTask, source: "v2" },
+    save: TaskRepository["save"] = () => Promise.resolve(),
+  ) {
+    let emit: ((snapshot: WorkspaceSnapshotV2) => void) | undefined;
+    const repository: TaskRepository = {
+      load: () => Promise.resolve(initial),
+      save,
+      subscribe: (listener) => {
+        emit = listener;
+        return () => {};
+      },
+    };
+    const hook = renderHook(() => useWorkspace(repository));
+    await waitFor(() => expect(hook.result.current.isHydrating).toBe(false));
+    return {
+      ...hook,
+      emit: (snapshot: WorkspaceSnapshotV2) => act(() => emit?.(snapshot)),
+    };
+  }
+
+  it("drops the draft and warns with the lost fields when the task was deleted remotely", async () => {
+    const { result, emit } = await setup();
+    emit(withoutTask);
+
+    let rejected = false;
+    act(() => {
+      rejected = result.current.rejectEditOfRemotelyDeletedTask("t1", {
+        title: "Buy oat milk",
+        notes: "Unsweetened",
+      });
+    });
+
+    expect(rejected).toBe(true);
+    expect(result.current.storageWarning).toBe(
+      '"Buy milk" was deleted in another tab: your unsaved changes (title; notes, 11 characters) were discarded.',
+    );
+    expect(result.current.recoverableDraft).toBe("Buy oat milk\n\nUnsweetened");
+  });
+
+  it("lists only the fields that were touched", async () => {
+    const { result, emit } = await setup();
+    emit(withoutTask);
+
+    act(() => {
+      result.current.rejectEditOfRemotelyDeletedTask("t1", { notes: "Only notes" });
+    });
+
+    expect(result.current.storageWarning).toContain("(notes, 10 characters)");
+    expect(result.current.storageWarning).not.toContain("title");
+    expect(result.current.recoverableDraft).toBe("Only notes");
+  });
+
+  it("reports cleared notes without offering an empty copy", async () => {
+    const { result, emit } = await setup();
+    emit(withoutTask);
+
+    act(() => {
+      result.current.rejectEditOfRemotelyDeletedTask("t1", { notes: "" });
+    });
+
+    expect(result.current.storageWarning).toContain("(notes cleared)");
+    expect(result.current.recoverableDraft).toBeNull();
+  });
+
+  it("ignores a patch without draft fields (nothing to lose) but still drops it", async () => {
+    const { result, emit } = await setup();
+    emit(withoutTask);
+
+    let rejected = false;
+    act(() => {
+      rejected = result.current.rejectEditOfRemotelyDeletedTask("t1", {});
+    });
+
+    expect(rejected).toBe(true);
+    expect(result.current.storageWarning).toBeNull();
+  });
+
+  it("does not interfere when the task still exists remotely (moved, completed, edited)", async () => {
+    const { result, emit } = await setup();
+    emit({ ...withTask, updatedAt: 9, tasks: [{ ...task, isCompleted: true, listId: "other" }] });
+
+    let rejected = true;
+    act(() => {
+      rejected = result.current.rejectEditOfRemotelyDeletedTask("t1", { title: "New" });
+    });
+
+    expect(rejected).toBe(false);
+    expect(result.current.storageWarning).toBeNull();
+  });
+
+  it("does not warn for a task deleted locally", async () => {
+    const { result } = await setup();
+
+    act(() => {
+      result.current.dispatch({ type: "DELETE_TASK", taskId: "t1", now: 5, undoId: "u" });
+    });
+    let rejected = true;
+    act(() => {
+      rejected = result.current.rejectEditOfRemotelyDeletedTask("t1", { title: "New" });
+    });
+
+    expect(rejected).toBe(false);
+    expect(result.current.storageWarning).toBeNull();
+  });
+
+  it("forgets earlier deletions at the next remote snapshot", async () => {
+    const { result, emit } = await setup();
+    emit(withoutTask);
+    emit({ ...withoutTask, updatedAt: 10 });
+
+    let rejected = true;
+    act(() => {
+      rejected = result.current.rejectEditOfRemotelyDeletedTask("t1", { title: "New" });
+    });
+
+    expect(rejected).toBe(false);
+  });
+
+  it("appends to a standing warning when persistence is disabled", async () => {
+    const { result, emit } = await setup({
+      snapshot: withTask,
+      source: "fresh",
+      persistence: "disabled",
+      warning: "Saved data is left untouched.",
+    });
+    emit(withoutTask);
+
+    act(() => {
+      result.current.rejectEditOfRemotelyDeletedTask("t1", { title: "New" });
+    });
+
+    expect(result.current.storageWarning).toMatch(
+      /^Saved data is left untouched\. "Buy milk" was deleted/,
+    );
+  });
+
+  it("keeps the discard warning and the draft when a save error is reported afterwards", async () => {
+    const { result, emit } = await setup({ snapshot: withTask, source: "v2" }, () =>
+      Promise.reject(new StorageError("QUOTA_EXCEEDED", "quota")),
+    );
+    emit(withoutTask);
+    act(() => {
+      result.current.rejectEditOfRemotelyDeletedTask("t1", { title: "New" });
+    });
+    act(() => {
+      result.current.dispatch({
+        type: "ADD_TASK",
+        id: "t2",
+        listId: "list-1",
+        title: "X",
+        now: 11,
+      });
+    });
+
+    await waitFor(() => expect(result.current.storageWarning).toContain("Storage quota exceeded"));
+    expect(result.current.storageWarning).toContain("was deleted in another tab");
+    expect(result.current.recoverableDraft).toBe("New");
+  });
+
+  it("frees the draft when the banner is dismissed", async () => {
+    const { result, emit } = await setup();
+    emit(withoutTask);
+    act(() => {
+      result.current.rejectEditOfRemotelyDeletedTask("t1", { title: "New" });
+    });
+
+    act(() => {
+      result.current.dismissStorageWarning();
+    });
+
+    expect(result.current.recoverableDraft).toBeNull();
+    expect(result.current.storageWarning).toBeNull();
+  });
+
+  it("accumulates the drafts of several deleted tasks", async () => {
+    const second = { ...task, id: "t2", title: "Call mom", position: 1 };
+    const { result, emit } = await setup({
+      snapshot: { ...withTask, tasks: [task, second] },
+      source: "v2",
+    });
+    emit(withoutTask);
+    act(() => {
+      result.current.rejectEditOfRemotelyDeletedTask("t1", { title: "A" });
+      result.current.rejectEditOfRemotelyDeletedTask("t2", { notes: "B" });
+    });
+
+    expect(result.current.recoverableDraft).toBe("A\n\n---\n\nB");
+  });
+});

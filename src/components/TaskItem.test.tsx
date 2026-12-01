@@ -177,6 +177,119 @@ describe("TaskItem details editor autosave", () => {
   });
 });
 
+describe("TaskItem details editor with remote changes", () => {
+  const remote = (changes: Partial<TaskEntity>): TaskEntity => ({
+    ...TASK,
+    ...changes,
+    updatedAt: 2,
+  });
+
+  it("preserves remote notes when only the title was edited", () => {
+    const { onUpdateTask, rerenderWith } = renderItem();
+
+    fireEvent.change(screen.getByLabelText('Edit title for "Buy milk"'), {
+      target: { value: "Buy oat milk" },
+    });
+    rerenderWith(remote({ notes: "Remote notes" }), true);
+    rerenderWith(remote({ notes: "Remote notes" }), false);
+
+    expect(onUpdateTask).toHaveBeenCalledTimes(1);
+    expect(onUpdateTask).toHaveBeenCalledWith("t1", { title: "Buy oat milk" });
+  });
+
+  it("preserves a remote title when only the notes were edited", () => {
+    const { onUpdateTask, rerenderWith } = renderItem();
+
+    fireEvent.change(screen.getByLabelText("Task notes"), { target: { value: "Local notes" } });
+    rerenderWith(remote({ title: "Remote title" }), true);
+    rerenderWith(remote({ title: "Remote title" }), false);
+
+    expect(onUpdateTask).toHaveBeenCalledTimes(1);
+    expect(onUpdateTask).toHaveBeenCalledWith("t1", { notes: "Local notes" });
+  });
+
+  it("lets the local draft win when the same field changed remotely too", () => {
+    const { onUpdateTask, rerenderWith } = renderItem();
+
+    fireEvent.change(screen.getByLabelText('Edit title for "Buy milk"'), {
+      target: { value: "Local title" },
+    });
+    rerenderWith(remote({ title: "Remote title" }), true);
+
+    // The draft is kept on screen and is what gets written on close.
+    expect(screen.getByLabelText<HTMLInputElement>(/Edit title for/).value).toBe("Local title");
+    rerenderWith(remote({ title: "Remote title" }), false);
+
+    expect(onUpdateTask).toHaveBeenCalledTimes(1);
+    expect(onUpdateTask).toHaveBeenCalledWith("t1", { title: "Local title" });
+  });
+
+  it("shows a field changed remotely when the user had not touched it, and writes nothing", () => {
+    const { onUpdateTask, rerenderWith } = renderItem();
+
+    rerenderWith(remote({ title: "Remote title", notes: "Remote notes" }), true);
+
+    expect(screen.getByLabelText<HTMLInputElement>(/Edit title for/).value).toBe("Remote title");
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Task notes").value).toBe("Remote notes");
+
+    rerenderWith(remote({ title: "Remote title", notes: "Remote notes" }), false);
+    expect(onUpdateTask).not.toHaveBeenCalled();
+  });
+
+  it("keeps following remote changes after a successful local commit (blur)", () => {
+    const { onUpdateTask, rerenderWith } = renderItem();
+
+    const notes = screen.getByLabelText<HTMLTextAreaElement>("Task notes");
+    fireEvent.change(notes, { target: { value: "Local notes" } });
+    fireEvent.blur(notes);
+    expect(onUpdateTask).toHaveBeenCalledWith("t1", { notes: "Local notes" });
+
+    // The write reaches the task, then another tab changes the same field.
+    rerenderWith(remote({ notes: "Local notes" }), true);
+    rerenderWith(remote({ notes: "Newer remote notes" }), true);
+    expect(notes.value).toBe("Newer remote notes");
+
+    rerenderWith(remote({ notes: "Newer remote notes" }), false);
+    expect(onUpdateTask).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not write the same edit twice after blur and then unmount", () => {
+    const { onUpdateTask, rerenderWith } = renderItem();
+
+    const title = screen.getByLabelText('Edit title for "Buy milk"');
+    fireEvent.change(title, { target: { value: "Buy oat milk" } });
+    fireEvent.blur(title);
+    rerenderWith({ ...TASK, title: "Buy oat milk" }, false);
+
+    expect(onUpdateTask).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not write the same edit twice after a visibility flush and then unmount", () => {
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const { onUpdateTask, rerenderWith } = renderItem();
+
+    fireEvent.change(screen.getByLabelText("Task notes"), { target: { value: "Draft" } });
+    document.dispatchEvent(new Event("visibilitychange"));
+    rerenderWith({ ...TASK, notes: "Draft" }, false);
+    vi.restoreAllMocks();
+
+    expect(onUpdateTask).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores the current title, not a stale one, after blurring with an empty title", () => {
+    const { rerenderWith } = renderItem();
+
+    const title = screen.getByLabelText<HTMLInputElement>('Edit title for "Buy milk"');
+    fireEvent.change(title, { target: { value: "" } });
+    rerenderWith(remote({ title: "Remote title" }), true);
+    fireEvent.blur(title);
+
+    // The empty draft counts as touched, so it is not overwritten while typing,
+    // but the restored value is the current (remote) one.
+    expect(title.value).toBe("Remote title");
+  });
+});
+
 describe("TaskItem date freshness", () => {
   afterEach(() => {
     vi.useRealTimers();

@@ -344,6 +344,10 @@
   font-size: 13px;
 }
 
+.storage-banner-copy-status {
+  font-size: 12px;
+}
+
 .tasks-card {
   width: 100%;
   max-width: 720px;
