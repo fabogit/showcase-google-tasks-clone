@@ -19,10 +19,18 @@ export class StorageError extends Error {
   }
 }
 
+/**
+ * `disabled` means the session must not call `save()`: doing so could overwrite
+ * data we could not read or back up (newer schema, failed backup, failed load).
+ */
+export type PersistenceStatus = "enabled" | "disabled";
+
 export interface LoadWorkspaceResult {
   readonly snapshot: WorkspaceSnapshotV2;
   readonly source: WorkspaceLoadSource;
   readonly warning?: string;
+  /** Defaults to `enabled` when omitted. */
+  readonly persistence?: PersistenceStatus;
 }
 
 /**

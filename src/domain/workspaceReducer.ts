@@ -134,7 +134,10 @@ function withUpdatedSnapshot(
           label: undo.label,
           previousSnapshot: state.snapshot,
         }
-      : state.undoEntry,
+      : // Single-step undo of the last action only: a mutation that registers no
+        // undo of its own must invalidate any pending entry, otherwise UNDO would
+        // restore `previousSnapshot` and silently discard this later edit.
+        null,
   };
 }
 

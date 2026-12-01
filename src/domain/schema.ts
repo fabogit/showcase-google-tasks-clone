@@ -188,6 +188,19 @@ function parseTaskEntity(raw: unknown, validListIds: ReadonlySet<string>): TaskE
 }
 
 /**
+ * True when `raw` looks like a workspace written by a newer app version
+ * (numeric `schemaVersion` greater than the one this build supports).
+ * Such payloads must never be overwritten by this build.
+ */
+export function isNewerSchemaVersion(raw: unknown): boolean {
+  return (
+    isRecord(raw) &&
+    typeof raw.schemaVersion === "number" &&
+    raw.schemaVersion > WORKSPACE_SCHEMA_VERSION
+  );
+}
+
+/**
  * Strictly validates an untrusted value as a `WorkspaceSnapshotV2`.
  * Enforces 1-level subtask invariants, deduplicates IDs, and normalizes positions.
  */
@@ -254,7 +267,24 @@ export function parseWorkspaceSnapshotV2(raw: unknown): WorkspaceSnapshotV2 | nu
     return isValidParent ? task : { ...task, parentId: null };
   });
 
-  const normalizedTasks = normalizeTaskPositions(enforcedTasks);
+  // An active subtask under a completed parent would be invisible in the UI yet
+  // still counted by badges: reopen the parent rather than hide open work.
+  const parentIdsToReopen = new Set<string>();
+  for (const task of enforcedTasks) {
+    if (task.parentId !== null && !task.isCompleted) {
+      parentIdsToReopen.add(task.parentId);
+    }
+  }
+  const consistentTasks =
+    parentIdsToReopen.size === 0
+      ? enforcedTasks
+      : enforcedTasks.map((task) =>
+          parentIdsToReopen.has(task.id) && task.isCompleted
+            ? { ...task, isCompleted: false, completedAt: null }
+            : task,
+        );
+
+  const normalizedTasks = normalizeTaskPositions(consistentTasks);
 
   let updatedAt: number;
   if (isFiniteNumber(raw.updatedAt)) {

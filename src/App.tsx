@@ -29,7 +29,7 @@ interface AppProps {
 
 function App({ repository }: AppProps): ReactElement {
   const [themePreference, setThemePreference] = useTheme();
-  const { state, dispatch, isHydrating, storageWarning, dismissStorageWarning } =
+  const { state, dispatch, isHydrating, storageWarning, persistence, dismissStorageWarning } =
     useWorkspace(repository);
 
   const [selectedView, setSelectedView] = useState<ActiveView | null>(null);
@@ -402,14 +402,16 @@ function App({ repository }: AppProps): ReactElement {
             <div className="storage-banner" role="alert">
               <AlertIcon />
               <span className="storage-banner-text">{storageWarning}</span>
-              <button
-                type="button"
-                className="icon-button icon-button-sm"
-                onClick={dismissStorageWarning}
-                aria-label="Dismiss storage warning"
-              >
-                <CloseIcon size={16} />
-              </button>
+              {persistence === "enabled" ? (
+                <button
+                  type="button"
+                  className="icon-button icon-button-sm"
+                  onClick={dismissStorageWarning}
+                  aria-label="Dismiss storage warning"
+                >
+                  <CloseIcon size={16} />
+                </button>
+              ) : null}
             </div>
           ) : null}
 

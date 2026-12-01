@@ -7,15 +7,27 @@ import {
   type WorkspaceAction,
 } from "../domain/workspaceReducer";
 import { LocalStorageTaskRepository } from "../storage/LocalStorageTaskRepository";
-import { StorageError, type TaskRepository } from "../storage/TaskRepository";
+import {
+  StorageError,
+  type PersistenceStatus,
+  type TaskRepository,
+} from "../storage/TaskRepository";
 
 export interface UseWorkspaceResult {
   readonly state: WorkspaceState;
   readonly dispatch: React.Dispatch<WorkspaceAction>;
   readonly isHydrating: boolean;
   readonly storageWarning: string | null;
+  /** `disabled`: changes live only in this session and `save()` is never called. */
+  readonly persistence: PersistenceStatus;
   readonly dismissStorageWarning: () => void;
 }
+
+/** Delays before each retry of a failed `load()` (3 attempts in total: 1 initial + 2 retries). */
+const LOAD_RETRY_DELAYS_MS: readonly number[] = [250, 500];
+
+const LOAD_FAILED_WARNING =
+  "Failed to load saved tasks. Your stored data is left untouched, and changes in this session will not be saved.";
 
 function formatStorageSaveError(error: unknown): string {
   if (error instanceof StorageError) {
@@ -48,34 +60,52 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   );
   const [hydratedRepository, setHydratedRepository] = useState<TaskRepository | null>(null);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const [persistence, setPersistence] = useState<PersistenceStatus>("enabled");
 
   const isHydrating = hydratedRepository !== activeRepository;
   const skipNextSaveSnapshotRef = useRef<WorkspaceSnapshotV2 | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
-    void activeRepository
-      .load()
-      .then((result) => {
-        if (cancelled) {
-          return;
-        }
-        skipNextSaveSnapshotRef.current = result.snapshot;
-        dispatch({ type: "HYDRATE", snapshot: result.snapshot });
-        setStorageWarning(result.warning ?? null);
-        setHydratedRepository(activeRepository);
-      })
-      .catch(() => {
-        if (cancelled) {
-          return;
-        }
-        setStorageWarning("Failed to load saved tasks. Running with a fresh workspace.");
-        setHydratedRepository(activeRepository);
-      });
+    const attemptLoad = (retryIndex: number) => {
+      activeRepository
+        .load()
+        .then((result) => {
+          if (cancelled) {
+            return;
+          }
+          skipNextSaveSnapshotRef.current = result.snapshot;
+          dispatch({ type: "HYDRATE", snapshot: result.snapshot });
+          setStorageWarning(result.warning ?? null);
+          setPersistence(result.persistence ?? "enabled");
+          setHydratedRepository(activeRepository);
+        })
+        .catch(() => {
+          if (cancelled) {
+            return;
+          }
+          if (retryIndex < LOAD_RETRY_DELAYS_MS.length) {
+            retryTimer = setTimeout(
+              () => attemptLoad(retryIndex + 1),
+              LOAD_RETRY_DELAYS_MS[retryIndex],
+            );
+            return;
+          }
+          // Saving the random initial workspace now would overwrite data we
+          // merely failed to read: run session-only instead.
+          setStorageWarning(LOAD_FAILED_WARNING);
+          setPersistence("disabled");
+          setHydratedRepository(activeRepository);
+        });
+    };
+
+    attemptLoad(0);
 
     return () => {
       cancelled = true;
+      clearTimeout(retryTimer);
     };
   }, [activeRepository]);
 
@@ -87,7 +117,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   }, [activeRepository]);
 
   useEffect(() => {
-    if (isHydrating) {
+    if (isHydrating || persistence === "disabled") {
       return;
     }
     if (state.snapshot === skipNextSaveSnapshotRef.current) {
@@ -98,7 +128,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     void activeRepository.save(state.snapshot).catch((error: unknown) => {
       setStorageWarning(formatStorageSaveError(error));
     });
-  }, [activeRepository, isHydrating, state.snapshot]);
+  }, [activeRepository, isHydrating, persistence, state.snapshot]);
 
   const dismissStorageWarning = useCallback(() => {
     setStorageWarning(null);
@@ -109,6 +139,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     dispatch,
     isHydrating,
     storageWarning,
+    persistence,
     dismissStorageWarning,
   };
 }
