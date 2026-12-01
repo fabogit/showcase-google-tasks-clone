@@ -566,12 +566,9 @@ describe("two tabs sharing one storage", () => {
     expect(one.snapshot).toEqual(two.snapshot);
     // The tab that performed the merge says so (which one that is depends on who wrote last).
     const warnings = [one, two].map((tab) => tab.hook.result.current.storageWarning);
-    expect(
-      warnings.filter(
-        (text) =>
-          text?.includes('were moved to "My Tasks"') || text?.includes('was moved to "My Tasks"'),
-      ),
-    ).toHaveLength(1);
+    expect(warnings.filter((text) => text?.includes("a list deleted in another tab"))).toHaveLength(
+      1,
+    );
   });
 
   it("undo after a remote change that deletion absorbed cannot bring back what the other tab wrote away", async () => {

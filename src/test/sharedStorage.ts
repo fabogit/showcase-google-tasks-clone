@@ -1,24 +1,29 @@
 /**
- * Several "tabs" over ONE storage area, like browser tabs on the same origin. A write from one
+ * Several "tabs" over ONE storage area, like browser tabs on the same origin. A change from one
  * tab queues a `storage` event for every other tab (never for the writer, as in browsers); the
  * queue is delivered by hand so tests control the latency, including late and stale events.
+ *
+ * Events follow the specification, not just the happy path:
+ * - `setItem` with the value already stored fires nothing;
+ * - `removeItem` of a stored key fires with `newValue: null`;
+ * - `clear()` of a non-empty area fires once with `key: null` and `newValue: null`.
  */
 type EventTargetLike = Pick<Window, "addEventListener" | "removeEventListener"> & EventTarget;
 
 export interface SimulatedTab {
   readonly storage: Storage;
   readonly eventTarget: EventTargetLike;
-  /** Values this tab wrote, in order. */
+  /** `setItem` calls on the workspace key by this tab, in order (identical values included). */
   readonly writes: string[];
   /** Events queued for this tab and not delivered yet. */
-  readonly pendingEvents: string[];
+  readonly pendingEvents: StorageEventInit[];
   /** Delivers the queued events (all of them, oldest first). */
   readonly deliverEvents: () => void;
 }
 
 export interface SharedStore {
   readonly createTab: () => SimulatedTab;
-  /** Every write by any tab, in order. */
+  /** Every `setItem` on the workspace key by any tab, in order (identical values included). */
   readonly allWrites: string[];
   readonly read: (key: string) => string | null;
   /** Writes without notifying anyone, e.g. to prepare the initial content. */
@@ -35,31 +40,49 @@ export function createSharedStore(storageKey: string): SharedStore {
   function createTab(): SimulatedTab {
     const eventTarget = new EventTarget() as EventTargetLike;
     const writes: string[] = [];
-    const pendingEvents: string[] = [];
+    const pendingEvents: StorageEventInit[] = [];
+
+    function notifyOthers(init: StorageEventInit) {
+      for (const other of tabs) {
+        if (other !== tab) {
+          other.pendingEvents.push(init);
+        }
+      }
+    }
 
     const storage: Storage = {
       get length() {
         return store.size;
       },
       clear() {
+        const hadAnything = store.size > 0;
         store.clear();
+        if (hadAnything) {
+          notifyOthers({ key: null, newValue: null });
+        }
       },
       getItem: (key) => store.get(key) ?? null,
       key: (index) => Array.from(store.keys())[index] ?? null,
       removeItem(key) {
+        const oldValue = store.get(key);
+        if (oldValue === undefined) {
+          return;
+        }
         store.delete(key);
+        if (key === storageKey) {
+          notifyOthers({ key, oldValue, newValue: null });
+        }
       },
       setItem(key, value) {
+        const oldValue = store.get(key);
         store.set(key, value);
         if (key !== storageKey) {
           return;
         }
         writes.push(value);
         allWrites.push(value);
-        for (const other of tabs) {
-          if (other !== tab) {
-            other.pendingEvents.push(value);
-          }
+        if (oldValue !== value) {
+          notifyOthers({ key, oldValue: oldValue ?? null, newValue: value });
         }
       },
     };
@@ -70,8 +93,8 @@ export function createSharedStore(storageKey: string): SharedStore {
       writes,
       pendingEvents,
       deliverEvents() {
-        for (const newValue of pendingEvents.splice(0)) {
-          eventTarget.dispatchEvent(new StorageEvent("storage", { key: storageKey, newValue }));
+        for (const init of pendingEvents.splice(0)) {
+          eventTarget.dispatchEvent(new StorageEvent("storage", init));
         }
       },
     };

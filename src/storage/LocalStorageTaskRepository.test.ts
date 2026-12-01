@@ -731,6 +731,61 @@ describe("LocalStorageTaskRepository read-merge-write", () => {
     });
   });
 
+  describe("events as a browser sends them", () => {
+    it("ignores the removal of the key (newValue null) and keeps its state, so the next save rewrites the store", async () => {
+      const { shared, first, second } = await openTabs();
+      const next = edited(initial, "a", { title: "A2", updatedAt: 5 });
+
+      first.tab.storage.removeItem(KEY);
+      second.tab.deliverEvents();
+
+      expect(second.listener).not.toHaveBeenCalled();
+      // The store is empty, which a save treats as "nothing to merge": it writes what it has.
+      const result = await second.repository.save(next);
+      expect(result.snapshot).toBe(next);
+      expect(shared.read(KEY)).toBe(JSON.stringify(next));
+    });
+
+    it("ignores clear() (an event with no key)", async () => {
+      const { first, second } = await openTabs();
+
+      first.tab.storage.clear();
+      second.tab.deliverEvents();
+
+      expect(second.listener).not.toHaveBeenCalled();
+    });
+
+    it("does not call the listener for a write of the value this tab already knows", async () => {
+      const { first, second } = await openTabs();
+      const next = edited(initial, "a", { title: "A2", updatedAt: 5 });
+      await first.repository.save(next);
+      second.tab.deliverEvents();
+      expect(second.listener).toHaveBeenCalledTimes(1);
+
+      // Same text again: the browser fires no event at all, and the handler would ignore it.
+      await first.repository.save(next);
+      second.tab.deliverEvents();
+
+      expect(second.listener).toHaveBeenCalledTimes(1);
+    });
+
+    it("ignores an event carrying a newer schema and keeps its state: a later save still refuses to overwrite it", async () => {
+      const { shared, first, second } = await openTabs();
+      const newer = JSON.stringify({ schemaVersion: 3, anything: true });
+
+      first.tab.storage.setItem(KEY, newer);
+      second.tab.deliverEvents();
+
+      expect(second.listener).not.toHaveBeenCalled();
+      // Had the event moved `lastText` to the newer text, this save would see "nothing changed",
+      // take the fast path and overwrite data from a newer version of the app.
+      await expect(
+        second.repository.save(edited(initial, "a", { title: "A2", updatedAt: 5 })),
+      ).rejects.toMatchObject({ code: "UNSUPPORTED_SCHEMA" });
+      expect(shared.read(KEY)).toBe(newer);
+    });
+  });
+
   it("refuses to save over existing data when the repository never loaded (no base to merge against)", async () => {
     const shared = createSharedStore(KEY);
     shared.seed(KEY, JSON.stringify(initial));
