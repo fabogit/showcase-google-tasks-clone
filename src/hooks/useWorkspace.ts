@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { createEmptyWorkspace } from "../domain/schema";
 import type { WorkspaceSnapshotV2, WorkspaceState } from "../domain/types";
+import { mergeWorkspaces, type MergeNotice } from "../domain/workspaceMerge";
 import {
   createInitialWorkspaceState,
   workspaceReducer,
@@ -60,9 +61,25 @@ function formatDiscardedDraftWarning(taskTitle: string, patch: DraftPatch): stri
   return `"${taskTitle}" was deleted in another tab: your unsaved changes (${lost.join("; ")}) were discarded.`;
 }
 
+function formatMergeNotice(notice: MergeNotice): string {
+  switch (notice.kind) {
+    case "tasks-moved":
+      return `${notice.count} task${notice.count === 1 ? "" : "s"} added to "${notice.fromListTitle}" ${notice.count === 1 ? "was" : "were"} moved to "${notice.toListTitle}" because that list was deleted in another tab.`;
+    case "list-kept":
+      return `Two tabs deleted different lists at the same time: "${notice.listTitle}" was kept so the workspace is never empty.`;
+  }
+}
+
+const MERGE_FALLBACK_WARNING =
+  "Changes from another tab could not be merged with yours: the other tab's version was loaded and your most recent unsaved changes were dropped.";
+
 function formatStorageSaveError(error: unknown): string {
   if (error instanceof StorageError) {
     switch (error.code) {
+      case "UNSUPPORTED_SCHEMA":
+        return "Saved data was written by a newer version of the app. It is left untouched and changes in this session will not be saved.";
+      case "MERGE_FAILED":
+        return "Could not merge changes made in another tab. Recent changes were not saved yet and will be retried on the next change.";
       case "QUOTA_EXCEEDED":
         return "Storage quota exceeded. Recent changes may not be saved locally.";
       case "ACCESS_DENIED":
@@ -97,13 +114,52 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   // banner shows both until dismissed. Memory only, never persisted.
   const [discardedDrafts, setDiscardedDrafts] = useState<readonly DiscardedDraft[]>([]);
 
+  // Notices of merges with other tabs (e.g. tasks moved out of a list deleted elsewhere): a
+  // third source for the banner, separate from the other two for the same reason.
+  const [mergeNotices, setMergeNotices] = useState<readonly string[]>([]);
+
   const isHydrating = hydratedRepository !== activeRepository;
-  const skipNextSaveSnapshotRef = useRef<WorkspaceSnapshotV2 | null>(null);
-  // Last snapshot known to this tab and, per HYDRATE, the tasks (id -> title) it dropped.
-  // Only remote events fill the map, so a local delete never looks like a remote one and
-  // the result does not depend on React's effect ordering.
-  const knownSnapshotRef = useRef<WorkspaceSnapshotV2>(state.snapshot);
+  // The snapshot this tab is showing, readable from callbacks that outlive a render.
+  const localSnapshotRef = useRef<WorkspaceSnapshotV2>(state.snapshot);
+  const persistenceRef = useRef<PersistenceStatus>(persistence);
+  // The last snapshot known to be in the store (loaded, saved, or adopted from another tab):
+  // nothing to write while the shown snapshot is that one, which also keeps a snapshot just
+  // adopted from storage from being written straight back.
+  const lastPersistedRef = useRef<WorkspaceSnapshotV2 | null>(null);
+  // Saves run one at a time: a second save started while one is pending would not know what the
+  // first one merged in and could write the other tab's changes away.
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  // Tasks (id -> title) that a remote change removed from this tab: the last HYDRATE's local
+  // snapshot minus its result. Local deletions never enter it, so it does not depend on the
+  // order React runs effects in.
   const remotelyDeletedTasksRef = useRef<ReadonlyMap<string, string>>(new Map());
+
+  /**
+   * Makes `next` the shown snapshot. `from` is what the tab showed until now: its tasks that are
+   * missing from `next` were deleted by another tab. HYDRATE also clears undo, as intended: a
+   * merge that changed the shown state invalidates the single undo step.
+   */
+  const adoptSnapshot = useCallback(
+    (
+      from: WorkspaceSnapshotV2,
+      next: WorkspaceSnapshotV2,
+      options: { readonly persisted: boolean; readonly notices: readonly MergeNotice[] },
+    ) => {
+      const nextIds = new Set(next.tasks.map((task) => task.id));
+      remotelyDeletedTasksRef.current = new Map(
+        from.tasks.filter((task) => !nextIds.has(task.id)).map((task) => [task.id, task.title]),
+      );
+      localSnapshotRef.current = next;
+      if (options.persisted) {
+        lastPersistedRef.current = next;
+      }
+      if (options.notices.length > 0) {
+        setMergeNotices((previous) => [...previous, ...options.notices.map(formatMergeNotice)]);
+      }
+      dispatch({ type: "HYDRATE", snapshot: next });
+    },
+    [],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -116,7 +172,8 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
           if (cancelled) {
             return;
           }
-          skipNextSaveSnapshotRef.current = result.snapshot;
+          localSnapshotRef.current = result.snapshot;
+          lastPersistedRef.current = result.snapshot;
           dispatch({ type: "HYDRATE", snapshot: result.snapshot });
           setSaveWarning(result.warning ?? null);
           setPersistence(result.persistence ?? "enabled");
@@ -150,40 +207,85 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   }, [activeRepository]);
 
   useEffect(() => {
-    knownSnapshotRef.current = state.snapshot;
+    localSnapshotRef.current = state.snapshot;
   }, [state.snapshot]);
 
   useEffect(() => {
-    return activeRepository.subscribe((remoteSnapshot) => {
-      const remoteIds = new Set(remoteSnapshot.tasks.map((task) => task.id));
-      remotelyDeletedTasksRef.current = new Map(
-        knownSnapshotRef.current.tasks
-          .filter((task) => !remoteIds.has(task.id))
-          .map((task) => [task.id, task.title]),
-      );
-      knownSnapshotRef.current = remoteSnapshot;
-      skipNextSaveSnapshotRef.current = remoteSnapshot;
-      dispatch({ type: "HYDRATE", snapshot: remoteSnapshot });
+    persistenceRef.current = persistence;
+  }, [persistence]);
+
+  useEffect(() => {
+    return activeRepository.subscribe((remote, base) => {
+      const local = localSnapshotRef.current;
+
+      if (persistenceRef.current === "disabled") {
+        // A session that must not write does not merge either: it only mirrors the store.
+        adoptSnapshot(local, remote, { persisted: true, notices: [] });
+        return;
+      }
+
+      try {
+        const merged = mergeWorkspaces(base, local, remote);
+        if (merged.snapshot === local) {
+          return;
+        }
+        // `merged === remote` is the common case (nothing unsaved here): adopt it, write nothing.
+        // Otherwise it holds changes the store lacks, and the save effect writes it.
+        adoptSnapshot(local, merged.snapshot, {
+          persisted: merged.snapshot === remote,
+          notices: merged.notices,
+        });
+      } catch {
+        setSaveWarning(MERGE_FALLBACK_WARNING);
+        adoptSnapshot(local, remote, { persisted: true, notices: [] });
+      }
     });
-  }, [activeRepository]);
+  }, [activeRepository, adoptSnapshot]);
+
+  const persistLatest = useCallback(async () => {
+    const sent = localSnapshotRef.current;
+    if (sent === lastPersistedRef.current || persistenceRef.current === "disabled") {
+      return;
+    }
+
+    try {
+      const result = await activeRepository.save(sent);
+      lastPersistedRef.current = result.snapshot;
+      if (result.snapshot === sent) {
+        return;
+      }
+
+      // Another tab's changes were merged in: show them. If this tab changed meanwhile (the
+      // repository is asynchronous), replay those changes on top instead of dropping them.
+      const current = localSnapshotRef.current;
+      if (current === sent) {
+        adoptSnapshot(sent, result.snapshot, { persisted: true, notices: result.notices });
+        return;
+      }
+      const rebased = mergeWorkspaces(sent, current, result.snapshot);
+      adoptSnapshot(current, rebased.snapshot, {
+        persisted: rebased.snapshot === result.snapshot,
+        notices: [...result.notices, ...rebased.notices],
+      });
+    } catch (error) {
+      if (error instanceof StorageError && error.code === "UNSUPPORTED_SCHEMA") {
+        setPersistence("disabled");
+      }
+      setSaveWarning(formatStorageSaveError(error));
+    }
+  }, [activeRepository, adoptSnapshot]);
 
   useEffect(() => {
     if (isHydrating || persistence === "disabled") {
       return;
     }
-    if (state.snapshot === skipNextSaveSnapshotRef.current) {
-      skipNextSaveSnapshotRef.current = null;
-      return;
-    }
-
-    void activeRepository.save(state.snapshot).catch((error: unknown) => {
-      setSaveWarning(formatStorageSaveError(error));
-    });
-  }, [activeRepository, isHydrating, persistence, state.snapshot]);
+    saveQueueRef.current = saveQueueRef.current.then(persistLatest);
+  }, [isHydrating, persistence, persistLatest, state.snapshot]);
 
   const dismissStorageWarning = useCallback(() => {
     setSaveWarning(null);
     setDiscardedDrafts([]);
+    setMergeNotices([]);
   }, []);
 
   const rejectEditOfRemotelyDeletedTask = useCallback(
@@ -205,11 +307,13 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   );
 
   const storageWarning = useMemo(() => {
-    const messages = [saveWarning, ...discardedDrafts.map((draft) => draft.message)].filter(
-      (message) => message !== null,
-    );
+    const messages = [
+      saveWarning,
+      ...discardedDrafts.map((draft) => draft.message),
+      ...mergeNotices,
+    ].filter((message) => message !== null);
     return messages.length > 0 ? messages.join(" ") : null;
-  }, [saveWarning, discardedDrafts]);
+  }, [saveWarning, discardedDrafts, mergeNotices]);
   const recoverableDraft = useMemo(() => {
     const texts = discardedDrafts.map((draft) => draft.text).filter(Boolean);
     return texts.length > 0 ? texts.join("\n\n---\n\n") : null;
