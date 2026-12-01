@@ -1,4 +1,11 @@
-export type CalendarDate = `${number}-${string}-${string}`;
+declare const calendarDateBrand: unique symbol;
+
+/**
+ * A validated local `YYYY-MM-DD` calendar date. The brand exists only at the type level, so the
+ * runtime value (and the persisted format) is still a plain string. Obtain one from
+ * `calendarDate`, `isCalendarDate`, `toCalendarDate` or the other helpers in this module.
+ */
+export type CalendarDate = string & { readonly [calendarDateBrand]: true };
 
 export type DueDateStatus = "overdue" | "today" | "tomorrow" | "upcoming";
 
@@ -66,7 +73,18 @@ export function toCalendarDate(date: Date): CalendarDate {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+  return `${year}-${month}-${day}` as CalendarDate;
+}
+
+/**
+ * Validating constructor: returns `value` as a `CalendarDate` or throws when it is not a valid
+ * local `YYYY-MM-DD` date. Use it for literals in code and fixtures instead of a type assertion.
+ */
+export function calendarDate(value: string): CalendarDate {
+  if (!isCalendarDate(value)) {
+    throw new Error(`Invalid CalendarDate: "${value}"`);
+  }
+  return value;
 }
 
 /**
@@ -90,6 +108,16 @@ export function addCalendarDays(date: CalendarDate, days: number): CalendarDate 
 export function compareCalendarDates(a: CalendarDate, b: CalendarDate): number {
   if (a < b) return -1;
   if (a > b) return 1;
+  return 0;
+}
+
+/**
+ * Orders optional due dates ascending with undated entries last (`-1 | 0 | 1`).
+ */
+export function compareNullableDueDates(a: CalendarDate | null, b: CalendarDate | null): number {
+  if (a !== null && b !== null) return compareCalendarDates(a, b);
+  if (a !== null) return -1;
+  if (b !== null) return 1;
   return 0;
 }
 

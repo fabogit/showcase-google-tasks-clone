@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState, type ReactElement } from "react";
+import { useCallback, useDeferredValue, useMemo, useRef, useState, type ReactElement } from "react";
 import AddTaskForm from "./components/AddTaskForm";
 import { CompletedSection } from "./components/CompletedSection";
 import { Header } from "./components/Header";
@@ -9,11 +9,8 @@ import TaskList from "./components/TaskList";
 import { TaskTreeList } from "./components/TaskTreeList";
 import { UndoSnackbar } from "./components/UndoSnackbar";
 import { isSortMode } from "./domain/schema";
-import {
-  selectGlobalSearchResults,
-  selectListTaskGroups,
-  selectStarredTasks,
-} from "./domain/selectors";
+import { selectGlobalSearchResults, selectStarredTasks } from "./domain/selectors";
+import { createStableListGroupsSelector } from "./domain/stableListGroups";
 import type { SortMode } from "./domain/types";
 import { useTheme } from "./hooks/useTheme";
 import { useWorkspace } from "./hooks/useWorkspace";
@@ -61,7 +58,11 @@ function App({ repository }: AppProps): ReactElement {
 
   const listTitleById = useMemo(() => new Map(lists.map((list) => [list.id, list.title])), [lists]);
 
-  const trimmedSearch = searchQuery.trim();
+  // The input stays bound to `searchQuery` (immediate); the results derive from the deferred value so
+  // a keystroke's urgent render does not wait on filtering and re-rendering the result list. Only
+  // effective together with the React Compiler, which lets the unchanged results subtree bail out.
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const trimmedSearch = deferredSearchQuery.trim();
   const isSearching = trimmedSearch.length > 0;
 
   const globalSearchResults = useMemo(
@@ -74,7 +75,12 @@ function App({ repository }: AppProps): ReactElement {
     [activeView.kind, tasks],
   );
 
-  const listGroups = useMemo(() => selectListTaskGroups(tasks, activeList), [activeList, tasks]);
+  // Keeps the previous result so unchanged items keep their identity and memoized children skip.
+  const [selectListGroups] = useState(createStableListGroupsSelector);
+  const listGroups = useMemo(
+    () => selectListGroups(tasks, activeList),
+    [activeList, selectListGroups, tasks],
+  );
 
   const handleSelectView = (view: ActiveView) => {
     setSelectedView(view);

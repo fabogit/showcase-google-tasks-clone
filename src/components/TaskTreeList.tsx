@@ -373,6 +373,12 @@ export function TaskTreeList({
     onReorderTasks(null, arrayMove(rootIds, oldIndex, newIndex));
   };
 
+  // Hoisted out of the `items.map` callback: arrows created inside it are new on every render, which
+  // changes TaskItem's props and defeats the React Compiler's per-element memoization.
+  const handleStartAddSubtask = (taskId: string) =>
+    setAddingSubtaskParentId((prev) => (prev === taskId ? null : taskId));
+  const handleCancelAddSubtask = () => setAddingSubtaskParentId(null);
+
   return (
     <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleRootDragEnd}>
       <SortableContext items={rootIds} strategy={verticalListSortingStrategy}>
@@ -385,10 +391,8 @@ export function TaskTreeList({
               lists={lists}
               expandedTaskId={expandedTaskId}
               isAddingSubtask={addingSubtaskParentId === item.task.id}
-              onStartAddSubtask={(taskId) =>
-                setAddingSubtaskParentId((prev) => (prev === taskId ? null : taskId))
-              }
-              onCancelAddSubtask={() => setAddingSubtaskParentId(null)}
+              onStartAddSubtask={handleStartAddSubtask}
+              onCancelAddSubtask={handleCancelAddSubtask}
               onToggleExpand={onToggleExpand}
               onToggleComplete={onToggleComplete}
               onToggleStarred={onToggleStarred}

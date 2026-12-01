@@ -1,11 +1,12 @@
 import {
   createEmptyWorkspace,
   isNewerSchemaVersion,
-  parseOrMigrateWorkspace,
+  recoverWorkspace,
   parseWorkspaceSnapshotV2,
   type WorkspaceFactoryOptions,
 } from "../domain/schema";
 import type { WorkspaceSnapshotV2 } from "../domain/types";
+import { isRecord } from "../utils/isRecord";
 import { StorageError, type LoadWorkspaceResult, type TaskRepository } from "./TaskRepository";
 
 export const WORKSPACE_V2_STORAGE_KEY = "googleTasksClone.workspace.v2";
@@ -19,10 +20,6 @@ export interface LocalStorageTaskRepositoryOptions {
   readonly eventTarget?: Pick<Window, "addEventListener" | "removeEventListener"> | null;
   readonly now?: () => number;
   readonly createId?: () => string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }
 
 function getDefaultStorage(): Storage | null {
@@ -140,7 +137,12 @@ export class LocalStorageTaskRepository implements TaskRepository {
 
     const legacyV1Raw = legacyText !== null ? safeParseJson(legacyText) : undefined;
 
-    const resolved = parseOrMigrateWorkspace({ v2Raw, legacyV1Raw }, this.factoryOptions);
+    // A readable v2 payload already returned above, so any v2 text left here is unusable and
+    // there is no point parsing it a second time.
+    const resolved = recoverWorkspace(
+      { hasInvalidV2: v2Text !== null, legacyV1Raw },
+      this.factoryOptions,
+    );
 
     if (v2Text !== null) {
       // The v2 payload is unusable and the fallback below would overwrite it on

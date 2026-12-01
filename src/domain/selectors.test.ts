@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
-  selectActiveTaskCount,
   selectGlobalSearchResults,
   selectListTaskGroups,
   selectSidebarCounts,
   selectStarredTasks,
 } from "./selectors";
+import { calendarDate } from "./calendarDate";
 import type { TaskEntity, TaskListEntity } from "./types";
 
 const LIST_1: TaskListEntity = {
@@ -31,7 +31,7 @@ const SAMPLE_TASKS: readonly TaskEntity[] = [
     parentId: null,
     title: "Zebra task",
     notes: "buy apples",
-    dueDate: "2026-11-29",
+    dueDate: calendarDate("2026-11-29"),
     isCompleted: false,
     isStarred: true,
     position: 0,
@@ -59,7 +59,7 @@ const SAMPLE_TASKS: readonly TaskEntity[] = [
     parentId: null,
     title: "Alpha task",
     notes: "",
-    dueDate: "2026-11-27",
+    dueDate: calendarDate("2026-11-27"),
     isCompleted: false,
     isStarred: false,
     position: 1,
@@ -101,7 +101,7 @@ const SAMPLE_TASKS: readonly TaskEntity[] = [
     parentId: null,
     title: "Urgent work",
     notes: "apples invoice",
-    dueDate: "2026-11-26",
+    dueDate: calendarDate("2026-11-26"),
     isCompleted: false,
     isStarred: true,
     position: 1,
@@ -113,8 +113,9 @@ const SAMPLE_TASKS: readonly TaskEntity[] = [
 
 describe("selectors", () => {
   it("counts active tasks per list excluding completed tasks", () => {
-    expect(selectActiveTaskCount(SAMPLE_TASKS, "l1")).toBe(3);
-    expect(selectActiveTaskCount(SAMPLE_TASKS, "l2")).toBe(2);
+    const { activeByListId } = selectSidebarCounts(SAMPLE_TASKS);
+    expect(activeByListId.get("l1")).toBe(3);
+    expect(activeByListId.get("l2")).toBe(2);
   });
 
   it("selects active starred tasks sorted by dueDate then updatedAt", () => {
@@ -291,14 +292,15 @@ describe("selectors", () => {
   });
 
   describe("selectSidebarCounts", () => {
-    it("matches the per-list active counts and the starred count of the legacy selectors", () => {
+    it("matches a naive per-list active count and the starred selector", () => {
       const counts = selectSidebarCounts(SAMPLE_TASKS);
 
       expect(counts.starred).toBe(selectStarredTasks(SAMPLE_TASKS).length);
       for (const list of [LIST_1, LIST_2]) {
-        expect(counts.activeByListId.get(list.id) ?? 0).toBe(
-          selectActiveTaskCount(SAMPLE_TASKS, list.id),
-        );
+        const naive = SAMPLE_TASKS.filter(
+          (task) => task.listId === list.id && !task.isCompleted,
+        ).length;
+        expect(counts.activeByListId.get(list.id) ?? 0).toBe(naive);
       }
     });
 
@@ -320,6 +322,133 @@ describe("selectors", () => {
 
       expect(counts.starred).toBe(0);
       expect(counts.activeByListId.size).toBe(0);
+    });
+  });
+
+  describe("tie-breaks and fallbacks", () => {
+    function makeTask(overrides: Partial<TaskEntity> & Pick<TaskEntity, "id">): TaskEntity {
+      return {
+        listId: "l1",
+        parentId: null,
+        title: overrides.id,
+        notes: "",
+        dueDate: null,
+        isCompleted: false,
+        isStarred: false,
+        position: 0,
+        createdAt: 1,
+        updatedAt: 1,
+        completedAt: null,
+        ...overrides,
+      };
+    }
+
+    it("breaks due-date ties by manual position", () => {
+      const sameDay = calendarDate("2026-12-01");
+      const tasks = [
+        makeTask({ id: "later", dueDate: sameDay, position: 1 }),
+        makeTask({ id: "earlier", dueDate: sameDay, position: 0 }),
+      ];
+
+      const groups = selectListTaskGroups(tasks, { ...LIST_1, sortMode: "dueDate" });
+
+      expect(groups.activeItems.map((item) => item.task.id)).toEqual(["earlier", "later"]);
+    });
+
+    it("breaks case-insensitive title ties by manual position", () => {
+      const tasks = [
+        makeTask({ id: "upper", title: "Alpha", position: 1 }),
+        makeTask({ id: "lower", title: "alpha", position: 0 }),
+      ];
+
+      const groups = selectListTaskGroups(tasks, { ...LIST_1, sortMode: "title" });
+
+      expect(groups.activeItems.map((item) => item.task.id)).toEqual(["lower", "upper"]);
+    });
+
+    it("lists a completed subtask whose parent is missing as its own group without parent title", () => {
+      const tasks = [
+        makeTask({
+          id: "orphan",
+          parentId: "ghost",
+          isCompleted: true,
+          completedAt: 5,
+        }),
+      ];
+
+      const groups = selectListTaskGroups(tasks, LIST_1);
+
+      expect(groups.completedItems).toHaveLength(1);
+      expect(groups.completedItems[0]).toMatchObject({
+        task: { id: "orphan" },
+        subtasks: [],
+        activeParentTitle: null,
+      });
+      expect(groups.completedTasks.map((task) => task.id)).toEqual(["orphan"]);
+    });
+
+    it("keeps all subtasks of a completed root that matches the search itself", () => {
+      const tasks = [
+        makeTask({ id: "root", title: "Quarterly report", isCompleted: true, completedAt: 9 }),
+        makeTask({
+          id: "sub",
+          parentId: "root",
+          title: "unrelated",
+          isCompleted: true,
+          completedAt: 9,
+        }),
+        makeTask({ id: "other", title: "Other", isCompleted: true, completedAt: 8 }),
+      ];
+
+      const groups = selectListTaskGroups(tasks, LIST_1, "REPORT");
+
+      expect(groups.completedItems).toHaveLength(1);
+      expect(groups.completedItems[0].task.id).toBe("root");
+      expect(groups.completedItems[0].subtasks.map((task) => task.id)).toEqual(["sub"]);
+    });
+
+    it("orders completed roots newest first, using updatedAt when completedAt is missing", () => {
+      const tasks = [
+        makeTask({ id: "old", isCompleted: true, completedAt: null, updatedAt: 10 }),
+        makeTask({ id: "new", isCompleted: true, completedAt: null, updatedAt: 30 }),
+        makeTask({ id: "mid", isCompleted: true, completedAt: null, updatedAt: 20 }),
+        makeTask({ id: "stamped", isCompleted: true, completedAt: 25, updatedAt: 1 }),
+      ];
+
+      const groups = selectListTaskGroups(tasks, LIST_1);
+
+      expect(groups.completedItems.map((item) => item.task.id)).toEqual([
+        "new",
+        "stamped",
+        "mid",
+        "old",
+      ]);
+    });
+
+    it("ranks global search hits active before completed, then by recency", () => {
+      const tasks = [
+        makeTask({ id: "done-new", title: "match", isCompleted: true, updatedAt: 90 }),
+        makeTask({ id: "active-old", title: "match", updatedAt: 10 }),
+        makeTask({ id: "active-new", title: "match", updatedAt: 50 }),
+        makeTask({ id: "done-old", title: "match", isCompleted: true, updatedAt: 5 }),
+      ];
+
+      const results = selectGlobalSearchResults(tasks, [LIST_1], "match");
+
+      expect(results.map((result) => result.task.id)).toEqual([
+        "active-new",
+        "active-old",
+        "done-new",
+        "done-old",
+      ]);
+    });
+
+    it("labels a global search hit from an unknown list as 'Tasks'", () => {
+      const tasks = [makeTask({ id: "lost", title: "match", listId: "deleted-list" })];
+
+      expect(selectGlobalSearchResults(tasks, [LIST_1], "match")).toEqual([
+        { task: tasks[0], listTitle: "Tasks" },
+      ]);
     });
   });
 });

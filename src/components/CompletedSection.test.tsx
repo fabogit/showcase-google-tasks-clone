@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { CompletedTaskGroup } from "../domain/selectors";
+import { calendarDate } from "../domain/calendarDate";
 import type { TaskEntity } from "../domain/types";
 import { CompletedSection } from "./CompletedSection";
 
@@ -10,7 +11,7 @@ const TASK: TaskEntity = {
   parentId: null,
   title: "Submit PR",
   notes: "",
-  dueDate: "2026-12-01",
+  dueDate: calendarDate("2026-12-01"),
   isCompleted: true,
   isStarred: false,
   position: 0,

@@ -1,4 +1,4 @@
-import { compareCalendarDates } from "./calendarDate";
+import { compareNullableDueDates } from "./calendarDate";
 import type { SortMode, TaskEntity, TaskListEntity } from "./types";
 
 export interface TaskTreeItem {
@@ -51,14 +51,8 @@ function compareRootTasks(a: TaskEntity, b: TaskEntity, sortMode: SortMode): num
       return a.position - b.position;
 
     case "dueDate": {
-      if (a.dueDate && b.dueDate) {
-        const cmp = compareCalendarDates(a.dueDate, b.dueDate);
-        if (cmp !== 0) return cmp;
-      } else if (a.dueDate && !b.dueDate) {
-        return -1;
-      } else if (!a.dueDate && b.dueDate) {
-        return 1;
-      }
+      const cmp = compareNullableDueDates(a.dueDate, b.dueDate);
+      if (cmp !== 0) return cmp;
       return a.position - b.position;
     }
 
@@ -70,16 +64,6 @@ function compareRootTasks(a: TaskEntity, b: TaskEntity, sortMode: SortMode): num
   }
 }
 
-export function selectActiveTaskCount(tasks: readonly TaskEntity[], listId: string): number {
-  let count = 0;
-  for (const task of tasks) {
-    if (task.listId === listId && !task.isCompleted) {
-      count += 1;
-    }
-  }
-  return count;
-}
-
 export interface SidebarCounts {
   /** Active (not completed) starred tasks. */
   readonly starred: number;
@@ -89,8 +73,7 @@ export interface SidebarCounts {
 
 /**
  * Computes the sidebar badges (starred + per-list active counts) in a single pass over `tasks`,
- * without sorting. Equivalent to `selectStarredTasks(tasks).length` and
- * `selectActiveTaskCount(tasks, listId)` for every list.
+ * without sorting. The starred count equals `selectStarredTasks(tasks).length`.
  */
 export function selectSidebarCounts(tasks: readonly TaskEntity[]): SidebarCounts {
   let starred = 0;
@@ -112,14 +95,8 @@ export function selectStarredTasks(tasks: readonly TaskEntity[]): TaskEntity[] {
     .filter((task) => !task.isCompleted && task.isStarred)
     .slice()
     .sort((a, b) => {
-      if (a.dueDate && b.dueDate) {
-        const cmp = compareCalendarDates(a.dueDate, b.dueDate);
-        if (cmp !== 0) return cmp;
-      } else if (a.dueDate && !b.dueDate) {
-        return -1;
-      } else if (!a.dueDate && b.dueDate) {
-        return 1;
-      }
+      const cmp = compareNullableDueDates(a.dueDate, b.dueDate);
+      if (cmp !== 0) return cmp;
       return b.updatedAt - a.updatedAt;
     });
 }

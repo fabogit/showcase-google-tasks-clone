@@ -1,4 +1,4 @@
-import type { WorkspaceLoadSource } from "../domain/schema";
+import type { ResolvedWorkspace } from "../domain/schema";
 import type { WorkspaceSnapshotV2 } from "../domain/types";
 
 export type StorageErrorCode =
@@ -25,10 +25,7 @@ export class StorageError extends Error {
  */
 export type PersistenceStatus = "enabled" | "disabled";
 
-export interface LoadWorkspaceResult {
-  readonly snapshot: WorkspaceSnapshotV2;
-  readonly source: WorkspaceLoadSource;
-  readonly warning?: string;
+export interface LoadWorkspaceResult extends ResolvedWorkspace {
   /** Defaults to `enabled` when omitted. */
   readonly persistence?: PersistenceStatus;
 }

@@ -168,6 +168,32 @@ function withUpdatedSnapshot(
   };
 }
 
+type SiblingGroup = Pick<TaskEntity, "listId" | "parentId">;
+
+const siblingGroupKey = ({ listId, parentId }: SiblingGroup): string =>
+  `${listId}::${parentId ?? "__root__"}`;
+
+/**
+ * Renumbers `position` only inside the given sibling groups. Tasks of every other group are
+ * returned untouched (same object identity), so a structural action costs a sort of the
+ * affected siblings instead of a regroup and sort of the whole workspace.
+ */
+function normalizeSiblingGroups(
+  tasks: readonly TaskEntity[],
+  groups: readonly SiblingGroup[],
+): TaskEntity[] {
+  const keys = new Set(groups.map(siblingGroupKey));
+  const normalizedById = new Map<string, TaskEntity>();
+
+  for (const task of normalizeTaskPositions(
+    tasks.filter((task) => keys.has(siblingGroupKey(task))),
+  )) {
+    normalizedById.set(task.id, task);
+  }
+
+  return tasks.map((task) => normalizedById.get(task.id) ?? task);
+}
+
 export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): WorkspaceState {
   const { lists, tasks } = state.snapshot;
 
@@ -288,7 +314,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         completedAt: null,
       };
 
-      const nextTasks = normalizeTaskPositions([...tasks, newTask]);
+      const nextTasks = normalizeSiblingGroups([...tasks, newTask], [newTask]);
       return withUpdatedSnapshot(state, lists, nextTasks, action.now);
     }
 
@@ -446,7 +472,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       const remaining = tasks.filter(
         (task) => task.id !== action.taskId && task.parentId !== action.taskId,
       );
-      const nextTasks = normalizeTaskPositions(remaining);
+      const nextTasks = normalizeSiblingGroups(remaining, [target]);
 
       return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
         id: action.undoId,
@@ -476,7 +502,11 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           !removedIds.has(task.id) && (task.parentId === null || !removedIds.has(task.parentId)),
       );
       const removedCount = tasks.length - remaining.length;
-      const nextTasks = normalizeTaskPositions(remaining);
+      const keptIds = new Set(remaining.map((task) => task.id));
+      const nextTasks = normalizeSiblingGroups(
+        remaining,
+        tasks.filter((task) => !keptIds.has(task.id)),
+      );
 
       return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
         id: action.undoId,
@@ -514,7 +544,11 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         return task;
       });
 
-      const nextTasks = normalizeTaskPositions(movedTasks);
+      const nextTasks = normalizeSiblingGroups(movedTasks, [
+        target,
+        { listId: action.targetListId, parentId: null },
+        { listId: action.targetListId, parentId: target.id },
+      ]);
       const targetList = lists.find((list) => list.id === action.targetListId);
       return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
         id: action.undoId,
@@ -554,7 +588,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           : task,
       );
 
-      const nextTasks = normalizeTaskPositions(indented);
+      const nextTasks = normalizeSiblingGroups(indented, [
+        target,
+        { listId: target.listId, parentId: targetParent.id },
+      ]);
       return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
         id: action.undoId,
         label: `Made subtask of "${targetParent.title}"`,
@@ -581,7 +618,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           : task,
       );
 
-      const nextTasks = normalizeTaskPositions(outdented);
+      const nextTasks = normalizeSiblingGroups(outdented, [
+        target,
+        { listId: target.listId, parentId: null },
+      ]);
       return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
         id: action.undoId,
         label: "Moved to top level",
@@ -610,17 +650,23 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         const nextPosition =
           explicitOrder !== undefined ? explicitOrder : baseUnmatchedOffset + task.position;
 
-        return { ...task, position: nextPosition };
+        return nextPosition === task.position ? task : { ...task, position: nextPosition };
       });
 
       // Only siblings whose final position actually changed are touched: bumping
       // `updatedAt` on unmoved tasks would reshuffle Starred and search ordering,
       // which tie-break on it.
-      const previousById = new Map(tasks.map((task) => [task.id, task]));
-      const nextTasks = normalizeTaskPositions(reordered).map((task) => {
+      const previousById = new Map<string, TaskEntity>();
+      for (const task of tasks) {
+        if (task.listId === action.listId && task.parentId === action.parentId) {
+          previousById.set(task.id, task);
+        }
+      }
+      const nextTasks = normalizeSiblingGroups(reordered, [
+        { listId: action.listId, parentId: action.parentId },
+      ]).map((task) => {
         const previous = previousById.get(task.id);
-        const isSibling = task.listId === action.listId && task.parentId === action.parentId;
-        return isSibling && previous && previous.position !== task.position
+        return previous && previous.position !== task.position
           ? { ...task, updatedAt: action.now }
           : task;
       });
