@@ -12,6 +12,7 @@
     "fmt": "vp fmt",
     "fmt:check": "vp fmt --check",
     "test": "vp test run",
+    "perf": "vp test run --config vitest.perf.config.ts",
     "test:watch": "vp test",
     "typecheck": "tsc -b --noEmit"
   },

@@ -3,6 +3,7 @@ import {
   selectActiveTaskCount,
   selectGlobalSearchResults,
   selectListTaskGroups,
+  selectSidebarCounts,
   selectStarredTasks,
 } from "./selectors";
 import type { TaskEntity, TaskListEntity } from "./types";
@@ -287,5 +288,38 @@ describe("selectors", () => {
     expect(filtered.activeItems).toHaveLength(1);
     expect(filtered.activeItems[0].subtasks.map((s) => s.id)).toEqual(["a"]);
     expect(filtered.activeItems[0].totalSubtaskCount).toBe(2);
+  });
+
+  describe("selectSidebarCounts", () => {
+    it("matches the per-list active counts and the starred count of the legacy selectors", () => {
+      const counts = selectSidebarCounts(SAMPLE_TASKS);
+
+      expect(counts.starred).toBe(selectStarredTasks(SAMPLE_TASKS).length);
+      for (const list of [LIST_1, LIST_2]) {
+        expect(counts.activeByListId.get(list.id) ?? 0).toBe(
+          selectActiveTaskCount(SAMPLE_TASKS, list.id),
+        );
+      }
+    });
+
+    it("ignores completed tasks, including completed starred ones", () => {
+      const tasks: readonly TaskEntity[] = [
+        { ...SAMPLE_TASKS[0], id: "a", isCompleted: true, isStarred: true, completedAt: 5 },
+        { ...SAMPLE_TASKS[0], id: "b", isCompleted: false, isStarred: true },
+        { ...SAMPLE_TASKS[0], id: "c", isCompleted: false, isStarred: false },
+      ];
+
+      const counts = selectSidebarCounts(tasks);
+
+      expect(counts.starred).toBe(1);
+      expect(counts.activeByListId.get(LIST_1.id)).toBe(2);
+    });
+
+    it("returns zero starred and an empty map for no tasks", () => {
+      const counts = selectSidebarCounts([]);
+
+      expect(counts.starred).toBe(0);
+      expect(counts.activeByListId.size).toBe(0);
+    });
   });
 });

@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -7,7 +8,7 @@ import {
   type ReactElement,
   type RefObject,
 } from "react";
-import { selectActiveTaskCount, selectStarredTasks } from "../domain/selectors";
+import { selectSidebarCounts } from "../domain/selectors";
 import { MAX_LIST_TITLE_LENGTH, type TaskEntity, type TaskListEntity } from "../domain/types";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { EditIcon, ListIcon, PlusIcon, StarIcon, TrashIcon } from "./Icons";
@@ -92,7 +93,10 @@ export function Sidebar({
     };
   }, [isDrawerOpen, onCloseMobile, returnFocusRef]);
 
-  const starredCount = selectStarredTasks(tasks).length;
+  const { starred: starredCount, activeByListId } = useMemo(
+    () => selectSidebarCounts(tasks),
+    [tasks],
+  );
   const canDeleteList = lists.length > 1;
 
   const handleCreateSubmit = (event: FormEvent) => {
@@ -182,7 +186,7 @@ export function Sidebar({
 
           {lists.map((list) => {
             const isSelected = activeView.kind === "list" && activeView.listId === list.id;
-            const activeCount = selectActiveTaskCount(tasks, list.id);
+            const activeCount = activeByListId.get(list.id) ?? 0;
 
             if (renamingListId === list.id) {
               return (
