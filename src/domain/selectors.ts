@@ -25,6 +25,10 @@ export interface SearchTaskResult {
   readonly listTitle: string;
 }
 
+// Reused across comparisons: `String#localeCompare(..., locales, options)` builds a new collator
+// on every call, which dominates sorting large lists by title.
+const TITLE_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
+
 function matchesSearchQuery(task: TaskEntity, normalizedQuery: string): boolean {
   if (!normalizedQuery) {
     return true;
@@ -53,9 +57,7 @@ function compareRootTasks(a: TaskEntity, b: TaskEntity, sortMode: SortMode): num
     }
 
     case "title": {
-      const cmp = a.title.localeCompare(b.title, undefined, {
-        sensitivity: "base",
-      });
+      const cmp = TITLE_COLLATOR.compare(a.title, b.title);
       if (cmp !== 0) return cmp;
       return a.position - b.position;
     }
