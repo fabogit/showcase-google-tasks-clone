@@ -27,4 +27,10 @@ describe("createId", () => {
     const id = createId();
     expect(id).toMatch(UUID_V4_REGEX);
   });
+
+  it("throws when no Web Crypto API is available instead of generating weak ids", () => {
+    vi.stubGlobal("crypto", undefined);
+
+    expect(() => createId()).toThrow("Web Crypto API is required");
+  });
 });
