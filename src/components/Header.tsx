@@ -1,4 +1,4 @@
-import type { ReactElement } from "react";
+import type { ReactElement, Ref } from "react";
 import { isThemePreference, type ThemePreference } from "../hooks/useTheme";
 import { CloseIcon, MenuIcon, SearchIcon, TasksLogoIcon } from "./Icons";
 
@@ -9,6 +9,7 @@ interface HeaderProps {
   readonly onThemePreferenceChange: (theme: ThemePreference) => void;
   readonly isSidebarOpen: boolean;
   readonly onToggleSidebar: () => void;
+  readonly menuButtonRef?: Ref<HTMLButtonElement>;
 }
 
 export function Header({
@@ -18,11 +19,13 @@ export function Header({
   onThemePreferenceChange,
   isSidebarOpen,
   onToggleSidebar,
+  menuButtonRef,
 }: HeaderProps): ReactElement {
   return (
     <header className="app-header">
       <div className="header-brand">
         <button
+          ref={menuButtonRef}
           type="button"
           className="icon-button menu-toggle-button"
           onClick={onToggleSidebar}

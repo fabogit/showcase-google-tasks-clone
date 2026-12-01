@@ -3,6 +3,8 @@
   X-Frame-Options: DENY
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Strict-Transport-Security: max-age=31536000
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'sha256-CkPC7Tz88zepPMMjm5Q63apE6K3iOphsF3wbY6CoHhw='; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'
 
 /index.html
   Cache-Control: public, max-age=0, must-revalidate

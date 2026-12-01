@@ -4,13 +4,13 @@ import { defineConfig } from "vite-plus";
 export default defineConfig({
   plugins: [react()],
   fmt: {
-    ignorePatterns: ["dist/**"],
+    ignorePatterns: ["dist/**", ".agents/**", ".claude/**"],
     semi: true,
     singleQuote: false,
     sortPackageJson: true,
   },
   lint: {
-    ignorePatterns: ["dist/**"],
+    ignorePatterns: ["dist/**", ".agents/**", ".claude/**"],
     plugins: ["eslint", "typescript", "oxc", "react", "jsx-a11y", "vitest"],
     options: {
       typeAware: true,

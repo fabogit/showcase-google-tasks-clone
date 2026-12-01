@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent,
@@ -11,10 +12,15 @@ import {
   classifyDueDate,
   formatDueDateLabel,
   isCalendarDate,
-  todayCalendarDate,
   type CalendarDate,
 } from "../domain/calendarDate";
-import type { TaskEntity, TaskListEntity } from "../domain/types";
+import { useToday } from "../hooks/useToday";
+import {
+  MAX_TASK_NOTES_LENGTH,
+  MAX_TASK_TITLE_LENGTH,
+  type TaskEntity,
+  type TaskListEntity,
+} from "../domain/types";
 import {
   CalendarIcon,
   EditIcon,
@@ -77,6 +83,28 @@ function isEditableElement(target: EventTarget | null): boolean {
   );
 }
 
+/**
+ * Title/notes patch needed to persist the editor drafts, or `null` when there is
+ * nothing to save. An empty (whitespace-only) title keeps the previous title.
+ */
+function buildDraftPatch(
+  task: TaskEntity,
+  titleDraft: string,
+  notesDraft: string,
+): TaskUpdatePatch | null {
+  const trimmedTitle = titleDraft.trim();
+  const patch: { title?: string; notes?: string } = {};
+
+  if (trimmedTitle && trimmedTitle !== task.title) {
+    patch.title = trimmedTitle;
+  }
+  if (notesDraft !== task.notes) {
+    patch.notes = notesDraft;
+  }
+
+  return patch.title !== undefined || patch.notes !== undefined ? patch : null;
+}
+
 function TaskDetailsEditor({
   task,
   lists,
@@ -92,54 +120,86 @@ function TaskDetailsEditor({
     titleInputRef.current?.focus();
   }, []);
 
-  const today = todayCalendarDate();
+  // Autosave: drafts are committed on blur, when the editor unmounts (which covers
+  // every close path: Done, Escape, Edit re-click, another task opened, task
+  // completed or moved) and when the page gets hidden (tab close, app switch on
+  // mobile). Cleanups and listeners read the latest values via a ref.
+  const latestRef = useRef({ task, titleDraft, notesDraft, onUpdateTask });
+  useLayoutEffect(() => {
+    latestRef.current = { task, titleDraft, notesDraft, onUpdateTask };
+  });
+  useEffect(() => {
+    const flushDraft = () => {
+      const latest = latestRef.current;
+      const patch = buildDraftPatch(latest.task, latest.titleDraft, latest.notesDraft);
+      if (patch) {
+        latest.onUpdateTask(latest.task.id, patch);
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushDraft();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      flushDraft();
+    };
+  }, []);
+
+  const today = useToday();
   const tomorrow = addCalendarDays(today, 1);
 
   const commitDraft = () => {
-    const trimmedTitle = titleDraft.trim();
-    const patch: {
-      title?: string;
-      notes?: string;
-    } = {};
-
-    if (trimmedTitle && trimmedTitle !== task.title) {
-      patch.title = trimmedTitle;
-    }
-    if (notesDraft !== task.notes) {
-      patch.notes = notesDraft;
-    }
-
-    if (patch.title !== undefined || patch.notes !== undefined) {
+    const patch = buildDraftPatch(task, titleDraft, notesDraft);
+    if (patch) {
       onUpdateTask(task.id, patch);
     }
-    onClose();
+    if (!titleDraft.trim()) {
+      setTitleDraft(task.title);
+    }
   };
+
+  // Closing unmounts the editor, which autosaves the drafts (see above).
+  // Escape is handled with a native listener on the editor root so it works from
+  // any control inside it (title, notes, date, list select, buttons).
+  const editorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const editorElement = editorRef.current;
+    if (!editorElement) {
+      return;
+    }
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    editorElement.addEventListener("keydown", handleKeyDown);
+    return () => {
+      editorElement.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [onClose]);
 
   const handleTitleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Enter") {
-      event.preventDefault();
-      commitDraft();
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      onClose();
-    }
-  };
-
-  const handleNotesKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Escape") {
       event.preventDefault();
       onClose();
     }
   };
 
   return (
-    <div className="task-details-editor">
+    <div ref={editorRef} className="task-details-editor">
       <input
         ref={titleInputRef}
         type="text"
         className="details-title-input"
         value={titleDraft}
+        maxLength={MAX_TASK_TITLE_LENGTH}
         onChange={(event) => setTitleDraft(event.target.value)}
+        onBlur={commitDraft}
         onKeyDown={handleTitleKeyDown}
         aria-label={`Edit title for "${task.title}"`}
       />
@@ -149,8 +209,9 @@ function TaskDetailsEditor({
         <textarea
           className="details-notes-input"
           value={notesDraft}
+          maxLength={MAX_TASK_NOTES_LENGTH}
           onChange={(event) => setNotesDraft(event.target.value)}
-          onKeyDown={handleNotesKeyDown}
+          onBlur={commitDraft}
           placeholder="Add details"
           rows={2}
           aria-label="Task notes"
@@ -219,11 +280,8 @@ function TaskDetailsEditor({
       </div>
 
       <div className="details-actions">
-        <button type="button" className="cancel-button" onClick={onClose}>
-          Cancel
-        </button>
-        <button type="button" className="save-button" onClick={commitDraft}>
-          Save
+        <button type="button" className="save-button" onClick={onClose}>
+          Done
         </button>
       </div>
     </div>
@@ -253,8 +311,9 @@ export default function TaskItem({
   onDeleteTask,
 }: TaskItemProps): ReactElement {
   const showEditor = isExpanded && !task.isCompleted;
-  const dueStatus = task.dueDate ? classifyDueDate(task.dueDate) : null;
-  const dueLabel = task.dueDate ? formatDueDateLabel(task.dueDate) : null;
+  const today = useToday();
+  const dueStatus = task.dueDate ? classifyDueDate(task.dueDate, today) : null;
+  const dueLabel = task.dueDate ? formatDueDateLabel(task.dueDate, today) : null;
   const hasNotesPreview = !showEditor && task.notes.trim().length > 0;
   const rowRef = useRef<HTMLDivElement>(null);
 

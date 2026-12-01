@@ -4,6 +4,18 @@ export type DueDateStatus = "overdue" | "today" | "tomorrow" | "upcoming";
 
 const CALENDAR_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
+// Intl.DateTimeFormat construction is expensive (~tens of µs) and the options never change, so
+// build the two variants once instead of once per formatted label.
+const SAME_YEAR_DATE_FORMAT = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+});
+const OTHER_YEAR_DATE_FORMAT = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+
 function parseCalendarDateParts(date: CalendarDate): {
   readonly year: number;
   readonly month: number;
@@ -117,11 +129,7 @@ export function formatDueDateLabel(
 
   const { year, month, day } = parseCalendarDateParts(dueDate);
   const { year: todayYear } = parseCalendarDateParts(today);
-  const sameYear = year === todayYear;
+  const formatter = year === todayYear ? SAME_YEAR_DATE_FORMAT : OTHER_YEAR_DATE_FORMAT;
 
-  return new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
-    ...(sameYear ? {} : { year: "numeric" }),
-  }).format(new Date(year, month - 1, day));
+  return formatter.format(new Date(year, month - 1, day));
 }

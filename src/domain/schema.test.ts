@@ -260,6 +260,64 @@ describe("schema validation and migration", () => {
     expect(corruptedBoth.warning).toBeTruthy();
   });
 
+  describe("active subtask under a completed parent", () => {
+    function rawTask(overrides: Record<string, unknown>) {
+      return {
+        listId: "l1",
+        parentId: null,
+        notes: "",
+        dueDate: null,
+        isCompleted: false,
+        isStarred: false,
+        position: 0,
+        createdAt: 10,
+        updatedAt: 10,
+        completedAt: null,
+        ...overrides,
+      };
+    }
+
+    function parseTasks(tasks: readonly Record<string, unknown>[]) {
+      const snapshot = parseWorkspaceSnapshotV2({
+        schemaVersion: 2,
+        updatedAt: 1,
+        lists: [{ id: "l1", title: "L", sortMode: "manual", createdAt: 1, updatedAt: 1 }],
+        tasks,
+      });
+      expect(snapshot).not.toBeNull();
+      return new Map(snapshot?.tasks.map((task) => [task.id, task]));
+    }
+
+    it("reopens the completed parent instead of hiding the open subtask", () => {
+      const tasks = parseTasks([
+        rawTask({ id: "p", title: "Parent", isCompleted: true, completedAt: 50 }),
+        rawTask({ id: "c", title: "Child", parentId: "p" }),
+      ]);
+
+      expect(tasks.get("p")).toMatchObject({ isCompleted: false, completedAt: null });
+      expect(tasks.get("c")).toMatchObject({ isCompleted: false, parentId: "p" });
+    });
+
+    it("leaves a completed parent alone when all its subtasks are completed", () => {
+      const tasks = parseTasks([
+        rawTask({ id: "p", title: "Parent", isCompleted: true, completedAt: 50 }),
+        rawTask({ id: "c", title: "Child", parentId: "p", isCompleted: true, completedAt: 50 }),
+      ]);
+
+      expect(tasks.get("p")).toMatchObject({ isCompleted: true, completedAt: 50 });
+    });
+
+    it("does not reopen a parent because of an orphaned subtask promoted to root", () => {
+      const tasks = parseTasks([
+        rawTask({ id: "p", title: "Parent", isCompleted: true, completedAt: 50 }),
+        rawTask({ id: "c", title: "Child", parentId: "missing" }),
+      ]);
+
+      expect(tasks.get("p")).toMatchObject({ isCompleted: true, completedAt: 50 });
+      expect(tasks.get("c")?.parentId).toBeNull();
+    });
+  });
+
   it("normalizes positions stably using createdAt tie-breaker", () => {
     const tasks: TaskEntity[] = [
       {

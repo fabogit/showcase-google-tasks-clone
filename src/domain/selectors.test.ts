@@ -3,6 +3,7 @@ import {
   selectActiveTaskCount,
   selectGlobalSearchResults,
   selectListTaskGroups,
+  selectSidebarCounts,
   selectStarredTasks,
 } from "./selectors";
 import type { TaskEntity, TaskListEntity } from "./types";
@@ -250,5 +251,75 @@ describe("selectors", () => {
     expect(filtered.completedItems).toHaveLength(1);
     expect(filtered.completedItems[0].task.id).toBe("cp-root");
     expect(filtered.completedItems[0].subtasks.map((s) => s.id)).toEqual(["cp-sub-1"]);
+  });
+
+  it("exposes the total subtask count including completed and search-filtered subtasks", () => {
+    const base = {
+      listId: "l1",
+      notes: "",
+      dueDate: null,
+      isStarred: false,
+      position: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    } as const;
+    const tasks: TaskEntity[] = [
+      { ...base, id: "p", parentId: null, title: "Parent", isCompleted: false, completedAt: null },
+      { ...base, id: "a", parentId: "p", title: "Active", isCompleted: false, completedAt: null },
+      { ...base, id: "d", parentId: "p", title: "Done", isCompleted: true, completedAt: 5 },
+      {
+        ...base,
+        id: "q",
+        parentId: null,
+        title: "Childless",
+        isCompleted: false,
+        completedAt: null,
+      },
+    ];
+
+    const all = selectListTaskGroups(tasks, LIST_1);
+    const parent = all.activeItems.find((item) => item.task.id === "p");
+    expect(parent?.subtasks.map((s) => s.id)).toEqual(["a"]);
+    expect(parent?.totalSubtaskCount).toBe(2);
+    expect(all.activeItems.find((item) => item.task.id === "q")?.totalSubtaskCount).toBe(0);
+
+    // Searching narrows the visible subtasks but not the count used by the indent guard.
+    const filtered = selectListTaskGroups(tasks, LIST_1, "active");
+    expect(filtered.activeItems).toHaveLength(1);
+    expect(filtered.activeItems[0].subtasks.map((s) => s.id)).toEqual(["a"]);
+    expect(filtered.activeItems[0].totalSubtaskCount).toBe(2);
+  });
+
+  describe("selectSidebarCounts", () => {
+    it("matches the per-list active counts and the starred count of the legacy selectors", () => {
+      const counts = selectSidebarCounts(SAMPLE_TASKS);
+
+      expect(counts.starred).toBe(selectStarredTasks(SAMPLE_TASKS).length);
+      for (const list of [LIST_1, LIST_2]) {
+        expect(counts.activeByListId.get(list.id) ?? 0).toBe(
+          selectActiveTaskCount(SAMPLE_TASKS, list.id),
+        );
+      }
+    });
+
+    it("ignores completed tasks, including completed starred ones", () => {
+      const tasks: readonly TaskEntity[] = [
+        { ...SAMPLE_TASKS[0], id: "a", isCompleted: true, isStarred: true, completedAt: 5 },
+        { ...SAMPLE_TASKS[0], id: "b", isCompleted: false, isStarred: true },
+        { ...SAMPLE_TASKS[0], id: "c", isCompleted: false, isStarred: false },
+      ];
+
+      const counts = selectSidebarCounts(tasks);
+
+      expect(counts.starred).toBe(1);
+      expect(counts.activeByListId.get(LIST_1.id)).toBe(2);
+    });
+
+    it("returns zero starred and an empty map for no tasks", () => {
+      const counts = selectSidebarCounts([]);
+
+      expect(counts.starred).toBe(0);
+      expect(counts.activeByListId.size).toBe(0);
+    });
   });
 });

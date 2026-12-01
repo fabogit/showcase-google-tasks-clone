@@ -28,7 +28,7 @@ describe("App Google Tasks core workflows", () => {
     await user.type(titleInput, "Buy oat milk");
     await user.type(screen.getByLabelText("Task notes"), "Unsweetened carton");
     await user.click(screen.getByRole("button", { name: "Today" }));
-    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(screen.getByRole("button", { name: "Done" }));
 
     expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
     expect(screen.getByText("Unsweetened carton")).toBeInTheDocument();
@@ -37,7 +37,7 @@ describe("App Google Tasks core workflows", () => {
     // Clear due date from expanded editor
     await user.click(screen.getByRole("button", { name: 'Edit task "Buy oat milk"' }));
     await user.click(screen.getByRole("button", { name: "Clear" }));
-    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(screen.getByRole("button", { name: "Done" }));
     expect(screen.queryByText("Today")).not.toBeInTheDocument();
 
     // Delete and restore via Undo Snackbar
@@ -47,6 +47,195 @@ describe("App Google Tasks core workflows", () => {
 
     await user.click(screen.getByRole("button", { name: "Undo" }));
     expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
+  });
+
+  it("files tasks created from Starred into the last visited list and shows its badge", async () => {
+    const user = userEvent.setup();
+    render(<App repository={new LocalStorageTaskRepository()} />);
+    await screen.findByText("No tasks yet. Add one!");
+
+    await user.click(screen.getByRole("button", { name: "Create new list" }));
+    await user.type(screen.getByLabelText("New list name"), "Work{Enter}");
+    const nav = screen.getByRole("navigation", { name: "Task lists" });
+
+    // Visit My Tasks, then Work (the last visited list), then Starred.
+    await user.click(within(nav).getByRole("button", { name: /^My Tasks/ }));
+    await user.click(within(nav).getByRole("button", { name: /^Work/ }));
+    await user.click(within(nav).getByRole("button", { name: /Starred/ }));
+    await user.type(screen.getByLabelText("New task text"), "Urgent call");
+    await user.click(screen.getByRole("button", { name: "Add Task" }));
+
+    const row = screen.getByText("Urgent call").closest(".task-item") as HTMLElement;
+    expect(within(row).getByText("Work", { selector: ".task-list-badge" })).toBeInTheDocument();
+
+    await user.click(within(nav).getByRole("button", { name: /^Work/ }));
+    expect(screen.getByText("Urgent call")).toBeInTheDocument();
+
+    // Starred falls back to the first list once the last visited one is deleted.
+    await user.click(screen.getByRole("button", { name: 'Delete list "Work"' }));
+    await user.click(within(nav).getByRole("button", { name: /Starred/ }));
+    await user.type(screen.getByLabelText("New task text"), "After delete");
+    await user.click(screen.getByRole("button", { name: "Add Task" }));
+    const fallbackRow = screen.getByText("After delete").closest(".task-item") as HTMLElement;
+    expect(
+      within(fallbackRow).getByText("My Tasks", { selector: ".task-list-badge" }),
+    ).toBeInTheDocument();
+  });
+
+  it("caps task, notes and list inputs at the Google Tasks limits", async () => {
+    const user = userEvent.setup();
+    render(<App repository={new LocalStorageTaskRepository()} />);
+    await screen.findByText("No tasks yet. Add one!");
+
+    expect(screen.getByLabelText("New task text")).toHaveAttribute("maxLength", "1024");
+
+    await user.type(screen.getByLabelText("New task text"), "Buy milk");
+    await user.click(screen.getByRole("button", { name: "Add Task" }));
+    await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+    expect(screen.getByLabelText('Edit title for "Buy milk"')).toHaveAttribute("maxLength", "1024");
+    expect(screen.getByLabelText("Task notes")).toHaveAttribute("maxLength", "8192");
+
+    await user.click(screen.getByRole("button", { name: "Create new list" }));
+    expect(screen.getByLabelText("New list name")).toHaveAttribute("maxLength", "1024");
+  });
+
+  it("offers Undo for indent and outdent with distinct snackbar labels", async () => {
+    const user = userEvent.setup();
+    render(<App repository={new LocalStorageTaskRepository()} />);
+    await screen.findByText("No tasks yet. Add one!");
+    for (const title of ["Parent", "Child"]) {
+      await user.type(screen.getByLabelText("New task text"), title);
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+    }
+    // Newest root is listed first: "Child" above "Parent", so "Parent" can indent under "Child".
+    await user.click(screen.getByRole("button", { name: 'Make "Parent" a subtask' }));
+    // dnd-kit adds its own live regions with role=status once subtasks exist.
+    expect(document.querySelector(".undo-snackbar")).toHaveTextContent('Made subtask of "Child"');
+
+    await user.click(screen.getByRole("button", { name: 'Move "Parent" to top level' }));
+    expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Moved to top level");
+
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.getByRole("button", { name: 'Move "Parent" to top level' })).toBeInTheDocument();
+  });
+
+  describe("task details editor autosave", () => {
+    async function renderWithTasks(...titles: string[]) {
+      const user = userEvent.setup();
+      render(<App repository={new LocalStorageTaskRepository()} />);
+      await screen.findByText("No tasks yet. Add one!");
+      for (const title of titles) {
+        await user.type(screen.getByLabelText("New task text"), title);
+        await user.click(screen.getByRole("button", { name: "Add Task" }));
+      }
+      return user;
+    }
+
+    async function retitle(user: ReturnType<typeof userEvent.setup>, from: string, to: string) {
+      await user.click(screen.getByRole("button", { name: `Edit task "${from}"` }));
+      const input = screen.getByLabelText(`Edit title for "${from}"`);
+      await user.clear(input);
+      await user.type(input, to);
+    }
+
+    it("saves title and notes on blur while the editor stays open", async () => {
+      const user = await renderWithTasks("Buy milk");
+      await retitle(user, "Buy milk", "Buy oat milk");
+
+      await user.click(screen.getByLabelText("Task notes"));
+
+      expect(screen.getByLabelText('Edit title for "Buy oat milk"')).toBeInTheDocument();
+      await user.type(screen.getByLabelText("Task notes"), "Unsweetened");
+      await user.click(screen.getByLabelText('Edit title for "Buy oat milk"'));
+      expect(screen.getByRole("button", { name: 'Edit task "Buy oat milk"' })).toBeInTheDocument();
+    });
+
+    it("keeps changes on Escape", async () => {
+      const user = await renderWithTasks("Buy milk");
+      await retitle(user, "Buy milk", "Buy oat milk");
+      await user.type(screen.getByLabelText("Task notes"), "Unsweetened");
+
+      await user.keyboard("{Escape}");
+
+      expect(screen.queryByLabelText("Task notes")).not.toBeInTheDocument();
+      expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
+      expect(screen.getByText("Unsweetened")).toBeInTheDocument();
+    });
+
+    it("keeps changes when pressing Enter in the title and when clicking Done", async () => {
+      const user = await renderWithTasks("Buy milk");
+      await retitle(user, "Buy milk", "Buy oat milk");
+      await user.keyboard("{Enter}");
+      expect(screen.queryByLabelText("Task notes")).not.toBeInTheDocument();
+      expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
+
+      await retitle(user, "Buy oat milk", "Buy soy milk");
+      await user.click(screen.getByRole("button", { name: "Done" }));
+      expect(screen.queryByLabelText("Task notes")).not.toBeInTheDocument();
+      expect(screen.getByText("Buy soy milk")).toBeInTheDocument();
+    });
+
+    it("keeps changes when re-clicking the Edit button", async () => {
+      const user = await renderWithTasks("Buy milk");
+      await retitle(user, "Buy milk", "Buy oat milk");
+
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+
+      expect(screen.queryByLabelText("Task notes")).not.toBeInTheDocument();
+      expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
+    });
+
+    it("keeps changes when another task's editor is opened", async () => {
+      const user = await renderWithTasks("Buy milk", "Call mom");
+      await retitle(user, "Buy milk", "Buy oat milk");
+
+      await user.click(screen.getByRole("button", { name: 'Edit task "Call mom"' }));
+
+      expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
+      expect(screen.getByLabelText('Edit title for "Call mom"')).toBeInTheDocument();
+    });
+
+    it("keeps changes when the task is completed", async () => {
+      const user = await renderWithTasks("Buy milk");
+      await retitle(user, "Buy milk", "Buy oat milk");
+
+      await user.click(screen.getByRole("checkbox", { name: 'Mark task "Buy milk" as complete' }));
+      await user.click(screen.getByRole("button", { name: "Completed (1)" }));
+
+      expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
+      // The completion's own undo must survive the autosave that preceded it.
+      expect(screen.getByRole("status")).toHaveTextContent("Task completed");
+    });
+
+    it("keeps changes when the task is moved to another list", async () => {
+      const user = await renderWithTasks();
+      await user.click(screen.getByRole("button", { name: "Create new list" }));
+      await user.type(screen.getByLabelText("New list name"), "Work{Enter}");
+      await user.type(screen.getByLabelText("New task text"), "Buy milk");
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+
+      await retitle(user, "Buy milk", "Buy oat milk");
+      const moveSelect = screen.getByLabelText("Move to list");
+      const myTasksOption = within(moveSelect).getByRole("option", {
+        name: "My Tasks",
+      }) as HTMLOptionElement;
+      await user.selectOptions(moveSelect, myTasksOption.value);
+      expect(screen.queryByText("Buy oat milk")).not.toBeInTheDocument();
+
+      const nav = screen.getByRole("navigation", { name: "Task lists" });
+      await user.click(within(nav).getByRole("button", { name: /^My Tasks/ }));
+      expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
+    });
+
+    it("keeps the previous title when the draft is emptied", async () => {
+      const user = await renderWithTasks("Buy milk");
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+      await user.clear(screen.getByLabelText('Edit title for "Buy milk"'));
+
+      await user.keyboard("{Escape}");
+
+      expect(screen.getByText("Buy milk")).toBeInTheDocument();
+    });
   });
 
   it("moves tasks between lists and manages Starred view", async () => {
@@ -72,6 +261,14 @@ describe("App Google Tasks core workflows", () => {
       name: "My Tasks",
     }) as HTMLOptionElement;
     await user.selectOptions(moveSelect, myTasksOption.value);
+    expect(screen.queryByText("Quarterly report")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent('Moved to "My Tasks"');
+
+    // Undo brings it back to Work, then move it again
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.getByText("Quarterly report")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: 'Edit task "Quarterly report"' }));
+    await user.selectOptions(screen.getByLabelText("Move to list"), myTasksOption.value);
     expect(screen.queryByText("Quarterly report")).not.toBeInTheDocument();
 
     // Verify it appears in Starred with My Tasks badge, and add another starred task
