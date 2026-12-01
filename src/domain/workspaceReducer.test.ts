@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 import { createEmptyWorkspace } from "./schema";
-import { MAX_LIST_TITLE_LENGTH, MAX_TASK_NOTES_LENGTH, MAX_TASK_TITLE_LENGTH } from "./types";
+import {
+  MAX_LIST_TITLE_LENGTH,
+  MAX_TASK_NOTES_LENGTH,
+  MAX_TASK_TITLE_LENGTH,
+  WORKSPACE_SCHEMA_VERSION,
+  type TaskEntity,
+} from "./types";
 import {
   createInitialWorkspaceState,
   workspaceReducer,
@@ -685,5 +691,255 @@ describe("workspaceReducer", () => {
     });
     expect(state.snapshot.tasks.map((t) => t.id)).toEqual(["t1"]);
     expect(state.undoEntry?.label).toBe("Cleared 1 completed task");
+  });
+
+  describe("scoped position renumbering", () => {
+    function task(
+      id: string,
+      listId: string,
+      parentId: string | null,
+      position: number,
+      overrides: Partial<TaskEntity> = {},
+    ): TaskEntity {
+      return {
+        id,
+        listId,
+        parentId,
+        title: id,
+        notes: "",
+        dueDate: null,
+        isCompleted: false,
+        isStarred: false,
+        position,
+        createdAt: 10,
+        updatedAt: 10,
+        completedAt: null,
+        ...overrides,
+      };
+    }
+
+    // Untouched groups deliberately carry gapped positions: a full renumber would rewrite them,
+    // so identity AND unchanged positions prove the action never looked at those groups.
+    const initial = createInitialWorkspaceState({
+      schemaVersion: WORKSPACE_SCHEMA_VERSION,
+      updatedAt: 10,
+      lists: [
+        { id: "A", title: "A", sortMode: "manual", createdAt: 1, updatedAt: 1 },
+        { id: "B", title: "B", sortMode: "manual", createdAt: 1, updatedAt: 1 },
+        { id: "C", title: "C", sortMode: "manual", createdAt: 1, updatedAt: 1 },
+      ],
+      tasks: [
+        task("a1", "A", null, 0),
+        task("a2", "A", null, 1),
+        task("a3", "A", null, 2),
+        task("a2-s1", "A", "a2", 0),
+        task("a2-s2", "A", "a2", 1),
+        task("a3-s1", "A", "a3", 0),
+        task("b1", "B", null, 0),
+        task("b2", "B", null, 1),
+        task("c1", "C", null, 4),
+        task("c2", "C", null, 9),
+        task("c1-s1", "C", "c1", 3),
+        task("c1-s2", "C", "c1", 8),
+      ],
+    });
+    const untouched = (ids: readonly string[]) => ids.map((id) => byId(initial, id));
+
+    function byId(state: typeof initial, id: string): TaskEntity {
+      const found = state.snapshot.tasks.find((t) => t.id === id);
+      if (!found) {
+        throw new Error(`missing task ${id}`);
+      }
+      return found;
+    }
+
+    function positionsOf(state: typeof initial, listId: string, parentId: string | null) {
+      return state.snapshot.tasks
+        .filter((t) => t.listId === listId && t.parentId === parentId)
+        .map((t) => t.position)
+        .sort((x, y) => x - y);
+    }
+
+    function expectKeptIdentity(next: typeof initial, ids: readonly string[]) {
+      for (const [index, before] of untouched(ids).entries()) {
+        expect(byId(next, ids[index])).toBe(before);
+      }
+    }
+
+    it("keeps untouched groups by identity when a root is deleted", () => {
+      const next = workspaceReducer(initial, {
+        type: "DELETE_TASK",
+        taskId: "a1",
+        now: 50,
+        undoId: "u",
+      });
+      expectKeptIdentity(next, [
+        "a2-s1",
+        "a2-s2",
+        "a3-s1",
+        "b1",
+        "b2",
+        "c1",
+        "c2",
+        "c1-s1",
+        "c1-s2",
+      ]);
+      expect(positionsOf(next, "A", null)).toEqual([0, 1]);
+      expect(byId(next, "c2").position).toBe(9);
+    });
+
+    it("keeps untouched groups by identity when a subtask is deleted", () => {
+      const next = workspaceReducer(initial, {
+        type: "DELETE_TASK",
+        taskId: "a2-s1",
+        now: 50,
+        undoId: "u",
+      });
+      expectKeptIdentity(next, ["a1", "a2", "a3", "a3-s1", "b1", "c1", "c1-s2"]);
+      expect(positionsOf(next, "A", "a2")).toEqual([0]);
+    });
+
+    it("renumbers only the list it clears completed tasks from", () => {
+      const withCompleted = applyActions(
+        [
+          { type: "TOGGLE_TASK_COMPLETED", taskId: "a1", now: 20, undoId: "u" },
+          { type: "TOGGLE_TASK_COMPLETED", taskId: "a2-s1", now: 21, undoId: "u" },
+          { type: "TOGGLE_TASK_COMPLETED", taskId: "b1", now: 22, undoId: "u" },
+        ],
+        initial,
+      );
+      const next = workspaceReducer(withCompleted, {
+        type: "CLEAR_COMPLETED_TASKS",
+        listId: "A",
+        now: 50,
+        undoId: "u",
+      });
+
+      expect(next.snapshot.tasks.some((t) => t.id === "a1" || t.id === "a2-s1")).toBe(false);
+      expect(positionsOf(next, "A", null)).toEqual([0, 1]);
+      expect(positionsOf(next, "A", "a2")).toEqual([0]);
+      // Lists B and C were not cleared: same objects, gaps included.
+      for (const id of ["b1", "b2", "c1", "c2", "c1-s1", "c1-s2"]) {
+        expect(byId(next, id)).toBe(byId(withCompleted, id));
+      }
+    });
+
+    it("moves across lists renumbering only the source and destination groups", () => {
+      const next = workspaceReducer(initial, {
+        type: "MOVE_TASK_TO_LIST",
+        taskId: "a2",
+        targetListId: "B",
+        now: 50,
+        undoId: "u",
+      });
+
+      expectKeptIdentity(next, ["a3-s1", "c1", "c2", "c1-s1", "c1-s2"]);
+      expect(positionsOf(next, "A", null)).toEqual([0, 1]);
+      expect(positionsOf(next, "B", null)).toEqual([0, 1, 2]);
+      expect(byId(next, "a2").position).toBe(0);
+      expect(byId(next, "b1").position).toBe(1);
+      expect(byId(next, "a2-s1").listId).toBe("B");
+      expect(positionsOf(next, "B", "a2")).toEqual([0, 1]);
+      // The untouched sibling a1 only had its position shifted when it really moved (it did not).
+      expect(byId(next, "a1")).toBe(byId(initial, "a1"));
+    });
+
+    it("indents renumbering only the old root group and the new parent's subtasks", () => {
+      const next = workspaceReducer(initial, {
+        type: "INDENT_TASK",
+        taskId: "a1",
+        targetParentId: "a3",
+        now: 50,
+        undoId: "u",
+      });
+
+      expectKeptIdentity(next, ["a2-s1", "a2-s2", "a3-s1", "b1", "c1", "c2", "c1-s1", "c1-s2"]);
+      expect(positionsOf(next, "A", null)).toEqual([0, 1]);
+      expect(positionsOf(next, "A", "a3")).toEqual([0, 1]);
+      expect(byId(next, "a1").parentId).toBe("a3");
+    });
+
+    it("outdents renumbering only the old subtask group and the root group", () => {
+      const next = workspaceReducer(initial, {
+        type: "OUTDENT_TASK",
+        taskId: "a2-s1",
+        now: 50,
+        undoId: "u",
+      });
+
+      expectKeptIdentity(next, ["a1", "a3-s1", "b1", "c1", "c2", "c1-s1", "c1-s2"]);
+      expect(positionsOf(next, "A", null)).toEqual([0, 1, 2, 3]);
+      expect(positionsOf(next, "A", "a2")).toEqual([0]);
+      // Promoted right after its former parent.
+      expect(byId(next, "a2-s1").position).toBe(byId(next, "a2").position + 1);
+    });
+
+    it("reorders one sibling group leaving every other task untouched", () => {
+      const next = workspaceReducer(initial, {
+        type: "REORDER_TASKS",
+        listId: "A",
+        parentId: null,
+        orderedTaskIds: ["a3", "a1", "a2"],
+        now: 50,
+        undoId: "u",
+      });
+
+      expectKeptIdentity(next, ["a2-s1", "a2-s2", "a3-s1", "b1", "b2", "c1", "c2", "c1-s1"]);
+      expect(positionsOf(next, "A", null)).toEqual([0, 1, 2]);
+      expect(byId(next, "a3").position).toBe(0);
+      // Moved siblings are stamped; the one whose position is unchanged keeps its identity.
+      expect(byId(next, "a3").updatedAt).toBe(50);
+      expect(byId(next, "a2")).not.toBe(byId(initial, "a2"));
+    });
+
+    it("keeps an unmoved sibling untouched on a reorder", () => {
+      const next = workspaceReducer(initial, {
+        type: "REORDER_TASKS",
+        listId: "A",
+        parentId: null,
+        orderedTaskIds: ["a1", "a3", "a2"],
+        now: 50,
+        undoId: "u",
+      });
+
+      expect(byId(next, "a1")).toBe(byId(initial, "a1"));
+      expect(byId(next, "a2").updatedAt).toBe(50);
+      expect(byId(next, "a3").updatedAt).toBe(50);
+    });
+
+    it("adds a task renumbering only its own sibling group", () => {
+      const root = workspaceReducer(initial, {
+        type: "ADD_TASK",
+        id: "a-new",
+        listId: "A",
+        title: "New",
+        now: 50,
+      });
+      expect(byId(root, "a-new").position).toBe(0);
+      expect(positionsOf(root, "A", null)).toEqual([0, 1, 2, 3]);
+      expectKeptIdentity(root, ["a2-s1", "a3-s1", "b1", "c1", "c2", "c1-s1", "c1-s2"]);
+
+      const sub = workspaceReducer(initial, {
+        type: "ADD_TASK",
+        id: "a2-new",
+        listId: "A",
+        parentId: "a2",
+        title: "New sub",
+        now: 50,
+      });
+      expect(byId(sub, "a2-new").position).toBe(2);
+      expectKeptIdentity(sub, ["a1", "a2", "a3", "a3-s1", "b1", "c1", "c1-s1"]);
+    });
+
+    it("still undoes structural actions back to the exact previous snapshot", () => {
+      const moved = workspaceReducer(initial, {
+        type: "MOVE_TASK_TO_LIST",
+        taskId: "a2",
+        targetListId: "B",
+        now: 50,
+        undoId: "u",
+      });
+      expect(workspaceReducer(moved, { type: "UNDO" }).snapshot).toBe(initial.snapshot);
+    });
   });
 });
