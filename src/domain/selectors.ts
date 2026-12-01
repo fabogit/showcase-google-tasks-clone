@@ -72,6 +72,33 @@ export function selectActiveTaskCount(tasks: readonly TaskEntity[], listId: stri
   return count;
 }
 
+export interface SidebarCounts {
+  /** Active (not completed) starred tasks. */
+  readonly starred: number;
+  /** Active (not completed) task count per list id; lists without active tasks are absent. */
+  readonly activeByListId: ReadonlyMap<string, number>;
+}
+
+/**
+ * Computes the sidebar badges (starred + per-list active counts) in a single pass over `tasks`,
+ * without sorting. Equivalent to `selectStarredTasks(tasks).length` and
+ * `selectActiveTaskCount(tasks, listId)` for every list.
+ */
+export function selectSidebarCounts(tasks: readonly TaskEntity[]): SidebarCounts {
+  let starred = 0;
+  const activeByListId = new Map<string, number>();
+  for (const task of tasks) {
+    if (task.isCompleted) {
+      continue;
+    }
+    activeByListId.set(task.listId, (activeByListId.get(task.listId) ?? 0) + 1);
+    if (task.isStarred) {
+      starred += 1;
+    }
+  }
+  return { starred, activeByListId };
+}
+
 export function selectStarredTasks(tasks: readonly TaskEntity[]): TaskEntity[] {
   return tasks
     .filter((task) => !task.isCompleted && task.isStarred)
