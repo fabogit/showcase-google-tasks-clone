@@ -107,6 +107,9 @@ export class LocalStorageTaskRepository implements TaskRepository {
       return {
         snapshot: createEmptyWorkspace(this.factoryOptions),
         source: "fresh",
+        // "Memory-only" has to be enforced: were saving left enabled, a later save would run with
+        // no base and could overwrite the real data this session never managed to read.
+        persistence: "disabled",
         warning: "Local storage is unavailable. Running in memory-only mode.",
       };
     }
@@ -118,6 +121,7 @@ export class LocalStorageTaskRepository implements TaskRepository {
       return {
         snapshot: createEmptyWorkspace(this.factoryOptions),
         source: "fresh",
+        persistence: "disabled",
         warning: "Local storage access was denied. Running in memory-only mode.",
       };
     }
@@ -234,10 +238,21 @@ export class LocalStorageTaskRepository implements TaskRepository {
       throw this.toStorageError(error);
     }
 
+    // Without a base (`load()` never completed) there is no way to tell what the store's content
+    // means relative to this snapshot: overwriting it could destroy data this tab never read.
+    // `load()` reports persistence "disabled" in every case where it leaves no base, so this is
+    // only reachable by calling `save()` before `load()`; an empty store has nothing to protect.
+    const baseSnapshot = this.base;
+    if (baseSnapshot === null && currentText !== null) {
+      throw new StorageError(
+        "UNKNOWN",
+        "save() was called before load() and the store already holds data: refusing to overwrite it.",
+      );
+    }
+
     // Fast path: the store still holds exactly what this tab last read or wrote, so there is
     // nothing to merge and nothing to parse.
     let result: SaveResult = { snapshot, notices: [] };
-    const baseSnapshot = this.base;
     if (currentText !== null && currentText !== this.lastText && baseSnapshot !== null) {
       result = this.mergeWithStored(baseSnapshot, snapshot, currentText);
     }

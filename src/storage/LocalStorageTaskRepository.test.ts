@@ -241,6 +241,7 @@ describe("LocalStorageTaskRepository", () => {
     const nullResult = await nullRepo.load();
     expect(nullResult.source).toBe("fresh");
     expect(nullResult.warning).toContain("unavailable");
+    expect(nullResult.persistence).toBe("disabled");
 
     const throwingStorage = createMemoryStorage();
     throwingStorage.getItem = () => {
@@ -254,6 +255,9 @@ describe("LocalStorageTaskRepository", () => {
     const blockedResult = await blockedRepo.load();
     expect(blockedResult.source).toBe("fresh");
     expect(blockedResult.warning).toContain("denied");
+    // The hook never calls save() on a disabled session: once access comes back, a save with no
+    // base would overwrite the real data this session never read.
+    expect(blockedResult.persistence).toBe("disabled");
   });
 
   it("maps QuotaExceededError and SecurityError to typed StorageError on save", async () => {
@@ -727,17 +731,45 @@ describe("LocalStorageTaskRepository read-merge-write", () => {
     });
   });
 
-  it("writes as before when the repository never loaded (no base to merge against)", async () => {
+  it("refuses to save over existing data when the repository never loaded (no base to merge against)", async () => {
     const shared = createSharedStore(KEY);
     shared.seed(KEY, JSON.stringify(initial));
     const tab = shared.createTab();
     const repository = new LocalStorageTaskRepository({ storage: tab.storage });
     const next = edited(initial, "a", { title: "A2", updatedAt: 5 });
 
-    const result = await repository.save(next);
+    await expect(repository.save(next)).rejects.toMatchObject({ code: "UNKNOWN" });
 
-    expect(result.snapshot).toBe(next);
-    expect(shared.read(KEY)).toBe(JSON.stringify(next));
+    expect(shared.read(KEY)).toBe(JSON.stringify(initial));
+  });
+
+  it("saves without loading when the store is empty, since there is nothing to overwrite", async () => {
+    const shared = createSharedStore(KEY);
+    const tab = shared.createTab();
+    const repository = new LocalStorageTaskRepository({ storage: tab.storage });
+
+    const result = await repository.save(initial);
+
+    expect(result.snapshot).toBe(initial);
+    expect(shared.read(KEY)).toBe(JSON.stringify(initial));
+  });
+
+  it("does not overwrite real data when storage was denied at load and works again afterwards", async () => {
+    const shared = createSharedStore(KEY);
+    shared.seed(KEY, JSON.stringify(initial));
+    const tab = shared.createTab();
+    const getItem = vi.spyOn(tab.storage, "getItem").mockImplementation(() => {
+      throw new DOMException("Blocked", "SecurityError");
+    });
+    const repository = new LocalStorageTaskRepository({ storage: tab.storage });
+
+    const loaded = await repository.load();
+    getItem.mockRestore();
+
+    expect(loaded.persistence).toBe("disabled");
+    // Even a caller that ignored `persistence` cannot destroy the stored data.
+    await expect(repository.save(loaded.snapshot)).rejects.toMatchObject({ code: "UNKNOWN" });
+    expect(shared.read(KEY)).toBe(JSON.stringify(initial));
   });
 
   it("starts a tab on an empty store from its fresh workspace, so it adopts the first remote write", async () => {
