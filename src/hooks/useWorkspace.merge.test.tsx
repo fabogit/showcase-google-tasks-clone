@@ -1,4 +1,5 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { StrictMode, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { createEmptyWorkspace } from "../domain/schema";
 import type { TaskEntity, WorkspaceSnapshotV2 } from "../domain/types";
@@ -65,6 +66,8 @@ async function setup(save: (snapshot: WorkspaceSnapshotV2) => Promise<SaveResult
     save: saveMock,
     emit: (remote: WorkspaceSnapshotV2, base: WorkspaceSnapshotV2 = start) =>
       act(() => emit?.(remote, base)),
+    rawEmit: (remote: WorkspaceSnapshotV2, base: WorkspaceSnapshotV2 = start) =>
+      emit?.(remote, base),
     dispatch: (action: WorkspaceAction) => act(() => hook.result.current.dispatch(action)),
   };
 }
@@ -405,6 +408,196 @@ describe("useWorkspace merging remote changes", () => {
         "B later",
         "Added elsewhere",
       ]);
+    });
+
+    it("preserves a local action dispatched in the same tick as an in-flight save resolution", async () => {
+      const resolvers: ((result: SaveResult) => void)[] = [];
+      const { result, dispatch, save } = await setup(
+        () => new Promise<SaveResult>((resolve) => resolvers.push(resolve)),
+      );
+
+      dispatch(rename("a", "A local", 5));
+      await waitFor(() => expect(resolvers).toHaveLength(1));
+
+      const merged = workspace(
+        [
+          task("a", { position: 0, title: "A local", updatedAt: 5 }),
+          task("b", { position: 1 }),
+          task("remote", { position: 2, title: "Added elsewhere", createdAt: 4 }),
+        ],
+        8,
+      );
+
+      // Dispatch and resolve in the same act() before passive effects flush.
+      await act(async () => {
+        result.current.dispatch(rename("b", "B same-tick", 6));
+        resolvers[0]?.({ snapshot: merged, notices: [] });
+        await Promise.resolve();
+      });
+
+      const titles = result.current.state.snapshot.tasks.map((item) => item.title);
+      expect(titles).toEqual(["A local", "B same-tick", "Added elsewhere"]);
+      await waitFor(() => expect(save.mock.calls.length).toBeGreaterThanOrEqual(2));
+      expect(save.mock.calls.at(-1)?.[0].tasks.map((item) => item.title)).toEqual([
+        "A local",
+        "B same-tick",
+        "Added elsewhere",
+      ]);
+    });
+  });
+
+  describe("reducer-queued merge invariants (#15) and persistLatest hardening", () => {
+    it("preserves and merges a local action dispatched in the same tick before passive effects flush", async () => {
+      const { result, rawEmit, save } = await setup(kept);
+      const remote = workspace(
+        [task("a", { position: 0 }), task("b", { position: 1, title: "B remote", updatedAt: 6 })],
+        6,
+      );
+
+      // Both happen synchronously in one act() tick: no passive effect runs between them.
+      act(() => {
+        result.current.dispatch(rename("a", "A same-tick", 5));
+        rawEmit(remote, start);
+      });
+
+      expect(result.current.state.snapshot.tasks.map((item) => item.title)).toEqual([
+        "A same-tick",
+        "B remote",
+      ]);
+      expect(result.current.state.undoEntry).toBeNull();
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+      expect(save.mock.calls[0]?.[0].tasks.map((item) => item.title)).toEqual([
+        "A same-tick",
+        "B remote",
+      ]);
+    });
+
+    it("does not duplicate merge notices under React StrictMode double reducer invocation", async () => {
+      let emit: RemoteChangeListener | undefined;
+      const notices = [
+        { kind: "tasks-moved", fromListTitle: "Work", toListTitle: "My Tasks", count: 1 },
+      ] as const;
+      const merged = workspace([task("a", { position: 0 })], 9);
+      const repository: TaskRepository = {
+        load: () => Promise.resolve({ snapshot: start, source: "v2" }),
+        save: () => Promise.resolve({ snapshot: merged, notices }),
+        subscribe: (listener) => {
+          emit = listener;
+          return () => {};
+        },
+      };
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <StrictMode>{children}</StrictMode>
+      );
+      const { result } = renderHook(() => useWorkspace(repository), { wrapper });
+      await waitFor(() => expect(result.current.isHydrating).toBe(false));
+
+      act(() => {
+        result.current.dispatch(rename("a", "A strict", 5));
+      });
+
+      await waitFor(() => expect(result.current.storageWarning).not.toBeNull());
+      expect(result.current.storageWarning).toBe(
+        '1 task in "Work", a list deleted in another tab, was moved to "My Tasks".',
+      );
+      expect(emit).toBeDefined();
+    });
+
+    it("ignores an in-flight save that resolves after unmount", async () => {
+      let resolveSave: ((result: SaveResult) => void) | undefined;
+      const { result, dispatch, unmount } = await setup(
+        () =>
+          new Promise<SaveResult>((resolve) => {
+            resolveSave = resolve;
+          }),
+      );
+
+      dispatch(rename("a", "A local", 5));
+      await waitFor(() => expect(resolveSave).toBeDefined());
+      const snapshotBeforeUnmount = result.current.state.snapshot;
+
+      unmount();
+      await act(async () => {
+        resolveSave?.({
+          snapshot: workspace([task("n")], 99),
+          notices: [{ kind: "list-kept", listTitle: "Should not appear" }],
+        });
+        await Promise.resolve();
+      });
+
+      expect(result.current.state.snapshot).toBe(snapshotBeforeUnmount);
+      expect(result.current.storageWarning).toBeNull();
+    });
+
+    it("ignores a stale save from a replaced repository after activeRepository changes", async () => {
+      let rejectOldSave: ((reason: unknown) => void) | undefined;
+      const oldRepo: TaskRepository = {
+        load: () => Promise.resolve({ snapshot: start, source: "v2" }),
+        save: () =>
+          new Promise<SaveResult>((_resolve, reject) => {
+            rejectOldSave = reject;
+          }),
+        subscribe: () => () => {},
+      };
+
+      const newStart = workspace([task("x", { position: 0, title: "Fresh repo task" })], 10);
+      const newSave = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<SaveResult>>(kept);
+      const newRepo: TaskRepository = {
+        load: () => Promise.resolve({ snapshot: newStart, source: "v2" }),
+        save: newSave,
+        subscribe: () => () => {},
+      };
+
+      const { result, rerender } = renderHook(({ repo }) => useWorkspace(repo), {
+        initialProps: { repo: oldRepo },
+      });
+      await waitFor(() => expect(result.current.isHydrating).toBe(false));
+
+      act(() => {
+        result.current.dispatch(rename("a", "A old", 5));
+      });
+      await waitFor(() => expect(rejectOldSave).toBeDefined());
+
+      rerender({ repo: newRepo });
+      await waitFor(() => expect(result.current.isHydrating).toBe(false));
+      expect(result.current.state.snapshot).toBe(newStart);
+
+      await act(async () => {
+        rejectOldSave?.(new StorageError("UNSUPPORTED_SCHEMA", "stale schema error"));
+        await Promise.resolve();
+      });
+
+      expect(result.current.persistence).toBe("enabled");
+      expect(result.current.storageWarning).toBeNull();
+      act(() => {
+        result.current.dispatch(rename("x", "Updated fresh task", 11));
+      });
+      await waitFor(() => expect(newSave).toHaveBeenCalledTimes(1));
+    });
+
+    it("synchronously disables persistence on UNSUPPORTED_SCHEMA so following remote events mirror without saving", async () => {
+      let rejectSave: ((reason: unknown) => void) | undefined;
+      const { result, dispatch, rawEmit, save } = await setup(
+        () =>
+          new Promise<SaveResult>((_resolve, reject) => {
+            rejectSave = reject;
+          }),
+      );
+
+      dispatch(rename("a", "A local", 5));
+      await waitFor(() => expect(rejectSave).toBeDefined());
+
+      const remote = workspace([task("n", { title: "Newer schema fallback" })], 20);
+      await act(async () => {
+        rejectSave?.(new StorageError("UNSUPPORTED_SCHEMA", "newer"));
+        await Promise.resolve();
+        rawEmit(remote, start);
+      });
+
+      expect(result.current.persistence).toBe("disabled");
+      expect(result.current.state.snapshot).toBe(remote);
+      expect(result.current.storageWarning).toContain("newer version of the app");
+      expect(save).toHaveBeenCalledTimes(1);
     });
   });
 });

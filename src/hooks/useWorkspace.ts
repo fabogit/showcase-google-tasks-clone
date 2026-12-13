@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import { createEmptyWorkspace } from "../domain/schema";
 import type { WorkspaceSnapshotV2, WorkspaceState } from "../domain/types";
 import {
@@ -106,6 +114,274 @@ function formatStorageSaveError(error: unknown): string {
   return "Failed to save workspace changes to local storage.";
 }
 
+interface FailedSaveKey {
+  readonly snapshot: WorkspaceSnapshotV2;
+  readonly persistedSnapshot: WorkspaceSnapshotV2 | null;
+}
+
+interface WorkspaceSyncState {
+  readonly workspace: WorkspaceState;
+  /** Last snapshot known to be in the store (loaded, saved, or received remotely). `null` before first load. */
+  readonly persistedSnapshot: WorkspaceSnapshotV2 | null;
+  readonly persistence: PersistenceStatus;
+  /** Tasks (id -> title) removed by the most recent remote merge or adoption. */
+  readonly remotelyDeletedTasks: ReadonlyMap<string, string>;
+  readonly saveWarning: string | null;
+  readonly mergeNotices: readonly string[];
+  /** Prevents infinite retry of the same `(snapshot, persistedSnapshot)` pair after a save failure. */
+  readonly failedSave: FailedSaveKey | null;
+  /** Incremented whenever a save settles so the save effect re-evaluates pending local edits. */
+  readonly saveTick: number;
+}
+
+type WorkspaceSyncAction =
+  | WorkspaceAction
+  | {
+      readonly type: "SYNC_LOAD_SUCCEEDED";
+      readonly snapshot: WorkspaceSnapshotV2;
+      readonly persistence: PersistenceStatus;
+      readonly warning: string | null;
+    }
+  | {
+      readonly type: "SYNC_LOAD_FAILED";
+      readonly warning: string;
+    }
+  | {
+      readonly type: "SYNC_MERGE_REMOTE";
+      readonly remote: WorkspaceSnapshotV2;
+      readonly base: WorkspaceSnapshotV2;
+    }
+  | {
+      readonly type: "SYNC_REBASE_SAVED";
+      readonly sent: WorkspaceSnapshotV2;
+      readonly saved: WorkspaceSnapshotV2;
+      readonly notices: readonly MergeNotice[];
+    }
+  | {
+      readonly type: "SYNC_SAVE_FAILED";
+      readonly sent: WorkspaceSnapshotV2;
+      readonly warning: string;
+      readonly disablePersistence: boolean;
+    }
+  | { readonly type: "SYNC_DISMISS_WARNINGS" };
+
+interface PersistSession {
+  cancelled: boolean;
+  isSaving: boolean;
+}
+
+const EMPTY_DELETED_TASKS: ReadonlyMap<string, string> = new Map();
+
+function createInitialWorkspaceSyncState(): WorkspaceSyncState {
+  return {
+    workspace: createInitialWorkspaceState(createEmptyWorkspace()),
+    persistedSnapshot: null,
+    persistence: "enabled",
+    remotelyDeletedTasks: EMPTY_DELETED_TASKS,
+    saveWarning: null,
+    mergeNotices: [],
+    failedSave: null,
+    saveTick: 0,
+  };
+}
+
+function diffRemovedTasks(
+  from: WorkspaceSnapshotV2,
+  next: WorkspaceSnapshotV2,
+): ReadonlyMap<string, string> {
+  const nextIds = new Set(next.tasks.map((task) => task.id));
+  const removed = new Map<string, string>();
+  for (const task of from.tasks) {
+    if (!nextIds.has(task.id)) {
+      removed.set(task.id, task.title);
+    }
+  }
+  return removed.size > 0 ? removed : EMPTY_DELETED_TASKS;
+}
+
+function appendMergeNotices(
+  existing: readonly string[],
+  notices: readonly MergeNotice[],
+): readonly string[] {
+  return notices.length > 0 ? [...existing, ...notices.map(formatMergeNotice)] : existing;
+}
+
+/**
+ * Pure reducer coordinating local workspace actions with cross-tab merges and
+ * asynchronous save rebases so merges always run against the latest queued state.
+ */
+function workspaceSyncReducer(
+  state: WorkspaceSyncState,
+  action: WorkspaceSyncAction,
+): WorkspaceSyncState {
+  switch (action.type) {
+    case "SYNC_LOAD_SUCCEEDED":
+      return {
+        ...state,
+        workspace: createInitialWorkspaceState(action.snapshot),
+        persistedSnapshot: action.snapshot,
+        persistence: action.persistence,
+        remotelyDeletedTasks: EMPTY_DELETED_TASKS,
+        saveWarning: action.warning,
+        mergeNotices: [],
+        failedSave: null,
+      };
+
+    case "SYNC_LOAD_FAILED":
+      return {
+        ...state,
+        persistence: "disabled",
+        saveWarning: action.warning,
+        failedSave: null,
+      };
+
+    case "SYNC_MERGE_REMOTE": {
+      const local = state.workspace.snapshot;
+      if (state.persistence === "disabled") {
+        // A session that must not write does not merge either: it only mirrors the store.
+        return {
+          ...state,
+          workspace: createInitialWorkspaceState(action.remote),
+          persistedSnapshot: action.remote,
+          remotelyDeletedTasks: diffRemovedTasks(local, action.remote),
+          failedSave: null,
+        };
+      }
+
+      try {
+        const merged = mergeWorkspaces(action.base, local, action.remote);
+        if (merged.snapshot === local) {
+          // The shown state already absorbs the remote change (e.g. a deletion wins over its
+          // edit), so the screen does not change. The store and the undo step still do:
+          // - the store now holds `remote`, which is what this tab last read, so the shown state
+          //   is no longer the persisted one and must be written, or the tabs would stay apart;
+          // - the single undo step restores a snapshot that does not descend from `remote`:
+          //   saving it would take the repository's fast path (nothing changed in the store since
+          //   it was read) and overwrite the remote change without merging. Clearing it is the
+          //   same rule as for any remote change that alters the shown state.
+          // `persistedSnapshot` is null before the first load, when there is nothing to do yet.
+          if (
+            state.persistedSnapshot !== null &&
+            !areWorkspacesEquivalent(action.remote, action.base)
+          ) {
+            return {
+              ...state,
+              workspace:
+                state.workspace.undoEntry === null
+                  ? state.workspace
+                  : createInitialWorkspaceState(local),
+              persistedSnapshot: action.remote,
+              remotelyDeletedTasks: EMPTY_DELETED_TASKS,
+              mergeNotices: appendMergeNotices(state.mergeNotices, merged.notices),
+              failedSave: null,
+              saveTick: state.saveTick + 1,
+            };
+          }
+          return state;
+        }
+
+        // `merged.snapshot === action.remote` is the common case (nothing unsaved here): adopt it,
+        // write nothing (`snapshot === persistedSnapshot`). Otherwise it holds changes the store
+        // lacks, and the save effect writes it.
+        return {
+          ...state,
+          workspace: createInitialWorkspaceState(merged.snapshot),
+          persistedSnapshot: action.remote,
+          remotelyDeletedTasks: diffRemovedTasks(local, merged.snapshot),
+          mergeNotices: appendMergeNotices(state.mergeNotices, merged.notices),
+          failedSave: null,
+        };
+      } catch {
+        return {
+          ...state,
+          workspace: createInitialWorkspaceState(action.remote),
+          persistedSnapshot: action.remote,
+          remotelyDeletedTasks: diffRemovedTasks(local, action.remote),
+          saveWarning: MERGE_FALLBACK_WARNING,
+          failedSave: null,
+        };
+      }
+    }
+
+    case "SYNC_REBASE_SAVED": {
+      if (action.saved === action.sent) {
+        return {
+          ...state,
+          persistedSnapshot: action.saved,
+          failedSave: null,
+          saveTick: state.saveTick + 1,
+        };
+      }
+
+      const current = state.workspace.snapshot;
+      if (current === action.sent) {
+        return {
+          ...state,
+          workspace: createInitialWorkspaceState(action.saved),
+          persistedSnapshot: action.saved,
+          remotelyDeletedTasks: diffRemovedTasks(action.sent, action.saved),
+          mergeNotices: appendMergeNotices(state.mergeNotices, action.notices),
+          failedSave: null,
+          saveTick: state.saveTick + 1,
+        };
+      }
+
+      // Another tab's changes were merged in while this tab changed concurrently: replay the
+      // later local edits on top of the saved snapshot inside the reducer.
+      try {
+        const rebased = mergeWorkspaces(action.sent, current, action.saved);
+        return {
+          ...state,
+          workspace: createInitialWorkspaceState(rebased.snapshot),
+          persistedSnapshot: action.saved,
+          remotelyDeletedTasks: diffRemovedTasks(current, rebased.snapshot),
+          mergeNotices: appendMergeNotices(state.mergeNotices, [
+            ...action.notices,
+            ...rebased.notices,
+          ]),
+          failedSave: null,
+          saveTick: state.saveTick + 1,
+        };
+      } catch {
+        return {
+          ...state,
+          workspace: createInitialWorkspaceState(action.saved),
+          persistedSnapshot: action.saved,
+          remotelyDeletedTasks: diffRemovedTasks(current, action.saved),
+          mergeNotices: appendMergeNotices(state.mergeNotices, action.notices),
+          saveWarning: MERGE_FALLBACK_WARNING,
+          failedSave: null,
+          saveTick: state.saveTick + 1,
+        };
+      }
+    }
+
+    case "SYNC_SAVE_FAILED":
+      return {
+        ...state,
+        persistence: action.disablePersistence ? "disabled" : state.persistence,
+        saveWarning: action.warning,
+        failedSave: {
+          snapshot: action.sent,
+          persistedSnapshot: state.persistedSnapshot,
+        },
+        saveTick: state.saveTick + 1,
+      };
+
+    case "SYNC_DISMISS_WARNINGS":
+      return {
+        ...state,
+        saveWarning: null,
+        mergeNotices: [],
+      };
+
+    default: {
+      const nextWorkspace = workspaceReducer(state.workspace, action);
+      return nextWorkspace === state.workspace ? state : { ...state, workspace: nextWorkspace };
+    }
+  }
+}
+
 /**
  * Coordinates the pure workspace reducer with an asynchronous `TaskRepository`.
  * Hydrates initial data, subscribes to cross-tab updates, and persists local changes.
@@ -116,63 +392,61 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     [repository],
   );
 
-  const [state, dispatch] = useReducer(workspaceReducer, undefined, () =>
-    createInitialWorkspaceState(createEmptyWorkspace()),
+  const [syncState, dispatchSync] = useReducer(
+    workspaceSyncReducer,
+    undefined,
+    createInitialWorkspaceSyncState,
   );
   const [hydratedRepository, setHydratedRepository] = useState<TaskRepository | null>(null);
-  const [saveWarning, setSaveWarning] = useState<string | null>(null);
-  const [persistence, setPersistence] = useState<PersistenceStatus>("enabled");
   // Drafts discarded by remote deletions. Kept apart from `saveWarning` so that a save
   // error or a "persistence disabled" notice never replaces them (and vice versa): the
   // banner shows both until dismissed. Memory only, never persisted.
   const [discardedDrafts, setDiscardedDrafts] = useState<readonly DiscardedDraft[]>([]);
 
-  // Notices of merges with other tabs (e.g. tasks moved out of a list deleted elsewhere): a
-  // third source for the banner, separate from the other two for the same reason.
-  const [mergeNotices, setMergeNotices] = useState<readonly string[]>([]);
-
   const isHydrating = hydratedRepository !== activeRepository;
-  // The snapshot this tab is showing, readable from callbacks that outlive a render.
-  const localSnapshotRef = useRef<WorkspaceSnapshotV2>(state.snapshot);
-  const persistenceRef = useRef<PersistenceStatus>(persistence);
-  // The last snapshot known to be in the store (loaded, saved, or adopted from another tab):
-  // nothing to write while the shown snapshot is that one, which also keeps a snapshot just
-  // adopted from storage from being written straight back.
-  const lastPersistedRef = useRef<WorkspaceSnapshotV2 | null>(null);
+  const persistenceRef = useRef<PersistenceStatus>(syncState.persistence);
   // Saves run one at a time: a second save started while one is pending would not know what the
   // first one merged in and could write the other tab's changes away.
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
-  // Tasks (id -> title) that a remote change removed from this tab: the last HYDRATE's local
-  // snapshot minus its result. Local deletions never enter it, so it does not depend on the
-  // order React runs effects in.
-  const remotelyDeletedTasksRef = useRef<ReadonlyMap<string, string>>(new Map());
-
-  /**
-   * Makes `next` the shown snapshot. `from` is what the tab showed until now: its tasks that are
-   * missing from `next` were deleted by another tab. HYDRATE also clears undo, as intended: a
-   * merge that changed the shown state invalidates the single undo step.
-   */
-  const adoptSnapshot = useCallback(
-    (
-      from: WorkspaceSnapshotV2,
-      next: WorkspaceSnapshotV2,
-      options: { readonly persisted: boolean; readonly notices: readonly MergeNotice[] },
-    ) => {
-      const nextIds = new Set(next.tasks.map((task) => task.id));
-      remotelyDeletedTasksRef.current = new Map(
-        from.tasks.filter((task) => !nextIds.has(task.id)).map((task) => [task.id, task.title]),
-      );
-      localSnapshotRef.current = next;
-      if (options.persisted) {
-        lastPersistedRef.current = next;
-      }
-      if (options.notices.length > 0) {
-        setMergeNotices((previous) => [...previous, ...options.notices.map(formatMergeNotice)]);
-      }
-      dispatch({ type: "HYDRATE", snapshot: next });
-    },
-    [],
+  const activeSessionRef = useRef<PersistSession | null>(null);
+  const remotelyDeletedTasksRef = useRef<ReadonlyMap<string, string>>(
+    syncState.remotelyDeletedTasks,
   );
+  // Latest committed snapshot/persistence read by `persistLatest` when its queued microtask begins,
+  // so a synchronous follow-up (e.g. a remote event in the same turn) is coalesced into one save.
+  // Never used for merging: all merges and rebases run inside `workspaceSyncReducer`.
+  const latestPersistTargetRef = useRef({
+    snapshot: syncState.workspace.snapshot,
+    persistedSnapshot: syncState.persistedSnapshot,
+    persistence: syncState.persistence,
+    failedSave: syncState.failedSave,
+  });
+
+  useLayoutEffect(() => {
+    persistenceRef.current = syncState.persistence;
+    remotelyDeletedTasksRef.current = syncState.remotelyDeletedTasks;
+    latestPersistTargetRef.current = {
+      snapshot: syncState.workspace.snapshot,
+      persistedSnapshot: syncState.persistedSnapshot,
+      persistence: syncState.persistence,
+      failedSave: syncState.failedSave,
+    };
+  }, [
+    syncState.failedSave,
+    syncState.persistedSnapshot,
+    syncState.persistence,
+    syncState.remotelyDeletedTasks,
+    syncState.workspace.snapshot,
+  ]);
+
+  useEffect(() => {
+    const session: PersistSession = { cancelled: false, isSaving: false };
+    activeSessionRef.current = session;
+    saveQueueRef.current = Promise.resolve();
+    return () => {
+      session.cancelled = true;
+    };
+  }, [activeRepository]);
 
   useEffect(() => {
     let cancelled = false;
@@ -185,11 +459,14 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
           if (cancelled) {
             return;
           }
-          localSnapshotRef.current = result.snapshot;
-          lastPersistedRef.current = result.snapshot;
-          dispatch({ type: "HYDRATE", snapshot: result.snapshot });
-          setSaveWarning(result.warning ?? null);
-          setPersistence(result.persistence ?? "enabled");
+          const nextPersistence = result.persistence ?? "enabled";
+          persistenceRef.current = nextPersistence;
+          dispatchSync({
+            type: "SYNC_LOAD_SUCCEEDED",
+            snapshot: result.snapshot,
+            persistence: nextPersistence,
+            warning: result.warning ?? null,
+          });
           setHydratedRepository(activeRepository);
         })
         .catch(() => {
@@ -205,8 +482,11 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
           }
           // Saving the random initial workspace now would overwrite data we
           // merely failed to read: run session-only instead.
-          setSaveWarning(LOAD_FAILED_WARNING);
-          setPersistence("disabled");
+          persistenceRef.current = "disabled";
+          dispatchSync({
+            type: "SYNC_LOAD_FAILED",
+            warning: LOAD_FAILED_WARNING,
+          });
           setHydratedRepository(activeRepository);
         });
     };
@@ -219,104 +499,90 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     };
   }, [activeRepository]);
 
-  useEffect(() => {
-    localSnapshotRef.current = state.snapshot;
-  }, [state.snapshot]);
-
-  useEffect(() => {
-    persistenceRef.current = persistence;
-  }, [persistence]);
-
-  const persistLatest = useCallback(async () => {
-    const sent = localSnapshotRef.current;
-    if (sent === lastPersistedRef.current || persistenceRef.current === "disabled") {
-      return;
-    }
-
-    try {
-      const result = await activeRepository.save(sent);
-      lastPersistedRef.current = result.snapshot;
-      if (result.snapshot === sent) {
+  const persistLatest = useCallback(
+    async (session: PersistSession) => {
+      const target = latestPersistTargetRef.current;
+      const sent = target.snapshot;
+      if (
+        session.cancelled ||
+        persistenceRef.current === "disabled" ||
+        target.persistence === "disabled" ||
+        sent === target.persistedSnapshot ||
+        (target.failedSave !== null &&
+          target.failedSave.snapshot === sent &&
+          target.failedSave.persistedSnapshot === target.persistedSnapshot)
+      ) {
+        session.isSaving = false;
         return;
       }
 
-      // Another tab's changes were merged in: show them. If this tab changed meanwhile (the
-      // repository is asynchronous), replay those changes on top instead of dropping them.
-      const current = localSnapshotRef.current;
-      if (current === sent) {
-        adoptSnapshot(sent, result.snapshot, { persisted: true, notices: result.notices });
-        return;
+      try {
+        const result = await activeRepository.save(sent);
+        if (session.cancelled) {
+          return;
+        }
+        session.isSaving = false;
+        dispatchSync({
+          type: "SYNC_REBASE_SAVED",
+          sent,
+          saved: result.snapshot,
+          notices: result.notices,
+        });
+      } catch (error) {
+        if (session.cancelled) {
+          return;
+        }
+        session.isSaving = false;
+        const disablePersistence =
+          error instanceof StorageError && error.code === "UNSUPPORTED_SCHEMA";
+        if (disablePersistence) {
+          persistenceRef.current = "disabled";
+        }
+        dispatchSync({
+          type: "SYNC_SAVE_FAILED",
+          sent,
+          warning: formatStorageSaveError(error),
+          disablePersistence,
+        });
       }
-      const rebased = mergeWorkspaces(sent, current, result.snapshot);
-      adoptSnapshot(current, rebased.snapshot, {
-        persisted: rebased.snapshot === result.snapshot,
-        notices: [...result.notices, ...rebased.notices],
-      });
-    } catch (error) {
-      if (error instanceof StorageError && error.code === "UNSUPPORTED_SCHEMA") {
-        setPersistence("disabled");
-      }
-      setSaveWarning(formatStorageSaveError(error));
-    }
-  }, [activeRepository, adoptSnapshot]);
+    },
+    [activeRepository],
+  );
 
-  const schedulePersist = useCallback(() => {
-    saveQueueRef.current = saveQueueRef.current.then(persistLatest);
-  }, [persistLatest]);
+  const { snapshot } = syncState.workspace;
+  const { persistedSnapshot, persistence, failedSave, saveTick } = syncState;
 
   useEffect(() => {
     if (isHydrating || persistence === "disabled") {
       return;
     }
-    schedulePersist();
-  }, [isHydrating, persistence, schedulePersist, state.snapshot]);
+    if (snapshot === persistedSnapshot) {
+      return;
+    }
+    if (
+      failedSave !== null &&
+      failedSave.snapshot === snapshot &&
+      failedSave.persistedSnapshot === persistedSnapshot
+    ) {
+      return;
+    }
+    const session = activeSessionRef.current;
+    if (!session || session.cancelled || session.isSaving) {
+      return;
+    }
+    session.isSaving = true;
+    saveQueueRef.current = saveQueueRef.current.then(() => persistLatest(session));
+  }, [failedSave, isHydrating, persistedSnapshot, persistence, persistLatest, saveTick, snapshot]);
 
   useEffect(() => {
     return activeRepository.subscribe((remote, base) => {
-      const local = localSnapshotRef.current;
-
-      if (persistenceRef.current === "disabled") {
-        // A session that must not write does not merge either: it only mirrors the store.
-        adoptSnapshot(local, remote, { persisted: true, notices: [] });
-        return;
-      }
-
-      try {
-        const merged = mergeWorkspaces(base, local, remote);
-        if (merged.snapshot === local) {
-          // The shown state already absorbs the remote change (e.g. a deletion wins over its
-          // edit), so the screen does not change. The store and the undo step still do:
-          // - the store now holds `remote`, which is what this tab last read, so the shown state
-          //   is no longer the persisted one and must be written, or the tabs would stay apart;
-          // - the single undo step restores a snapshot that does not descend from `remote`:
-          //   saving it would take the repository's fast path (nothing changed in the store since
-          //   it was read) and overwrite the remote change without merging. Clearing it is the
-          //   same rule as for any remote change that alters the shown state.
-          // `lastPersistedRef` is null before the first load, when there is nothing to do yet.
-          if (lastPersistedRef.current !== null && !areWorkspacesEquivalent(remote, base)) {
-            lastPersistedRef.current = remote;
-            dispatch({ type: "HYDRATE", snapshot: local });
-            schedulePersist();
-          }
-          return;
-        }
-        // `merged === remote` is the common case (nothing unsaved here): adopt it, write nothing.
-        // Otherwise it holds changes the store lacks, and the save effect writes it.
-        adoptSnapshot(local, merged.snapshot, {
-          persisted: merged.snapshot === remote,
-          notices: merged.notices,
-        });
-      } catch {
-        setSaveWarning(MERGE_FALLBACK_WARNING);
-        adoptSnapshot(local, remote, { persisted: true, notices: [] });
-      }
+      dispatchSync({ type: "SYNC_MERGE_REMOTE", remote, base });
     });
-  }, [activeRepository, adoptSnapshot, schedulePersist]);
+  }, [activeRepository]);
 
   const dismissStorageWarning = useCallback(() => {
-    setSaveWarning(null);
+    dispatchSync({ type: "SYNC_DISMISS_WARNINGS" });
     setDiscardedDrafts([]);
-    setMergeNotices([]);
   }, []);
 
   const rejectEditOfRemotelyDeletedTask = useCallback(
@@ -337,6 +603,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     [],
   );
 
+  const { saveWarning, mergeNotices } = syncState;
   const storageWarning = useMemo(() => {
     const messages = [
       saveWarning,
@@ -350,8 +617,10 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     return texts.length > 0 ? texts.join("\n\n---\n\n") : null;
   }, [discardedDrafts]);
 
+  const dispatch: React.Dispatch<WorkspaceAction> = dispatchSync;
+
   return {
-    state,
+    state: syncState.workspace,
     dispatch,
     isHydrating,
     storageWarning,
