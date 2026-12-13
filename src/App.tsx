@@ -163,10 +163,16 @@ function App({ repository }: AppProps): ReactElement {
     setExpandedTaskId((prev) => (prev === taskId ? null : taskId));
   };
 
+  const expandedTaskParentId = useMemo(
+    () =>
+      expandedTaskId === null
+        ? null
+        : (tasks.find((task) => task.id === expandedTaskId)?.parentId ?? null),
+    [expandedTaskId, tasks],
+  );
+
   const isExpandedTaskOrSubtaskOf = (parentOrSelfId: string): boolean =>
-    expandedTaskId === parentOrSelfId ||
-    (expandedTaskId !== null &&
-      tasks.some((task) => task.id === expandedTaskId && task.parentId === parentOrSelfId));
+    expandedTaskId === parentOrSelfId || expandedTaskParentId === parentOrSelfId;
 
   const handleToggleComplete = (taskId: string) => {
     flushActiveEditorDraft();
@@ -205,7 +211,7 @@ function App({ repository }: AppProps): ReactElement {
 
   const handleMoveTaskToList = (taskId: string, targetListId: string) => {
     flushActiveEditorDraft();
-    if (expandedTaskId === taskId) {
+    if (isExpandedTaskOrSubtaskOf(taskId)) {
       setExpandedTaskId(null);
     }
     dispatch({
@@ -231,6 +237,7 @@ function App({ repository }: AppProps): ReactElement {
   };
 
   const handleClearCompleted = () => {
+    flushActiveEditorDraft();
     dispatch({
       type: "CLEAR_COMPLETED_TASKS",
       listId: activeList.id,
@@ -281,6 +288,7 @@ function App({ repository }: AppProps): ReactElement {
   };
 
   const handleReorderTasks = (parentId: string | null, orderedTaskIds: readonly string[]) => {
+    flushActiveEditorDraft();
     dispatch({
       type: "REORDER_TASKS",
       listId: activeList.id,
