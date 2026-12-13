@@ -1,6 +1,6 @@
 import type { ReactElement } from "react";
 import type { TaskEntity, TaskListEntity } from "../domain/types";
-import TaskItem, { type TaskUpdatePatch } from "./TaskItem";
+import TaskItem, { type RegisterDraftFlusher, type TaskUpdatePatch } from "./TaskItem";
 
 interface TaskListProps {
   readonly tasks: readonly TaskEntity[];
@@ -13,6 +13,7 @@ interface TaskListProps {
   readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch) => void;
   readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
   readonly onDeleteTask: (taskId: string) => void;
+  readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
 }
 
 export default function TaskList({
@@ -26,6 +27,7 @@ export default function TaskList({
   onUpdateTask,
   onMoveTaskToList,
   onDeleteTask,
+  onRegisterDraftFlusher,
 }: TaskListProps): ReactElement {
   return (
     <ul className="task-list">
@@ -43,6 +45,7 @@ export default function TaskList({
           onUpdateTask={onUpdateTask}
           onMoveTaskToList={onMoveTaskToList}
           onDeleteTask={onDeleteTask}
+          onRegisterDraftFlusher={onRegisterDraftFlusher}
         />
       ))}
     </ul>

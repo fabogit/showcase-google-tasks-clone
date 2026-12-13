@@ -27,7 +27,7 @@ import {
 import type { TaskTreeItem } from "../domain/selectors";
 import { MAX_TASK_TITLE_LENGTH, type TaskEntity, type TaskListEntity } from "../domain/types";
 import { GripVerticalIcon } from "./Icons";
-import TaskItem, { type TaskUpdatePatch } from "./TaskItem";
+import TaskItem, { type RegisterDraftFlusher, type TaskUpdatePatch } from "./TaskItem";
 
 interface TaskTreeListProps {
   readonly items: readonly TaskTreeItem[];
@@ -43,6 +43,7 @@ interface TaskTreeListProps {
   readonly onIndentTask: (taskId: string, targetParentId: string) => void;
   readonly onOutdentTask: (taskId: string) => void;
   readonly onReorderTasks: (parentId: string | null, orderedTaskIds: readonly string[]) => void;
+  readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
 }
 
 interface AddSubtaskFormProps {
@@ -114,6 +115,7 @@ interface SortableSubtaskItemProps {
   readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
   readonly onDeleteTask: (taskId: string) => void;
   readonly onOutdentTask: (taskId: string) => void;
+  readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
 }
 
 function SortableSubtaskItem({
@@ -127,6 +129,7 @@ function SortableSubtaskItem({
   onMoveTaskToList,
   onDeleteTask,
   onOutdentTask,
+  onRegisterDraftFlusher,
 }: SortableSubtaskItemProps): ReactElement {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: subtask.id,
@@ -169,6 +172,7 @@ function SortableSubtaskItem({
         onUpdateTask={onUpdateTask}
         onMoveTaskToList={onMoveTaskToList}
         onDeleteTask={onDeleteTask}
+        onRegisterDraftFlusher={onRegisterDraftFlusher}
       />
     </li>
   );
@@ -192,6 +196,7 @@ interface SortableRootGroupProps {
   readonly onIndentTask: (taskId: string, targetParentId: string) => void;
   readonly onOutdentTask: (taskId: string) => void;
   readonly onReorderTasks: (parentId: string | null, orderedTaskIds: readonly string[]) => void;
+  readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
 }
 
 function SortableRootGroup({
@@ -212,6 +217,7 @@ function SortableRootGroup({
   onIndentTask,
   onOutdentTask,
   onReorderTasks,
+  onRegisterDraftFlusher,
 }: SortableRootGroupProps): ReactElement {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: item.task.id,
@@ -286,6 +292,7 @@ function SortableRootGroup({
         onUpdateTask={onUpdateTask}
         onMoveTaskToList={onMoveTaskToList}
         onDeleteTask={onDeleteTask}
+        onRegisterDraftFlusher={onRegisterDraftFlusher}
       />
 
       {isAddingSubtask ? (
@@ -320,6 +327,7 @@ function SortableRootGroup({
                   onMoveTaskToList={onMoveTaskToList}
                   onDeleteTask={onDeleteTask}
                   onOutdentTask={onOutdentTask}
+                  onRegisterDraftFlusher={onRegisterDraftFlusher}
                 />
               ))}
             </ul>
@@ -344,6 +352,7 @@ export function TaskTreeList({
   onIndentTask,
   onOutdentTask,
   onReorderTasks,
+  onRegisterDraftFlusher,
 }: TaskTreeListProps): ReactElement {
   const [addingSubtaskParentId, setAddingSubtaskParentId] = useState<string | null>(null);
 
@@ -403,6 +412,7 @@ export function TaskTreeList({
               onIndentTask={onIndentTask}
               onOutdentTask={onOutdentTask}
               onReorderTasks={onReorderTasks}
+              onRegisterDraftFlusher={onRegisterDraftFlusher}
             />
           ))}
         </ul>

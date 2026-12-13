@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
 import App from "./App";
@@ -246,6 +246,97 @@ describe("App Google Tasks core workflows", () => {
       await user.keyboard("{Escape}");
 
       expect(screen.getByText("Buy milk")).toBeInTheDocument();
+    });
+
+    it("preserves Undo and restores edited text when completing an unblurred draft", async () => {
+      const user = await renderWithTasks("Buy milk");
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+
+      fireEvent.change(screen.getByLabelText('Edit title for "Buy milk"'), {
+        target: { value: "Buy oat milk" },
+      });
+      fireEvent.change(screen.getByLabelText("Task notes"), {
+        target: { value: "Unsweetened" },
+      });
+
+      fireEvent.click(screen.getByRole("checkbox", { name: 'Mark task "Buy milk" as complete' }));
+
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Task completed");
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
+      expect(screen.getByText("Unsweetened")).toBeInTheDocument();
+    });
+
+    it("preserves Undo when completing a parent cascades over a subtask with an unblurred draft", async () => {
+      const user = await renderWithTasks("Parent");
+      await user.click(screen.getByRole("button", { name: 'Add subtask to "Parent"' }));
+      await user.type(screen.getByLabelText("New subtask text"), "Sub step{Enter}");
+      await user.click(screen.getByRole("button", { name: 'Edit task "Sub step"' }));
+
+      fireEvent.change(screen.getByLabelText('Edit title for "Sub step"'), {
+        target: { value: "Sub step edited" },
+      });
+      fireEvent.change(screen.getByLabelText("Task notes"), {
+        target: { value: "Detail" },
+      });
+
+      fireEvent.click(screen.getByRole("checkbox", { name: 'Mark task "Parent" as complete' }));
+
+      expect(screen.queryByText("Parent")).not.toBeInTheDocument();
+      expect(screen.queryByText("Sub step edited")).not.toBeInTheDocument();
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Task completed");
+
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Parent")).toBeInTheDocument();
+      expect(screen.getByText("Sub step edited")).toBeInTheDocument();
+      expect(screen.getByText("Detail")).toBeInTheDocument();
+    });
+
+    it("preserves Undo and restores edited text when moving an unblurred draft to another list", async () => {
+      const user = await renderWithTasks();
+      await user.click(screen.getByRole("button", { name: "Create new list" }));
+      await user.type(screen.getByLabelText("New list name"), "Work{Enter}");
+      await user.type(screen.getByLabelText("New task text"), "Buy milk");
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+
+      fireEvent.change(screen.getByLabelText('Edit title for "Buy milk"'), {
+        target: { value: "Buy oat milk" },
+      });
+      fireEvent.change(screen.getByLabelText("Task notes"), {
+        target: { value: "Unsweetened" },
+      });
+
+      const moveSelect = screen.getByLabelText("Move to list");
+      const myTasksOption = within(moveSelect).getByRole("option", {
+        name: "My Tasks",
+      }) as HTMLOptionElement;
+      fireEvent.change(moveSelect, { target: { value: myTasksOption.value } });
+
+      expect(screen.queryByText("Buy oat milk")).not.toBeInTheDocument();
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent('Moved to "My Tasks"');
+
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
+      expect(screen.getByText("Unsweetened")).toBeInTheDocument();
+    });
+
+    it("preserves Undo and restores edited text when indenting an unblurred draft", async () => {
+      const user = await renderWithTasks("Parent", "Child");
+      await user.click(screen.getByRole("button", { name: 'Edit task "Parent"' }));
+
+      fireEvent.change(screen.getByLabelText('Edit title for "Parent"'), {
+        target: { value: "Parent edited" },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: 'Make "Parent" a subtask' }));
+
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent('Made subtask of "Child"');
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Parent edited")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: 'Make "Parent edited" a subtask' }),
+      ).toBeInTheDocument();
     });
   });
 
