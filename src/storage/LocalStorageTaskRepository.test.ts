@@ -855,4 +855,66 @@ describe("LocalStorageTaskRepository read-merge-write", () => {
     // touched: merging with it yields the remote data alone, with no duplicate default list.
     expect(secondTab.listener.mock.calls[0]?.[1]).toBe(secondLoad.snapshot);
   });
+
+  it("sets merged=true only when save() merges against a genuinely changed store", async () => {
+    const { shared, first } = await openTabs();
+
+    // Fast path: unchanged store omits `merged`.
+    const fastNext = edited(initial, "a", { title: "A1", updatedAt: 5 });
+    const fastResult = await first.repository.save(fastNext);
+    expect(fastResult.merged).toBeUndefined();
+
+    // Equivalent stored JSON (formatting/key-order difference only) omits `merged`.
+    shared.seed(KEY, JSON.stringify({ ...fastNext }, null, 2));
+    const equivNext = edited(fastNext, "b", { title: "B1", updatedAt: 6 });
+    const equivResult = await first.repository.save(equivNext);
+    expect(equivResult.merged).toBeUndefined();
+
+    // Real concurrent change: first tab starred "a", while second tab deleted "a" and normalized
+    // "b"'s position to 0. Deletion wins, so second tab's snapshot reference is returned with `merged: true`.
+    const absorbedTabs = await openTabs();
+    await absorbedTabs.first.repository.save(
+      edited(initial, "a", { isStarred: true, updatedAt: 5 }),
+    );
+    const secondDelete: WorkspaceSnapshotV2 = {
+      ...initial,
+      updatedAt: 10,
+      tasks: [{ ...initial.tasks[1], position: 0 }],
+    };
+    const absorbedResult = await absorbedTabs.second.repository.save(secondDelete);
+    expect(absorbedResult.snapshot).toBe(secondDelete);
+    expect(absorbedResult.merged).toBe(true);
+  });
+
+  it("sets merged=true and emits list-kept when concurrent deletes remove the last two lists", async () => {
+    const twoLists: WorkspaceSnapshotV2 = {
+      ...initial,
+      lists: [
+        initial.lists[0],
+        { id: "l2", title: "Work", sortMode: "manual", createdAt: 2, updatedAt: 2 },
+      ],
+      tasks: [],
+    };
+    const { first, second } = await openTabs(twoLists);
+
+    // First tab deletes l1 (keeping l2).
+    await first.repository.save({
+      ...twoLists,
+      updatedAt: 5,
+      lists: [twoLists.lists[1]],
+    });
+
+    // Second tab deletes l2 (keeping l1). repair() preserves base.lists[0] (l1, "My Tasks"),
+    // so `result.snapshot === secondKeepL1Only` with `merged: true` and a `list-kept` notice.
+    const secondKeepL1Only: WorkspaceSnapshotV2 = {
+      ...twoLists,
+      updatedAt: 6,
+      lists: [twoLists.lists[0]],
+    };
+    const result = await second.repository.save(secondKeepL1Only);
+
+    expect(result.snapshot).toBe(secondKeepL1Only);
+    expect(result.merged).toBe(true);
+    expect(result.notices).toEqual([{ kind: "list-kept", listTitle: "My Tasks" }]);
+  });
 });
