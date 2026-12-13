@@ -128,6 +128,11 @@ interface WorkspaceSyncState {
   readonly remotelyDeletedTasks: ReadonlyMap<string, string>;
   readonly saveWarning: string | null;
   readonly mergeNotices: readonly string[];
+  /**
+   * Drafts discarded by remote deletions. Kept apart from `saveWarning` so that a save error or
+   * a "persistence disabled" notice never replaces them (and vice versa). Memory only.
+   */
+  readonly discardedDrafts: readonly DiscardedDraft[];
   /** Prevents infinite retry of the same `(snapshot, persistedSnapshot)` pair after a save failure. */
   readonly failedSave: FailedSaveKey | null;
   /** Incremented whenever a save settles so the save effect re-evaluates pending local edits. */
@@ -156,12 +161,18 @@ type WorkspaceSyncAction =
       readonly sent: WorkspaceSnapshotV2;
       readonly saved: WorkspaceSnapshotV2;
       readonly notices: readonly MergeNotice[];
+      readonly merged: boolean;
     }
   | {
       readonly type: "SYNC_SAVE_FAILED";
       readonly sent: WorkspaceSnapshotV2;
       readonly warning: string;
       readonly disablePersistence: boolean;
+    }
+  | {
+      readonly type: "SYNC_RECORD_DISCARDED_DRAFT";
+      readonly taskTitle: string;
+      readonly patch: DraftPatch;
     }
   | { readonly type: "SYNC_DISMISS_WARNINGS" };
 
@@ -171,6 +182,7 @@ interface PersistSession {
 }
 
 const EMPTY_DELETED_TASKS: ReadonlyMap<string, string> = new Map();
+const EMPTY_DISCARDED_DRAFTS: readonly DiscardedDraft[] = [];
 
 function createInitialWorkspaceSyncState(): WorkspaceSyncState {
   return {
@@ -180,8 +192,27 @@ function createInitialWorkspaceSyncState(): WorkspaceSyncState {
     remotelyDeletedTasks: EMPTY_DELETED_TASKS,
     saveWarning: null,
     mergeNotices: [],
+    discardedDrafts: EMPTY_DISCARDED_DRAFTS,
     failedSave: null,
     saveTick: 0,
+  };
+}
+
+function recordDiscardedDraft(
+  state: WorkspaceSyncState,
+  taskTitle: string,
+  patch: DraftPatch,
+): WorkspaceSyncState {
+  if (patch.title === undefined && patch.notes === undefined) {
+    return state;
+  }
+  const draft: DiscardedDraft = {
+    message: formatDiscardedDraftWarning(taskTitle, patch),
+    text: [patch.title, patch.notes].filter(Boolean).join("\n\n"),
+  };
+  return {
+    ...state,
+    discardedDrafts: [...state.discardedDrafts, draft],
   };
 }
 
@@ -224,6 +255,7 @@ function workspaceSyncReducer(
         remotelyDeletedTasks: EMPTY_DELETED_TASKS,
         saveWarning: action.warning,
         mergeNotices: [],
+        discardedDrafts: EMPTY_DISCARDED_DRAFTS,
         failedSave: null,
       };
 
@@ -231,7 +263,10 @@ function workspaceSyncReducer(
       return {
         ...state,
         persistence: "disabled",
+        remotelyDeletedTasks: EMPTY_DELETED_TASKS,
         saveWarning: action.warning,
+        mergeNotices: [],
+        discardedDrafts: EMPTY_DISCARDED_DRAFTS,
         failedSave: null,
       };
 
@@ -305,9 +340,15 @@ function workspaceSyncReducer(
 
     case "SYNC_REBASE_SAVED": {
       if (action.saved === action.sent) {
+        const shouldClearUndo =
+          (action.merged || action.notices.length > 0) && state.workspace.undoEntry !== null;
         return {
           ...state,
+          workspace: shouldClearUndo
+            ? createInitialWorkspaceState(state.workspace.snapshot)
+            : state.workspace,
           persistedSnapshot: action.saved,
+          mergeNotices: appendMergeNotices(state.mergeNotices, action.notices),
           failedSave: null,
           saveTick: state.saveTick + 1,
         };
@@ -368,12 +409,25 @@ function workspaceSyncReducer(
         saveTick: state.saveTick + 1,
       };
 
+    case "SYNC_RECORD_DISCARDED_DRAFT":
+      return recordDiscardedDraft(state, action.taskTitle, action.patch);
+
     case "SYNC_DISMISS_WARNINGS":
       return {
         ...state,
         saveWarning: null,
         mergeNotices: [],
+        discardedDrafts: EMPTY_DISCARDED_DRAFTS,
       };
+
+    case "UPDATE_TASK": {
+      const deletedTitle = state.remotelyDeletedTasks.get(action.taskId);
+      if (deletedTitle !== undefined) {
+        return recordDiscardedDraft(state, deletedTitle, action.patch);
+      }
+      const nextWorkspace = workspaceReducer(state.workspace, action);
+      return nextWorkspace === state.workspace ? state : { ...state, workspace: nextWorkspace };
+    }
 
     default: {
       const nextWorkspace = workspaceReducer(state.workspace, action);
@@ -398,10 +452,6 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     createInitialWorkspaceSyncState,
   );
   const [hydratedRepository, setHydratedRepository] = useState<TaskRepository | null>(null);
-  // Drafts discarded by remote deletions. Kept apart from `saveWarning` so that a save
-  // error or a "persistence disabled" notice never replaces them (and vice versa): the
-  // banner shows both until dismissed. Memory only, never persisted.
-  const [discardedDrafts, setDiscardedDrafts] = useState<readonly DiscardedDraft[]>([]);
 
   const isHydrating = hydratedRepository !== activeRepository;
   const persistenceRef = useRef<PersistenceStatus>(syncState.persistence);
@@ -527,6 +577,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
           sent,
           saved: result.snapshot,
           notices: result.notices,
+          merged: result.merged ?? false,
         });
       } catch (error) {
         if (session.cancelled) {
@@ -582,7 +633,6 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
 
   const dismissStorageWarning = useCallback(() => {
     dispatchSync({ type: "SYNC_DISMISS_WARNINGS" });
-    setDiscardedDrafts([]);
   }, []);
 
   const rejectEditOfRemotelyDeletedTask = useCallback(
@@ -592,11 +642,11 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
         return false;
       }
       if (patch.title !== undefined || patch.notes !== undefined) {
-        const draft: DiscardedDraft = {
-          message: formatDiscardedDraftWarning(taskTitle, patch),
-          text: [patch.title, patch.notes].filter(Boolean).join("\n\n"),
-        };
-        setDiscardedDrafts((previous) => [...previous, draft]);
+        dispatchSync({
+          type: "SYNC_RECORD_DISCARDED_DRAFT",
+          taskTitle,
+          patch,
+        });
       }
       return true;
     },
@@ -604,6 +654,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   );
 
   const { saveWarning, mergeNotices } = syncState;
+  const discardedDrafts = isHydrating ? EMPTY_DISCARDED_DRAFTS : syncState.discardedDrafts;
   const storageWarning = useMemo(() => {
     const messages = [
       saveWarning,

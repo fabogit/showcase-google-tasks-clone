@@ -45,6 +45,11 @@ export interface SaveResult {
    */
   readonly snapshot: WorkspaceSnapshotV2;
   readonly notices: readonly MergeNotice[];
+  /**
+   * `true` when `save()` merged against a stored snapshot that differed from `base`, even if the
+   * merged result kept the caller's snapshot reference (an absorbed remote change).
+   */
+  readonly merged?: boolean;
 }
 
 /**

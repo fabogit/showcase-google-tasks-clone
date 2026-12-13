@@ -472,15 +472,80 @@ describe("useWorkspace merging remote changes", () => {
       ]);
     });
 
+    it("clears undo and surfaces notices when save() returns the same snapshot with a merge notice (e.g. list-kept)", async () => {
+      const twoLists: WorkspaceSnapshotV2 = {
+        schemaVersion: 2,
+        updatedAt: 1,
+        lists: [
+          { id: LIST, title: "My Tasks", sortMode: "manual", createdAt: 1, updatedAt: 1 },
+          { id: "l2", title: "Work", sortMode: "manual", createdAt: 2, updatedAt: 2 },
+        ],
+        tasks: [],
+      };
+      const save = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<SaveResult>>((snapshot) =>
+        Promise.resolve({
+          snapshot,
+          notices: [{ kind: "list-kept", listTitle: "Work" }],
+          merged: true,
+        }),
+      );
+      const repository: TaskRepository = {
+        load: () => Promise.resolve({ snapshot: twoLists, source: "v2" }),
+        save,
+        subscribe: () => () => {},
+      };
+      const { result } = renderHook(() => useWorkspace(repository));
+      await waitFor(() => expect(result.current.isHydrating).toBe(false));
+
+      act(() => {
+        result.current.dispatch({
+          type: "DELETE_LIST",
+          listId: LIST,
+          now: 6,
+          undoId: "u-list",
+        });
+      });
+
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(result.current.storageWarning).toContain('"Work" was kept'));
+      expect(result.current.state.undoEntry).toBeNull();
+    });
+
+    it("clears undo when save() absorbed a concurrent change (saved === sent, merged: true, notices: [])", async () => {
+      const save = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<SaveResult>>((snapshot) =>
+        Promise.resolve({ snapshot, notices: [], merged: true }),
+      );
+      const { result, dispatch } = await setup(save);
+
+      dispatch({ type: "DELETE_TASK", taskId: "a", now: 7, undoId: "u1" });
+
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(result.current.state.undoEntry).toBeNull());
+    });
+
     it("does not duplicate merge notices under React StrictMode double reducer invocation", async () => {
       let emit: RemoteChangeListener | undefined;
-      const notices = [
+      const twoLists: WorkspaceSnapshotV2 = {
+        schemaVersion: 2,
+        updatedAt: 1,
+        lists: [
+          { id: LIST, title: "My Tasks", sortMode: "manual", createdAt: 1, updatedAt: 1 },
+          { id: "l2", title: "Work", sortMode: "manual", createdAt: 2, updatedAt: 2 },
+        ],
+        tasks: [task("a", { position: 0 })],
+      };
+      const mergedFromSave = {
+        ...twoLists,
+        updatedAt: 9,
+        tasks: [task("a", { position: 0, title: "A strict", updatedAt: 5 })],
+      };
+      const saveNotices = [
         { kind: "tasks-moved", fromListTitle: "Work", toListTitle: "My Tasks", count: 1 },
       ] as const;
-      const merged = workspace([task("a", { position: 0 })], 9);
       const repository: TaskRepository = {
-        load: () => Promise.resolve({ snapshot: start, source: "v2" }),
-        save: () => Promise.resolve({ snapshot: merged, notices }),
+        load: () => Promise.resolve({ snapshot: twoLists, source: "v2" }),
+        save: () =>
+          Promise.resolve({ snapshot: mergedFromSave, notices: saveNotices, merged: true }),
         subscribe: (listener) => {
           emit = listener;
           return () => {};
@@ -492,51 +557,108 @@ describe("useWorkspace merging remote changes", () => {
       const { result } = renderHook(() => useWorkspace(repository), { wrapper });
       await waitFor(() => expect(result.current.isHydrating).toBe(false));
 
+      // 1) Exercise SYNC_REBASE_SAVED under StrictMode.
       act(() => {
         result.current.dispatch(rename("a", "A strict", 5));
       });
-
       await waitFor(() => expect(result.current.storageWarning).not.toBeNull());
       expect(result.current.storageWarning).toBe(
         '1 task in "Work", a list deleted in another tab, was moved to "My Tasks".',
       );
-      expect(emit).toBeDefined();
+
+      // 2) Dismiss and exercise SYNC_MERGE_REMOTE under StrictMode too.
+      act(() => {
+        result.current.dismissStorageWarning();
+      });
+      expect(result.current.storageWarning).toBeNull();
+
+      act(() => {
+        result.current.dispatch({
+          type: "ADD_TASK",
+          id: "in-work",
+          listId: "l2",
+          title: "In Work",
+          now: 10,
+        });
+      });
+      const remoteDeletedWork: WorkspaceSnapshotV2 = {
+        ...mergedFromSave,
+        updatedAt: 11,
+        lists: [twoLists.lists[0]],
+      };
+      act(() => {
+        emit?.(remoteDeletedWork, mergedFromSave);
+      });
+
+      expect(result.current.storageWarning).toBe(
+        '1 task in "Work", a list deleted in another tab, was moved to "My Tasks".',
+      );
     });
 
     it("ignores an in-flight save that resolves after unmount", async () => {
       let resolveSave: ((result: SaveResult) => void) | undefined;
-      const { result, dispatch, unmount } = await setup(
+      let emit: RemoteChangeListener | undefined;
+      const unsubscribe = vi.fn<() => void>();
+      const save = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<SaveResult>>(
         () =>
           new Promise<SaveResult>((resolve) => {
             resolveSave = resolve;
           }),
       );
+      const repository: TaskRepository = {
+        load: () => Promise.resolve({ snapshot: start, source: "v2" }),
+        save,
+        subscribe: (listener) => {
+          emit = listener;
+          return unsubscribe;
+        },
+      };
+      const { result, unmount } = renderHook(() => useWorkspace(repository));
+      await waitFor(() => expect(result.current.isHydrating).toBe(false));
 
-      dispatch(rename("a", "A local", 5));
+      act(() => {
+        result.current.dispatch(rename("a", "A local", 5));
+      });
       await waitFor(() => expect(resolveSave).toBeDefined());
-      const snapshotBeforeUnmount = result.current.state.snapshot;
+      // Queue another local edit while save #1 is in flight: if unmount didn't cancel the session,
+      // resolving save #1 would dispatch SYNC_REBASE_SAVED and trigger save #2.
+      act(() => {
+        result.current.dispatch(rename("b", "B pending", 6));
+      });
+      expect(save).toHaveBeenCalledTimes(1);
 
       unmount();
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+      expect(emit).toBeTypeOf("function");
+
       await act(async () => {
         resolveSave?.({
           snapshot: workspace([task("n")], 99),
           notices: [{ kind: "list-kept", listTitle: "Should not appear" }],
+          merged: true,
         });
         await Promise.resolve();
       });
 
-      expect(result.current.state.snapshot).toBe(snapshotBeforeUnmount);
-      expect(result.current.storageWarning).toBeNull();
+      expect(save).toHaveBeenCalledTimes(1);
     });
 
-    it("ignores a stale save from a replaced repository after activeRepository changes", async () => {
+    it("ignores a stale save rejection and late resolution from a replaced repository after activeRepository changes", async () => {
       let rejectOldSave: ((reason: unknown) => void) | undefined;
+      let resolveOldSecondSave: ((result: SaveResult) => void) | undefined;
+      let oldSaveCalls = 0;
       const oldRepo: TaskRepository = {
         load: () => Promise.resolve({ snapshot: start, source: "v2" }),
-        save: () =>
-          new Promise<SaveResult>((_resolve, reject) => {
-            rejectOldSave = reject;
-          }),
+        save: () => {
+          oldSaveCalls += 1;
+          return oldSaveCalls === 1
+            ? new Promise<SaveResult>((_resolve, reject) => {
+                rejectOldSave = reject;
+              })
+            : new Promise<SaveResult>((resolve) => {
+                resolveOldSecondSave = resolve;
+              });
+        },
         subscribe: () => () => {},
       };
 
@@ -569,10 +691,85 @@ describe("useWorkspace merging remote changes", () => {
 
       expect(result.current.persistence).toBe("enabled");
       expect(result.current.storageWarning).toBeNull();
+      expect(result.current.state.snapshot).toBe(newStart);
+
+      // Now test a late resolve from another replaced repository.
+      rerender({ repo: oldRepo });
+      await waitFor(() => expect(result.current.isHydrating).toBe(false));
+      act(() => {
+        result.current.dispatch(rename("a", "A before second swap", 7));
+      });
+      await waitFor(() => expect(resolveOldSecondSave).toBeDefined());
+
+      rerender({ repo: newRepo });
+      await waitFor(() => expect(result.current.isHydrating).toBe(false));
+      expect(result.current.state.snapshot).toBe(newStart);
+
+      await act(async () => {
+        resolveOldSecondSave?.({
+          snapshot: workspace([task("stale", { title: "Stale resolved task" })], 99),
+          notices: [{ kind: "list-kept", listTitle: "Stale kept list" }],
+          merged: true,
+        });
+        await Promise.resolve();
+      });
+
+      expect(result.current.state.snapshot).toBe(newStart);
+      expect(result.current.storageWarning).toBeNull();
+      expect(newSave).not.toHaveBeenCalled();
+
       act(() => {
         result.current.dispatch(rename("x", "Updated fresh task", 11));
       });
       await waitFor(() => expect(newSave).toHaveBeenCalledTimes(1));
+    });
+
+    it("clears discardedDrafts when activeRepository changes and clears stale notices if the new repo fails to load", async () => {
+      let emitFirst: RemoteChangeListener | undefined;
+      const firstRepo: TaskRepository = {
+        load: () => Promise.resolve({ snapshot: start, source: "v2" }),
+        save: kept,
+        subscribe: (listener) => {
+          emitFirst = listener;
+          return () => {};
+        },
+      };
+      const failingRepo: TaskRepository = {
+        load: () => Promise.reject(new Error("boom")),
+        save: kept,
+        subscribe: () => () => {},
+      };
+
+      const { result, rerender } = renderHook(({ repo }) => useWorkspace(repo), {
+        initialProps: { repo: firstRepo },
+      });
+      await waitFor(() => expect(result.current.isHydrating).toBe(false));
+
+      act(() => {
+        emitFirst?.(workspace([task("b", { position: 1 })], 6), start);
+      });
+      act(() => {
+        result.current.rejectEditOfRemotelyDeletedTask("a", { notes: "Draft from first repo" });
+      });
+      expect(result.current.recoverableDraft).toBe("Draft from first repo");
+
+      vi.useFakeTimers();
+      try {
+        rerender({ repo: failingRepo });
+        expect(result.current.isHydrating).toBe(true);
+        expect(result.current.recoverableDraft).toBeNull();
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+        expect(result.current.isHydrating).toBe(false);
+        expect(result.current.persistence).toBe("disabled");
+        expect(result.current.recoverableDraft).toBeNull();
+        expect(result.current.storageWarning).toContain("Failed to load saved tasks");
+        expect(result.current.storageWarning).not.toContain("deleted in another tab");
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("synchronously disables persistence on UNSUPPORTED_SCHEMA so following remote events mirror without saving", async () => {
@@ -808,5 +1005,29 @@ describe("two tabs sharing one storage", () => {
     });
     expect(rejected).toBe(true);
     expect(two.hook.result.current.recoverableDraft).toBe("draft");
+  });
+
+  it("surfaces list-kept notice and clears undo when two tabs concurrently delete the last two lists", async () => {
+    const twoLists: WorkspaceSnapshotV2 = {
+      ...start,
+      lists: [
+        ...start.lists,
+        { id: "l2", title: "Work", sortMode: "manual", createdAt: 2, updatedAt: 2 },
+      ],
+      tasks: [],
+    };
+    const { shared, one, two } = await openTwoTabs(twoLists);
+
+    await one.dispatch({ type: "DELETE_LIST", listId: LIST, now: 5, undoId: "u-one" });
+    await two.dispatch({ type: "DELETE_LIST", listId: "l2", now: 6, undoId: "u-two" });
+
+    // Tab two merged over tab one's deletion: repair() kept base.lists[0] ("My Tasks"), so
+    // `saved === sent`, the list-kept notice is still surfaced, and undoEntry is cleared.
+    expect(two.hook.result.current.storageWarning).toContain('"My Tasks" was kept');
+    expect(two.hook.result.current.state.undoEntry).toBeNull();
+
+    await settle(shared, one.tab, two.tab);
+    expect(one.snapshot).toEqual(two.snapshot);
+    expect(two.snapshot.lists.map((list) => list.id)).toEqual([LIST]);
   });
 });

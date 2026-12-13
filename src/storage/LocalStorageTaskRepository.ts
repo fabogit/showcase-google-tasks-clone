@@ -6,7 +6,7 @@ import {
   type WorkspaceFactoryOptions,
 } from "../domain/schema";
 import type { WorkspaceSnapshotV2 } from "../domain/types";
-import { mergeWorkspaces } from "../domain/workspaceMerge";
+import { areWorkspacesEquivalent, mergeWorkspaces } from "../domain/workspaceMerge";
 import { isRecord } from "../utils/isRecord";
 import {
   StorageError,
@@ -313,7 +313,11 @@ export class LocalStorageTaskRepository implements TaskRepository {
     }
 
     try {
-      return mergeWorkspaces(base, local, stored);
+      if (areWorkspacesEquivalent(stored, base)) {
+        return { snapshot: local, notices: [] };
+      }
+      const merged = mergeWorkspaces(base, local, stored);
+      return { ...merged, merged: true };
     } catch (error) {
       throw new StorageError("MERGE_FAILED", "Failed to merge concurrent changes.", error);
     }
