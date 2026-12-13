@@ -45,6 +45,20 @@ function App({ repository }: AppProps): ReactElement {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+  const activeDraftFlusherRef = useRef<(() => void) | null>(null);
+
+  const handleRegisterDraftFlusher = useCallback((flusher: () => void) => {
+    activeDraftFlusherRef.current = flusher;
+    return () => {
+      if (activeDraftFlusherRef.current === flusher) {
+        activeDraftFlusherRef.current = null;
+      }
+    };
+  }, []);
+
+  const flushActiveEditorDraft = () => {
+    activeDraftFlusherRef.current?.();
+  };
 
   const { lists, tasks } = state.snapshot;
 
@@ -112,6 +126,7 @@ function App({ repository }: AppProps): ReactElement {
   };
 
   const handleDeleteList = (listId: string) => {
+    flushActiveEditorDraft();
     dispatch({
       type: "DELETE_LIST",
       listId,
@@ -148,8 +163,20 @@ function App({ repository }: AppProps): ReactElement {
     setExpandedTaskId((prev) => (prev === taskId ? null : taskId));
   };
 
+  const expandedTaskParentId = useMemo(
+    () =>
+      expandedTaskId === null
+        ? null
+        : (tasks.find((task) => task.id === expandedTaskId)?.parentId ?? null),
+    [expandedTaskId, tasks],
+  );
+
+  const isExpandedTaskOrSubtaskOf = (parentOrSelfId: string): boolean =>
+    expandedTaskId === parentOrSelfId || expandedTaskParentId === parentOrSelfId;
+
   const handleToggleComplete = (taskId: string) => {
-    if (expandedTaskId === taskId) {
+    flushActiveEditorDraft();
+    if (isExpandedTaskOrSubtaskOf(taskId)) {
       setExpandedTaskId(null);
     }
     dispatch({
@@ -183,7 +210,8 @@ function App({ repository }: AppProps): ReactElement {
   };
 
   const handleMoveTaskToList = (taskId: string, targetListId: string) => {
-    if (expandedTaskId === taskId) {
+    flushActiveEditorDraft();
+    if (isExpandedTaskOrSubtaskOf(taskId)) {
       setExpandedTaskId(null);
     }
     dispatch({
@@ -196,7 +224,8 @@ function App({ repository }: AppProps): ReactElement {
   };
 
   const handleDeleteTask = (taskId: string) => {
-    if (expandedTaskId === taskId) {
+    flushActiveEditorDraft();
+    if (isExpandedTaskOrSubtaskOf(taskId)) {
       setExpandedTaskId(null);
     }
     dispatch({
@@ -208,6 +237,7 @@ function App({ repository }: AppProps): ReactElement {
   };
 
   const handleClearCompleted = () => {
+    flushActiveEditorDraft();
     dispatch({
       type: "CLEAR_COMPLETED_TASKS",
       listId: activeList.id,
@@ -237,6 +267,7 @@ function App({ repository }: AppProps): ReactElement {
   };
 
   const handleIndentTask = (taskId: string, targetParentId: string) => {
+    flushActiveEditorDraft();
     dispatch({
       type: "INDENT_TASK",
       taskId,
@@ -247,6 +278,7 @@ function App({ repository }: AppProps): ReactElement {
   };
 
   const handleOutdentTask = (taskId: string) => {
+    flushActiveEditorDraft();
     dispatch({
       type: "OUTDENT_TASK",
       taskId,
@@ -256,6 +288,7 @@ function App({ repository }: AppProps): ReactElement {
   };
 
   const handleReorderTasks = (parentId: string | null, orderedTaskIds: readonly string[]) => {
+    flushActiveEditorDraft();
     dispatch({
       type: "REORDER_TASKS",
       listId: activeList.id,
@@ -304,6 +337,7 @@ function App({ repository }: AppProps): ReactElement {
               onUpdateTask={handleUpdateTask}
               onMoveTaskToList={handleMoveTaskToList}
               onDeleteTask={handleDeleteTask}
+              onRegisterDraftFlusher={handleRegisterDraftFlusher}
             />
           )}
         </>
@@ -334,6 +368,7 @@ function App({ repository }: AppProps): ReactElement {
               onUpdateTask={handleUpdateTask}
               onMoveTaskToList={handleMoveTaskToList}
               onDeleteTask={handleDeleteTask}
+              onRegisterDraftFlusher={handleRegisterDraftFlusher}
             />
           )}
         </>
@@ -390,6 +425,7 @@ function App({ repository }: AppProps): ReactElement {
             onIndentTask={handleIndentTask}
             onOutdentTask={handleOutdentTask}
             onReorderTasks={handleReorderTasks}
+            onRegisterDraftFlusher={handleRegisterDraftFlusher}
           />
         )}
 

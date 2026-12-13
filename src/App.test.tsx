@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
 import App from "./App";
@@ -246,6 +246,290 @@ describe("App Google Tasks core workflows", () => {
       await user.keyboard("{Escape}");
 
       expect(screen.getByText("Buy milk")).toBeInTheDocument();
+    });
+
+    it("preserves Undo and restores edited text when completing an unblurred draft", async () => {
+      const user = await renderWithTasks("Buy milk");
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+
+      fireEvent.change(screen.getByLabelText('Edit title for "Buy milk"'), {
+        target: { value: "Buy oat milk" },
+      });
+      fireEvent.change(screen.getByLabelText("Task notes"), {
+        target: { value: "Unsweetened" },
+      });
+
+      fireEvent.click(screen.getByRole("checkbox", { name: 'Mark task "Buy milk" as complete' }));
+
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Task completed");
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
+      expect(screen.getByText("Unsweetened")).toBeInTheDocument();
+    });
+
+    it("preserves Undo when completing a parent cascades over a subtask with an unblurred draft", async () => {
+      const user = await renderWithTasks("Parent");
+      await user.click(screen.getByRole("button", { name: 'Add subtask to "Parent"' }));
+      await user.type(screen.getByLabelText("New subtask text"), "Sub step{Enter}");
+      await user.click(screen.getByRole("button", { name: 'Edit task "Sub step"' }));
+
+      fireEvent.change(screen.getByLabelText('Edit title for "Sub step"'), {
+        target: { value: "Sub step edited" },
+      });
+      fireEvent.change(screen.getByLabelText("Task notes"), {
+        target: { value: "Detail" },
+      });
+
+      fireEvent.click(screen.getByRole("checkbox", { name: 'Mark task "Parent" as complete' }));
+
+      expect(screen.queryByText("Parent")).not.toBeInTheDocument();
+      expect(screen.queryByText("Sub step edited")).not.toBeInTheDocument();
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Task completed");
+
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Parent")).toBeInTheDocument();
+      expect(screen.getByText("Sub step edited")).toBeInTheDocument();
+      expect(screen.getByText("Detail")).toBeInTheDocument();
+    });
+
+    it("preserves Undo and restores edited text when moving an unblurred draft to another list", async () => {
+      const user = await renderWithTasks();
+      await user.click(screen.getByRole("button", { name: "Create new list" }));
+      await user.type(screen.getByLabelText("New list name"), "Work{Enter}");
+      await user.type(screen.getByLabelText("New task text"), "Buy milk");
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+
+      fireEvent.change(screen.getByLabelText('Edit title for "Buy milk"'), {
+        target: { value: "Buy oat milk" },
+      });
+      fireEvent.change(screen.getByLabelText("Task notes"), {
+        target: { value: "Unsweetened" },
+      });
+
+      const moveSelect = screen.getByLabelText("Move to list");
+      const myTasksOption = within(moveSelect).getByRole("option", {
+        name: "My Tasks",
+      }) as HTMLOptionElement;
+      fireEvent.change(moveSelect, { target: { value: myTasksOption.value } });
+
+      expect(screen.queryByText("Buy oat milk")).not.toBeInTheDocument();
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent('Moved to "My Tasks"');
+
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
+      expect(screen.getByText("Unsweetened")).toBeInTheDocument();
+    });
+
+    it("preserves Undo and restores edited text when indenting an unblurred draft", async () => {
+      const user = await renderWithTasks("Parent", "Child");
+      await user.click(screen.getByRole("button", { name: 'Edit task "Parent"' }));
+
+      fireEvent.change(screen.getByLabelText('Edit title for "Parent"'), {
+        target: { value: "Parent edited" },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: 'Make "Parent" a subtask' }));
+
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent('Made subtask of "Child"');
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Parent edited")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: 'Make "Parent edited" a subtask' }),
+      ).toBeInTheDocument();
+    });
+
+    it("preserves Undo and restores edited text when outdenting a subtask with an unblurred draft", async () => {
+      const user = await renderWithTasks("Parent");
+      await user.click(screen.getByRole("button", { name: 'Add subtask to "Parent"' }));
+      await user.type(screen.getByLabelText("New subtask text"), "Sub step{Enter}");
+      await user.click(screen.getByRole("button", { name: 'Edit task "Sub step"' }));
+
+      fireEvent.change(screen.getByLabelText('Edit title for "Sub step"'), {
+        target: { value: "Sub step edited" },
+      });
+      fireEvent.change(screen.getByLabelText("Task notes"), {
+        target: { value: "Sub notes" },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: 'Move "Sub step" to top level' }));
+
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Moved to top level");
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      const subtasksList = screen.getByRole("list", { name: 'Subtasks for "Parent"' });
+      expect(within(subtasksList).getByText("Sub step edited")).toBeInTheDocument();
+      expect(within(subtasksList).getByText("Sub notes")).toBeInTheDocument();
+    });
+
+    it("preserves Undo and restores edited text on Ctrl+] and Ctrl+[ shortcuts with an unblurred draft", async () => {
+      const user = await renderWithTasks("Parent", "Child");
+      await user.click(screen.getByRole("button", { name: 'Edit task "Parent"' }));
+
+      fireEvent.change(screen.getByLabelText('Edit title for "Parent"'), {
+        target: { value: "Parent via shortcut" },
+      });
+      fireEvent.change(screen.getByLabelText("Task notes"), {
+        target: { value: "Shortcut notes" },
+      });
+
+      // Dispatch Ctrl+] from a non-editable control inside `.task-row` without blurring the draft.
+      fireEvent.keyDown(screen.getByRole("button", { name: 'Edit task "Parent"' }), {
+        key: "]",
+        ctrlKey: true,
+      });
+
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent('Made subtask of "Child"');
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Parent via shortcut")).toBeInTheDocument();
+      expect(screen.getByText("Shortcut notes")).toBeInTheDocument();
+
+      // Re-indent so the task is a subtask, edit unblurred, then trigger Ctrl+[.
+      await user.click(
+        screen.getByRole("button", { name: 'Make "Parent via shortcut" a subtask' }),
+      );
+      await user.click(screen.getByRole("button", { name: 'Edit task "Parent via shortcut"' }));
+      fireEvent.change(screen.getByLabelText('Edit title for "Parent via shortcut"'), {
+        target: { value: "Outdented via shortcut" },
+      });
+
+      fireEvent.keyDown(screen.getByRole("button", { name: 'Edit task "Parent via shortcut"' }), {
+        key: "[",
+        ctrlKey: true,
+      });
+
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Moved to top level");
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      const subtasksList = screen.getByRole("list", { name: 'Subtasks for "Child"' });
+      expect(within(subtasksList).getByText("Outdented via shortcut")).toBeInTheDocument();
+    });
+
+    it("preserves Undo and restores edited text when deleting a task or list with an unblurred draft", async () => {
+      const user = await renderWithTasks();
+      await user.click(screen.getByRole("button", { name: "Create new list" }));
+      await user.type(screen.getByLabelText("New list name"), "Work{Enter}");
+      await user.type(screen.getByLabelText("New task text"), "Buy milk");
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+
+      fireEvent.change(screen.getByLabelText('Edit title for "Buy milk"'), {
+        target: { value: "Buy oat milk" },
+      });
+      fireEvent.change(screen.getByLabelText("Task notes"), {
+        target: { value: "Unsweetened" },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: 'Delete task "Buy milk"' }));
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Task deleted");
+
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Buy oat milk")).toBeInTheDocument();
+      expect(screen.getByText("Unsweetened")).toBeInTheDocument();
+
+      // Now edit unblurred again and delete the enclosing list.
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy oat milk"' }));
+      fireEvent.change(screen.getByLabelText('Edit title for "Buy oat milk"'), {
+        target: { value: "Buy almond milk" },
+      });
+      fireEvent.change(screen.getByLabelText("Task notes"), {
+        target: { value: "Chilled" },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: 'Delete list "Work"' }));
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent('Deleted list "Work"');
+
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      const nav = screen.getByRole("navigation", { name: "Task lists" });
+      await user.click(within(nav).getByRole("button", { name: /^Work/ }));
+      expect(screen.getByText("Buy almond milk")).toBeInTheDocument();
+      expect(screen.getByText("Chilled")).toBeInTheDocument();
+    });
+
+    it("keeps previous title and preserves Undo when draft title is whitespace-only on Complete and Move", async () => {
+      const user = await renderWithTasks();
+      await user.click(screen.getByRole("button", { name: "Create new list" }));
+      await user.type(screen.getByLabelText("New list name"), "Work{Enter}");
+      await user.type(screen.getByLabelText("New task text"), "Buy milk");
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+
+      fireEvent.change(screen.getByLabelText('Edit title for "Buy milk"'), {
+        target: { value: "   " },
+      });
+      fireEvent.click(screen.getByRole("checkbox", { name: 'Mark task "Buy milk" as complete' }));
+
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Task completed");
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Buy milk")).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+      fireEvent.change(screen.getByLabelText('Edit title for "Buy milk"'), {
+        target: { value: "   " },
+      });
+      const moveSelect = screen.getByLabelText("Move to list");
+      const myTasksOption = within(moveSelect).getByRole("option", {
+        name: "My Tasks",
+      }) as HTMLOptionElement;
+      fireEvent.change(moveSelect, { target: { value: myTasksOption.value } });
+
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent('Moved to "My Tasks"');
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Buy milk")).toBeInTheDocument();
+    });
+
+    it("persists cleared notes and preserves Undo when completing an unblurred editor", async () => {
+      const user = await renderWithTasks("Buy milk");
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+      await user.type(screen.getByLabelText("Task notes"), "Old notes");
+      await user.click(screen.getByRole("button", { name: "Done" }));
+      expect(screen.getByText("Old notes")).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+      fireEvent.change(screen.getByLabelText("Task notes"), { target: { value: "" } });
+      fireEvent.click(screen.getByRole("checkbox", { name: 'Mark task "Buy milk" as complete' }));
+
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Task completed");
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Buy milk")).toBeInTheDocument();
+      expect(screen.queryByText("Old notes")).not.toBeInTheDocument();
+    });
+
+    it("captures the copyable discarded draft when a task is deleted remotely in the same tick as Complete", async () => {
+      const user = await renderWithTasks("Buy milk");
+      const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+
+      await user.click(screen.getByRole("button", { name: 'Edit task "Buy milk"' }));
+      fireEvent.change(screen.getByLabelText("Task notes"), {
+        target: { value: "Lost draft notes" },
+      });
+
+      const listId = JSON.parse(window.localStorage.getItem(WORKSPACE_V2_STORAGE_KEY) ?? "{}")
+        .lists[0].id as string;
+      const remoteValue = JSON.stringify({
+        schemaVersion: WORKSPACE_SCHEMA_VERSION,
+        updatedAt: 999,
+        lists: [
+          { id: listId, title: "My Tasks", sortMode: "manual", createdAt: 1, updatedAt: 999 },
+        ],
+        tasks: [],
+      });
+
+      // Deliver the remote deletion and click Complete in the same tick before effects flush.
+      act(() => {
+        window.localStorage.setItem(WORKSPACE_V2_STORAGE_KEY, remoteValue);
+        window.dispatchEvent(
+          new StorageEvent("storage", { key: WORKSPACE_V2_STORAGE_KEY, newValue: remoteValue }),
+        );
+        fireEvent.click(screen.getByRole("checkbox", { name: 'Mark task "Buy milk" as complete' }));
+      });
+
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(
+        '"Buy milk" was deleted in another tab: your unsaved changes (notes, 16 characters) were discarded.',
+      );
+      await user.click(screen.getByRole("button", { name: "Copy discarded changes" }));
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText).toHaveBeenCalledWith("Lost draft notes");
     });
   });
 

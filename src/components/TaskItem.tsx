@@ -40,6 +40,8 @@ export interface TaskUpdatePatch {
   readonly dueDate?: CalendarDate | null;
 }
 
+export type RegisterDraftFlusher = (flusher: () => void) => () => void;
+
 interface TaskItemProps {
   readonly task: TaskEntity;
   readonly lists: readonly TaskListEntity[];
@@ -61,6 +63,7 @@ interface TaskItemProps {
   readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch) => void;
   readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
   readonly onDeleteTask: (taskId: string) => void;
+  readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
 }
 
 interface TaskDetailsEditorProps {
@@ -69,6 +72,7 @@ interface TaskDetailsEditorProps {
   readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch) => void;
   readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
   readonly onClose: () => void;
+  readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -121,6 +125,7 @@ function TaskDetailsEditor({
   onUpdateTask,
   onMoveTaskToList,
   onClose,
+  onRegisterDraftFlusher,
 }: TaskDetailsEditorProps): ReactElement {
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [notesDraft, setNotesDraft] = useState(task.notes);
@@ -200,6 +205,13 @@ function TaskDetailsEditor({
       flushDraft(false);
     };
   }, [flushDraft]);
+
+  useLayoutEffect(() => {
+    if (!onRegisterDraftFlusher) {
+      return;
+    }
+    return onRegisterDraftFlusher(() => flushDraft(true));
+  }, [flushDraft, onRegisterDraftFlusher]);
 
   const today = useToday();
   const tomorrow = addCalendarDays(today, 1);
@@ -360,6 +372,7 @@ export default function TaskItem({
   onUpdateTask,
   onMoveTaskToList,
   onDeleteTask,
+  onRegisterDraftFlusher,
 }: TaskItemProps): ReactElement {
   const showEditor = isExpanded && !task.isCompleted;
   const today = useToday();
@@ -534,6 +547,7 @@ export default function TaskItem({
           onUpdateTask={onUpdateTask}
           onMoveTaskToList={onMoveTaskToList}
           onClose={() => onToggleExpand(task.id)}
+          onRegisterDraftFlusher={onRegisterDraftFlusher}
         />
       ) : null}
     </Container>
