@@ -15,7 +15,7 @@ export interface WorkspaceFactoryOptions {
   readonly createId?: () => string;
 }
 
-export type WorkspaceLoadSource = "v2" | "migrated-v1" | "fresh";
+export type WorkspaceLoadSource = "v2" | "fresh";
 
 export interface ResolvedWorkspace {
   readonly snapshot: WorkspaceSnapshotV2;
@@ -305,100 +305,14 @@ export function parseWorkspaceSnapshotV2(raw: unknown): WorkspaceSnapshotV2 | nu
 }
 
 /**
- * Migrates legacy v1 `gugleTascTasks` (`Task[]`) payloads into `WorkspaceSnapshotV2`.
- * Returns `null` if `raw` is not an array.
- */
-export function migrateLegacyV1Tasks(
-  raw: unknown,
-  options?: WorkspaceFactoryOptions,
-): WorkspaceSnapshotV2 | null {
-  if (!Array.isArray(raw)) {
-    return null;
-  }
-
-  const now = options?.now ?? Date.now;
-  const generateId = options?.createId ?? defaultCreateId;
-  const timestamp = now();
-
-  const defaultList: TaskListEntity = {
-    id: generateId(),
-    title: DEFAULT_LIST_TITLE,
-    sortMode: "manual",
-    createdAt: timestamp,
-    updatedAt: timestamp,
-  };
-
-  const seenIds = new Set<string>();
-  const tasks: TaskEntity[] = [];
-
-  for (const entry of raw) {
-    if (!isRecord(entry)) {
-      continue;
-    }
-    if (
-      !isNonEmptyString(entry.id) ||
-      !isNonEmptyString(entry.text) ||
-      typeof entry.isCompleted !== "boolean"
-    ) {
-      continue;
-    }
-    if (seenIds.has(entry.id)) {
-      continue;
-    }
-    seenIds.add(entry.id);
-
-    tasks.push({
-      id: entry.id,
-      listId: defaultList.id,
-      parentId: null,
-      title: entry.text.trim(),
-      notes: "",
-      dueDate: null,
-      isCompleted: entry.isCompleted,
-      isStarred: false,
-      position: tasks.length,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-      completedAt: entry.isCompleted ? timestamp : null,
-    });
-  }
-
-  return {
-    schemaVersion: WORKSPACE_SCHEMA_VERSION,
-    lists: [defaultList],
-    tasks,
-    updatedAt: timestamp,
-  };
-}
-
-/**
  * Fallback half of the load flow, for callers that already tried (and failed) to parse the v2
- * payload: tries to migrate legacy v1 tasks, then falls back to a fresh workspace.
- * `hasInvalidV2` tells whether a v2 payload was present but unusable (drives the warning text).
+ * payload: initializes a fresh workspace, emitting a warning when an invalid v2 payload existed.
  */
 export function recoverWorkspace(
-  input: { readonly hasInvalidV2: boolean; readonly legacyV1Raw?: unknown },
+  input: { readonly hasInvalidV2: boolean },
   options?: WorkspaceFactoryOptions,
 ): ResolvedWorkspace {
-  const { hasInvalidV2 } = input;
-  const hasV1 = input.legacyV1Raw !== undefined;
-
-  if (hasV1) {
-    const migrated = migrateLegacyV1Tasks(input.legacyV1Raw, options);
-    if (migrated) {
-      return {
-        snapshot: migrated,
-        source: "migrated-v1",
-        ...(hasInvalidV2
-          ? {
-              warning: "Stored workspace v2 data was invalid and recovered from legacy v1 tasks.",
-            }
-          : {}),
-      };
-    }
-  }
-
-  if (hasInvalidV2 || hasV1) {
+  if (input.hasInvalidV2) {
     return {
       snapshot: createEmptyWorkspace(options),
       source: "fresh",
@@ -414,10 +328,10 @@ export function recoverWorkspace(
 }
 
 /**
- * Resolves a workspace snapshot from raw v2 and/or legacy v1 payloads.
+ * Resolves a workspace snapshot from a raw v2 payload, falling back to a fresh workspace.
  */
-export function parseOrMigrateWorkspace(
-  input: { readonly v2Raw?: unknown; readonly legacyV1Raw?: unknown },
+export function parseOrRecoverWorkspace(
+  input: { readonly v2Raw?: unknown },
   options?: WorkspaceFactoryOptions,
 ): ResolvedWorkspace {
   const hasV2 = input.v2Raw !== undefined;
@@ -429,5 +343,5 @@ export function parseOrMigrateWorkspace(
     }
   }
 
-  return recoverWorkspace({ hasInvalidV2: hasV2, legacyV1Raw: input.legacyV1Raw }, options);
+  return recoverWorkspace({ hasInvalidV2: hasV2 }, options);
 }

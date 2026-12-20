@@ -41,12 +41,6 @@ export interface WorkspaceSnapshotV2 {
   readonly updatedAt: number;
 }
 
-export interface LegacyTaskV1 {
-  readonly id: string;
-  readonly text: string;
-  readonly isCompleted: boolean;
-}
-
 export interface UndoEntry {
   readonly id: string;
   readonly label: string;

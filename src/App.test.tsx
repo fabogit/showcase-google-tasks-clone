@@ -3,11 +3,13 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
 import App from "./App";
 import { WORKSPACE_SCHEMA_VERSION } from "./domain/types";
+import { THEME_STORAGE_KEY } from "./hooks/useTheme";
 import {
-  LEGACY_V1_STORAGE_KEY,
   LocalStorageTaskRepository,
+  WORKSPACE_V2_BACKUP_KEY_PREFIX,
   WORKSPACE_V2_STORAGE_KEY,
 } from "./storage/LocalStorageTaskRepository";
+import { StorageError } from "./storage/TaskRepository";
 
 /**
  * What another tab does: write the store, then the browser notifies the other tabs. The store
@@ -712,23 +714,6 @@ describe("App Google Tasks core workflows", () => {
     expect(screen.getByText(/Subtask of\s+“?Alpha”?/i)).toBeInTheDocument();
   });
 
-  it("automatically migrates legacy v1 tasks into v2 workspace on load", async () => {
-    localStorage.setItem(
-      LEGACY_V1_STORAGE_KEY,
-      JSON.stringify([
-        { id: "v1-active", text: "Legacy active task", isCompleted: false },
-        { id: "v1-done", text: "Legacy done task", isCompleted: true },
-      ]),
-    );
-
-    const repository = new LocalStorageTaskRepository();
-    render(<App repository={repository} />);
-
-    expect(await screen.findByText("Legacy active task")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Completed (1)" })).toBeInTheDocument();
-    expect(localStorage.getItem(WORKSPACE_V2_STORAGE_KEY)).not.toBeNull();
-  });
-
   it("recovers from corrupted storage JSON with a dismissible alert banner", async () => {
     const user = userEvent.setup();
     localStorage.setItem(WORKSPACE_V2_STORAGE_KEY, "{corrupted-json");
@@ -740,7 +725,7 @@ describe("App Google Tasks core workflows", () => {
     expect(alert).toHaveTextContent(/corrupted/i);
     expect(screen.getByText("No tasks yet. Add one!")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Dismiss storage warning" }));
+    await user.click(screen.getByRole("button", { name: "Dismiss notice" }));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
@@ -833,7 +818,7 @@ describe("App Google Tasks core workflows", () => {
       expect(writeText).toHaveBeenCalledWith("Unsweetened");
       expect(await screen.findByText("Copied")).toBeInTheDocument();
 
-      await user.click(screen.getByRole("button", { name: "Dismiss storage warning" }));
+      await user.click(screen.getByRole("button", { name: "Dismiss notice" }));
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
       expect(
         screen.queryByRole("button", { name: "Copy discarded changes" }),
@@ -859,6 +844,132 @@ describe("App Google Tasks core workflows", () => {
 
       expect(screen.queryByText("Buy milk")).not.toBeInTheDocument();
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("settings modal and cross-tab-safe reset", () => {
+    it("opens settings from Header, syncs theme selector, and returns focus on Escape", async () => {
+      const user = userEvent.setup();
+      const repository = new LocalStorageTaskRepository();
+      render(<App repository={repository} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      const settingsButton = screen.getByRole("button", { name: "Open settings" });
+      await user.click(settingsButton);
+
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      const modalThemeSelect = within(dialog).getByLabelText<HTMLSelectElement>("Theme");
+      await user.selectOptions(modalThemeSelect, "dark");
+
+      expect(document.querySelector<HTMLSelectElement>("#theme-select")?.value).toBe("dark");
+      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
+
+      await user.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
+      expect(settingsButton).toHaveFocus();
+    });
+
+    it("resets workspace, backups, theme, search query, and view on confirmed reset", async () => {
+      const user = userEvent.setup();
+      localStorage.setItem(THEME_STORAGE_KEY, "dark");
+      localStorage.setItem(`${WORKSPACE_V2_BACKUP_KEY_PREFIX}1000`, "{old-backup");
+      const repository = new LocalStorageTaskRepository();
+      render(<App repository={repository} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      await user.type(screen.getByLabelText("New task text"), "Buy milk");
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+      await user.click(screen.getByRole("button", { name: /Starred/ }));
+      await user.type(screen.getByLabelText("Search tasks"), "milk");
+
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      await user.click(screen.getByRole("button", { name: "Reset all data" }));
+      await user.click(screen.getByRole("button", { name: "Confirm reset" }));
+
+      await waitFor(() =>
+        expect(screen.getByText("No recovery backups stored.")).toBeInTheDocument(),
+      );
+      expect(localStorage.getItem(`${WORKSPACE_V2_BACKUP_KEY_PREFIX}1000`)).toBeNull();
+      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBeNull();
+      expect(document.querySelector<HTMLSelectElement>("#theme-select")?.value).toBe("system");
+
+      await user.keyboard("{Escape}");
+      expect(screen.getByLabelText<HTMLInputElement>("Search tasks").value).toBe("");
+      expect(screen.getByText("No tasks yet. Add one!")).toBeInTheDocument();
+      expect(screen.queryByText("Buy milk")).not.toBeInTheDocument();
+    });
+
+    it("leaves tasks, backups, and theme untouched when reset fails", async () => {
+      const user = userEvent.setup();
+      localStorage.setItem(THEME_STORAGE_KEY, "dark");
+      localStorage.setItem(`${WORKSPACE_V2_BACKUP_KEY_PREFIX}1000`, "{keep-backup");
+      const repository = new LocalStorageTaskRepository();
+      render(<App repository={repository} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      await user.type(screen.getByLabelText("New task text"), "Important task");
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+      await waitFor(() => expect(localStorage.getItem(WORKSPACE_V2_STORAGE_KEY)).not.toBeNull());
+
+      vi.spyOn(repository, "save").mockRejectedValueOnce(
+        new StorageError("QUOTA_EXCEEDED", "Quota full"),
+      );
+
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      await user.click(screen.getByRole("button", { name: "Reset all data" }));
+      await user.click(screen.getByRole("button", { name: "Confirm reset" }));
+
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent(/Reset failed/i);
+      expect(localStorage.getItem(`${WORKSPACE_V2_BACKUP_KEY_PREFIX}1000`)).toBe("{keep-backup");
+      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
+
+      await user.keyboard("{Escape}");
+      await user.keyboard("{Escape}");
+      expect(screen.getByText("Important task")).toBeInTheDocument();
+    });
+
+    it("converges another open tab to fresh workspace and system theme on remote reset", async () => {
+      localStorage.setItem(THEME_STORAGE_KEY, "dark");
+      const repository = new LocalStorageTaskRepository();
+      render(<App repository={repository} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText("New task text"), "Old tab task");
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+      await waitFor(() =>
+        expect(localStorage.getItem(WORKSPACE_V2_STORAGE_KEY)).toContain("Old tab task"),
+      );
+
+      const previous = JSON.parse(localStorage.getItem(WORKSPACE_V2_STORAGE_KEY) ?? "{}");
+      const resetSnapshot = {
+        schemaVersion: WORKSPACE_SCHEMA_VERSION,
+        updatedAt: (previous.updatedAt as number) + 100,
+        lists: [
+          {
+            id: "fresh-list-from-tab-a",
+            title: "My Tasks",
+            sortMode: "manual" as const,
+            createdAt: (previous.updatedAt as number) + 100,
+            updatedAt: (previous.updatedAt as number) + 100,
+          },
+        ],
+        tasks: [],
+      };
+
+      act(() => {
+        localStorage.removeItem(THEME_STORAGE_KEY);
+        window.dispatchEvent(
+          new StorageEvent("storage", { key: THEME_STORAGE_KEY, newValue: null }),
+        );
+      });
+      receiveRemoteWrite(JSON.stringify(resetSnapshot));
+
+      expect(await screen.findByText("No tasks yet. Add one!")).toBeInTheDocument();
+      expect(screen.queryByText("Old tab task")).not.toBeInTheDocument();
+      expect(document.querySelector<HTMLSelectElement>("#theme-select")?.value).toBe("system");
+      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBeNull();
     });
   });
 });

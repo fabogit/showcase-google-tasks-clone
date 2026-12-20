@@ -1333,4 +1333,172 @@ describe("two tabs sharing one storage", () => {
     expect(one.snapshot).toEqual(two.snapshot);
     expect(two.snapshot.lists.map((list) => list.id)).toEqual([LIST]);
   });
+
+  it("converges two tabs to the fresh workspace when one tab calls resetWorkspace", async () => {
+    const { shared, one, two } = await openTwoTabs();
+
+    let didReset = false;
+    await act(async () => {
+      didReset = await one.hook.result.current.resetWorkspace();
+    });
+    expect(didReset).toBe(true);
+
+    await settle(shared, one.tab, two.tab);
+
+    expect(one.snapshot.tasks).toEqual([]);
+    expect(two.snapshot.tasks).toEqual([]);
+    expect(one.snapshot.lists).toEqual(two.snapshot.lists);
+    expect(one.snapshot.lists).toHaveLength(1);
+  });
+
+  it("skips queued reset if an in-flight save fails with UNSUPPORTED_SCHEMA", async () => {
+    let rejectFirstSave: ((reason?: unknown) => void) | undefined;
+    const { result, dispatch, save } = await setup(
+      () =>
+        new Promise<SaveResult>((_resolve, reject) => {
+          rejectFirstSave = reject;
+        }),
+    );
+
+    dispatch(rename("a", "Pending edit", 10));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+    let resetPromise: Promise<boolean> | undefined;
+    act(() => {
+      resetPromise = result.current.resetWorkspace();
+    });
+
+    await act(async () => {
+      rejectFirstSave?.(new StorageError("UNSUPPORTED_SCHEMA", "Newer schema"));
+      const didReset = await resetPromise;
+      expect(didReset).toBe(false);
+    });
+
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(result.current.persistence).toBe("disabled");
+  });
+
+  it("adopts repository merge result and clears stale mergeNotices on resetWorkspace", async () => {
+    const mergedFromRepo = workspace(
+      [task("concurrent", { title: "Concurrent", updatedAt: 50 })],
+      50,
+    );
+    const { result, emit, dispatch, save } = await setup(kept);
+
+    // Seed a real pre-reset merge notice: add l2, then locally delete l2 while remote adds c to l2.
+    const twoLists: WorkspaceSnapshotV2 = {
+      ...start,
+      lists: [
+        ...start.lists,
+        { id: "l2", title: "Work", sortMode: "manual", createdAt: 2, updatedAt: 2 },
+      ],
+    };
+    emit(twoLists, start);
+    dispatch({ type: "DELETE_LIST", listId: "l2", now: 5, undoId: "u-del" });
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+    const remoteAddedToDeletedList = workspace(
+      [task("a", { position: 0 }), task("b", { position: 1 }), task("c", { listId: "l2" })],
+      10,
+    );
+    const remoteTwoLists: WorkspaceSnapshotV2 = {
+      ...remoteAddedToDeletedList,
+      lists: twoLists.lists,
+    };
+    emit(remoteTwoLists, twoLists);
+    expect(result.current.storageWarning).toContain("moved to");
+
+    save.mockResolvedValueOnce({
+      snapshot: mergedFromRepo,
+      notices: [{ kind: "list-kept", listTitle: "My Tasks" }],
+      merged: true,
+    });
+
+    let didReset = false;
+    await act(async () => {
+      didReset = await result.current.resetWorkspace();
+    });
+
+    expect(didReset).toBe(true);
+    expect(result.current.state.snapshot).toEqual(mergedFromRepo);
+    expect(result.current.storageWarning).toContain('"My Tasks" was kept');
+    expect(result.current.storageWarning).not.toContain("moved to");
+  });
+
+  it("does not corrupt persistedSnapshot when an aligned remote event fires while reset save is in flight", async () => {
+    let resolveReset: ((value: SaveResult) => void) | undefined;
+    const { result, rawEmit, save } = await setup(
+      () =>
+        new Promise<SaveResult>((resolve) => {
+          resolveReset = resolve;
+        }),
+    );
+
+    const alignedRemote = workspace([task("a", { title: "Aligned remote", updatedAt: 5 })], 5);
+    let resetPromise: Promise<boolean> | undefined;
+    act(() => {
+      resetPromise = result.current.resetWorkspace();
+    });
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+    // Aligned pre-save event (base === start) must NOT be deferred behind SYNC_RESET_SUCCEEDED.
+    act(() => {
+      rawEmit(alignedRemote, start);
+    });
+
+    const freshSaved = save.mock.calls[0][0];
+    await act(async () => {
+      resolveReset?.({ snapshot: freshSaved, notices: [] });
+      const didReset = await resetPromise;
+      expect(didReset).toBe(true);
+    });
+
+    // Final state holds the reset snapshot, not the earlier aligned remote snapshot.
+    expect(result.current.state.snapshot).toEqual(freshSaved);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("defers a misaligned post-reset remote event and drains it after SYNC_RESET_SUCCEEDED", async () => {
+    let resolveReset: ((value: SaveResult) => void) | undefined;
+    const { result, rawEmit, save } = await setup(
+      () =>
+        new Promise<SaveResult>((resolve) => {
+          resolveReset = resolve;
+        }),
+    );
+
+    let resetPromise: Promise<boolean> | undefined;
+    act(() => {
+      resetPromise = result.current.resetWorkspace();
+    });
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+    const freshSaved = save.mock.calls[0][0];
+    const postResetRemote: WorkspaceSnapshotV2 = {
+      ...freshSaved,
+      updatedAt: freshSaved.updatedAt + 10,
+      tasks: [
+        task("after-reset", {
+          listId: freshSaved.lists[0].id,
+          title: "After reset",
+          createdAt: freshSaved.updatedAt + 10,
+          updatedAt: freshSaved.updatedAt + 10,
+        }),
+      ],
+    };
+
+    // Misaligned event (base === freshSaved !== start) must be deferred until after reset commits.
+    act(() => {
+      rawEmit(postResetRemote, freshSaved);
+    });
+    expect(result.current.state.snapshot.tasks.map((t) => t.id)).toEqual(["a", "b"]);
+
+    await act(async () => {
+      resolveReset?.({ snapshot: freshSaved, notices: [] });
+      const didReset = await resetPromise;
+      expect(didReset).toBe(true);
+    });
+
+    expect(result.current.state.snapshot.tasks.map((t) => t.title)).toEqual(["After reset"]);
+  });
 });

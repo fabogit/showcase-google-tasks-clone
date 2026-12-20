@@ -217,7 +217,7 @@ describe("mergeWorkspaces: same-field conflicts", () => {
     });
   });
 
-  it("merges a same-id task added on both sides (e.g. two tabs migrating the same v1 data)", () => {
+  it("merges a same-id task added on both sides", () => {
     const empty = snapshot([]);
     const local = snapshot([task("t", { title: "Local", updatedAt: 5 })]);
     const remote = snapshot([task("t", { title: "Remote", updatedAt: 9, createdAt: 0 })]);

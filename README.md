@@ -12,7 +12,7 @@
 
 - **Key Patterns:**
   - **Pure Domain & Reducer Core (`src/domain/`):** `workspaceReducer` enforces list/task invariants (last-list deletion guard, 1-level subtask depth, cascading completion/reopen rules, atomic parent+subtask deletion and cross-list moves, single-step undo snapshots).
-  - **Runtime Schema Validation & Automatic Migration (`src/domain/schema.ts`):** Untrusted storage payloads are validated with explicit type guards (zero unsafe `as` casts), and legacy v1 `gugleTascTasks` arrays are automatically migrated on load.
+  - **Runtime Schema Validation & Recovery (`src/domain/schema.ts`):** Untrusted storage payloads are validated with explicit type guards (zero unsafe `as` casts); unreadable v2 payloads are backed up before initializing a fresh workspace.
   - **Pluggable Async Persistence (`src/storage/TaskRepository.ts`):** `useWorkspace` coordinates async hydration, typed `StorageError` recovery banners, and cross-tab `storage` synchronization behind an IndexedDB-ready `TaskRepository` interface.
   - **Cross-Tab Three-Way Merge (`src/domain/workspaceMerge.ts`):** `mergeWorkspaces(base, local, remote)` is a pure, symmetric field-level merge that repairs the invariants a merge can break and always returns a snapshot that passes `parseWorkspaceSnapshotV2`. `LocalStorageTaskRepository.save()` uses it as a read-merge-write, and `useWorkspace` uses it for remote events. Rules: [Cross-tab merge](#cross-tab-merge-rules).
   - **Timezone-Safe Local Calendar Dates (`src/domain/calendarDate.ts`):** Due dates use local `YYYY-MM-DD` strings rather than UTC timestamps to prevent timezone off-by-one shifts. `CalendarDate` is a branded type: a plain `string` does not compile where one is expected, and values come from `isCalendarDate()` (type guard), `toCalendarDate(Date)` or the validating constructor `calendarDate("YYYY-MM-DD")`, which throws on impossible dates.
@@ -34,27 +34,27 @@
 │   Header.tsx   │      │     Sidebar.tsx      │   │ UndoSnackbar.tsx  │
 │ - Global Search│      │ - Starred Counter    │   │ - <output> live   │
 │ - Theme Select │      │ - Lists CRUD & Guard │   │ - Auto-dismiss    │
-└────────────────┘      └──────────────────────┘   └───────────────────┘
-                                   │
-                                   ▼
-                ┌──────────────────────────────────────┐
-                │            Task Workspace            │
-                ├──────────────────────────────────────┤
-                │ - AddTaskForm.tsx  (isolated input)  │
-                │ - TaskTreeList.tsx (@dnd-kit + subs) │
-                │ - TaskList.tsx     (Starred/Search)  │
-                │ - TaskItem.tsx     (TaskDetailsEditor│
-                │   notes, CalendarDate, move to list) │
-                │ - CompletedSection (collapsible)     │
-                └──────────────────────────────────────┘
-                                   │
-                                   ▼
-                ┌──────────────────────────────────────┐
-                │   TaskRepository (async contract)    │
-                │   └─ LocalStorageTaskRepository      │
-                │      (v1→v2 migration, read-merge-   │
-                │       write, typed StorageError)     │
-                └──────────────────────────────────────┘
+│ - Settings Btn │      └──────────────────────┘   └───────────────────┘
+└───────┬────────┘                 │
+        │                          ▼
+        │       ┌──────────────────────────────────────┐
+        │       │            Task Workspace            │
+        │       ├──────────────────────────────────────┤
+        │       │ - AddTaskForm.tsx  (isolated input)  │
+        │       │ - TaskTreeList.tsx (@dnd-kit + subs) │
+        │       │ - TaskList.tsx     (Starred/Search)  │
+        │       │ - TaskItem.tsx     (TaskDetailsEditor│
+        │       │   notes, CalendarDate, move to list) │
+        │       │ - CompletedSection (collapsible)     │
+        │       └──────────────────────────────────────┘
+        ▼                          │
+┌────────────────┐                 ▼
+│SettingsModal   │      ┌──────────────────────────────────────┐
+│- Appearance    │      │   TaskRepository (async contract)    │
+│- Storage &     │─────▶│   └─ LocalStorageTaskRepository      │
+│  Maintenance   │      │      (read-merge-write, collision-   │
+│  (storageMaint)│      │       safe backup, retention N = 3)  │
+└────────────────┘      └──────────────────────────────────────┘
 ```
 
 ---
@@ -82,6 +82,7 @@
 - **Sorting & Accessible Reordering:** Per-list sorting (`My order`, `Date`, `Title`) plus pointer and keyboard drag-and-drop reordering (`@dnd-kit`) for both root tasks and subtasks.
 - **Global Search:** Live case-insensitive search across all lists matching task titles and notes, preserving subtask and list context badges.
 - **Completed Section & Undo Snackbar:** Collapsible `Completed (N)` section preserving parent/subtask hierarchy (plus parent context badges for completed subtasks of open parents), single-click cascading restore, and `Delete all completed`, paired with an accessible `<output>` Undo Snackbar. Undo is single-step and covers task and list deletion, completion, `Delete all completed`, move to another list, indent, outdent, and a drag reorder that implicitly switches a list from `Date`/`Title` to `My order`. The auto-hide timer (5 s) does not run while the pointer is over the snackbar or keyboard focus is inside it.
+- **Settings & Storage Maintenance:** Accessible `SettingsModal` opened from the Header gear icon (`Appearance` + `Storage & Maintenance`, built over `src/storage/storageMaintenance.ts`). Shows approximate UTF-8 `localStorage` usage per key category (excluding browser HTTP cache), lists recovery backups newest-first with **Download** (sanitized `.json` filename) and **Delete** actions plus **Delete all backups**, enforces read-only safety when persistence is disabled (keeping **Download** enabled), and provides a cross-tab-safe **Reset all data** flow with an in-app confirmation panel.
 - **Extensibility Roadmap:** Concurrent edits from several tabs are already merged on `localStorage` (schema stays v2, no tombstones; see [Cross-tab merge](#cross-tab-merge-rules)). The async `TaskRepository` interface and `parseWorkspaceSnapshotV2` runtime validator allow drop-in future support for an `IndexedDbTaskRepository`, `BroadcastChannel` and Web Locks (tracked in [#14](https://github.com/fabogit/showcase-google-tasks-clone/issues/14), only if the measured size or save cost demands it), validated JSON Import/Export, and optional offline PWA caching.
 
 ### ⌨️ Keyboard Shortcuts
@@ -93,6 +94,7 @@
 | Task details editor           | `Escape` / `Enter` (title field)    | Close the editor **and save** the changes (autosave, the only button is `Done`)                                                                                                |
 | List and subtask inline forms | `Enter` / `Escape`                  | Create or rename / cancel without saving                                                                                                                                       |
 | Sidebar drawer (mobile)       | `Escape`                            | Close the drawer and return focus to the menu button                                                                                                                           |
+| Settings modal                | `Escape` / `Tab` / `Shift + Tab`    | Close reset confirmation first (refocusing `Reset all data`), then close the dialog (returning focus to Settings); `Tab` cycles inside the dialog trap                         |
 | Reorder drag handle           | `Space` then `↑` / `↓` then `Space` | Pick up, move, and drop task or subtask                                                                                                                                        |
 
 The indent and outdent shortcuts are ignored while the focus is in a text field.
@@ -139,16 +141,15 @@ export interface WorkspaceSnapshotV2 {
 
 #### Browser Storage Keys
 
-| Storage Key                                        | Format                                 | Description                                                                                                                                         |
-| -------------------------------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `googleTasksClone.workspace.v2`                    | `WorkspaceSnapshotV2` (JSON)           | Validated v2 lists and tasks workspace.                                                                                                             |
-| `gugleTascTasks`                                   | `LegacyTaskV1[]` (JSON)                | Legacy v1 task array, automatically migrated to v2 on first load.                                                                                   |
-| `themePreference`                                  | `"light"` \| `"dark"` \| `"system"`    | User theme preference synced across tabs and OS preferences.                                                                                        |
-| `googleTasksClone.workspace.v2.backup-<timestamp>` | Raw string (the unreadable v2 payload) | Copy of a v2 payload that failed validation, written before it is replaced by a fresh or migrated workspace. `<timestamp>` is `Date.now()` at load. |
+| Storage Key                                                    | Format                                 | Description                                                                                                                                                                                                    |
+| -------------------------------------------------------------- | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `googleTasksClone.workspace.v2`                                | `WorkspaceSnapshotV2` (JSON)           | Validated v2 lists and tasks workspace.                                                                                                                                                                        |
+| `themePreference`                                              | `"light"` \| `"dark"` \| `"system"`    | User theme preference synced across tabs and OS preferences (removed on reset, falling back to `"system"`).                                                                                                    |
+| `googleTasksClone.workspace.v2.backup-<timestamp>[-<counter>]` | Raw string (the unreadable v2 payload) | Copy of a v2 payload that failed validation, written before it is replaced by a fresh workspace. Collision-safe numeric `-<counter>` suffix for same-millisecond writes; automatically pruned to keep `N = 3`. |
 
 #### Load Safety (`src/storage/LocalStorageTaskRepository.ts`, `src/hooks/useWorkspace.ts`)
 
-- **Unreadable payload:** the raw text is copied to a backup key before the fallback workspace is saved over it. If the backup cannot be written, the original is left untouched and persistence is disabled for the session.
+- **Unreadable payload:** the raw text is copied to a collision-safe backup key (`-<counter>` suffix on same-millisecond collisions) before the fallback workspace is saved over it. After a successful write, older backups are pruned best-effort so at most `N = 3` remain (the newly written backup is always preserved even if the system clock jumped backwards, and malformed keys sharing the prefix are pruned first). If the backup cannot be written or all collision probes are exhausted, the original is left untouched, existing backups are not pruned, and persistence is disabled for the session.
 - **Newer schema version:** a payload written by a newer version of the app (e.g. after a deploy rollback) is never overwritten: the session starts from a fresh workspace (one default `My Tasks` list, no tasks), shows a warning and does not save (persistence is disabled).
 - **Storage unavailable or access denied at load:** the session starts from a fresh workspace in memory, shows a warning and does not save (persistence is disabled), so that access coming back later cannot make the random initial workspace overwrite the real data.
 - **Failed load:** `load()` is attempted 3 times (initial try plus retries after 250 ms and 500 ms). If all fail, the stored data is left untouched, a warning is shown and persistence is disabled for the session.
@@ -159,7 +160,6 @@ export interface WorkspaceSnapshotV2 {
 > **Other known limitations**
 >
 > - Reopening a parent only reopens subtasks stamped with that completion's exact `completedAt`. A subtask closed by an _earlier_ cascade (e.g. parent completed, one subtask reopened, parent completed again) keeps the older timestamp, so it stays completed when the parent is reopened.
-> - Backup keys (`googleTasksClone.workspace.v2.backup-<timestamp>`) are never deleted by the app; remove them by hand from the browser storage if they pile up.
 > - The "last visited list" used for tasks created from the Starred view lives in memory only: it is lost on reload and the first list is used.
 
 #### Cross-tab merge rules
@@ -181,7 +181,7 @@ Limits to know about:
 - **Clock skew:** timestamps are used only when the same field is edited in both tabs, so a wrong clock cannot undo edits to other fields. But on such a conflict the tab whose clock is ahead always wins.
 - **A completed parent can be reopened:** if one tab completes a task while another adds a subtask to it, the parent comes back open and the completion is lost.
 - **Concurrent reorders are best effort:** the merged order may differ from both tabs' orders. Nothing is lost or duplicated.
-- **If the stored data is wiped** (another tab, or "clear site data"), this tab writes its own copy again on the next change instead of treating the wipe as a deletion of everything. Keep that in mind for any future "reset" feature.
+- **If the stored data is wiped externally** (another tab, or "clear site data"), this tab writes its own copy again on the next change instead of treating the wipe as a deletion of everything. In-app **Reset all data** avoids this by writing a fresh v2 snapshot (with strictly newer `updatedAt`) through the serialized save queue before clearing backups and `themePreference`, so other open tabs converge cleanly to the empty workspace and `"system"` theme.
 
 ---
 

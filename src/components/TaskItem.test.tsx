@@ -288,6 +288,47 @@ describe("TaskItem details editor with remote changes", () => {
     // but the restored value is the current (remote) one.
     expect(title.value).toBe("Remote title");
   });
+
+  it("normalizes surrounding spaces on blur when title changed so remote updates still apply", () => {
+    const { onUpdateTask, rerenderWith } = renderItem();
+
+    const title = screen.getByLabelText<HTMLInputElement>('Edit title for "Buy milk"');
+    fireEvent.change(title, { target: { value: "  Buy oat milk  " } });
+    fireEvent.blur(title);
+
+    expect(onUpdateTask).toHaveBeenCalledWith("t1", { title: "Buy oat milk" });
+
+    rerenderWith(remote({ title: "Buy oat milk" }), true);
+    expect(title.value).toBe("Buy oat milk");
+    rerenderWith(remote({ title: "Remote updated title" }), true);
+    expect(title.value).toBe("Remote updated title");
+  });
+
+  it("normalizes surrounding spaces on blur when trimmed title equals the existing title", () => {
+    const { onUpdateTask, rerenderWith } = renderItem();
+
+    const title = screen.getByLabelText<HTMLInputElement>('Edit title for "Buy milk"');
+    fireEvent.change(title, { target: { value: "Buy milk   " } });
+    fireEvent.blur(title);
+
+    expect(onUpdateTask).not.toHaveBeenCalled();
+    expect(title.value).toBe("Buy milk");
+
+    rerenderWith(remote({ title: "Remote updated title" }), true);
+    expect(title.value).toBe("Remote updated title");
+  });
+
+  it("does not trim titleDraft during visibilitychange flush while typing", () => {
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    renderItem();
+
+    const title = screen.getByLabelText<HTMLInputElement>('Edit title for "Buy milk"');
+    fireEvent.change(title, { target: { value: "Buy milk " } });
+    document.dispatchEvent(new Event("visibilitychange"));
+    vi.restoreAllMocks();
+
+    expect(title.value).toBe("Buy milk ");
+  });
 });
 
 describe("TaskItem date freshness", () => {
