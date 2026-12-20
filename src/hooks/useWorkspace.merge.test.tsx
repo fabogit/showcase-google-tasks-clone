@@ -799,6 +799,268 @@ describe("useWorkspace merging remote changes", () => {
   });
 });
 
+describe("in-flight save rebase and deferred remote event races (#23)", () => {
+  it("does not regress persistedSnapshot or trigger a spurious save when saved === sent resolves after a remote update", async () => {
+    const resolvers: ((result: SaveResult) => void)[] = [];
+    const { result, dispatch, rawEmit, save } = await setup(
+      () => new Promise<SaveResult>((resolve) => resolvers.push(resolve)),
+    );
+
+    dispatch(rename("a", "A local", 5));
+    await waitFor(() => expect(resolvers).toHaveLength(1));
+    const sent = save.mock.calls[0]?.[0];
+    expect(sent).toBeDefined();
+
+    // Tab B already observed S1 and wrote S2_remote descending from it.
+    const remoteS2 = workspace(
+      [
+        task("a", { position: 0, title: "A local", updatedAt: 5 }),
+        task("b", { position: 1, title: "B remote", updatedAt: 6 }),
+      ],
+      6,
+    );
+    act(() => {
+      rawEmit(remoteS2, start);
+    });
+    expect(result.current.state.snapshot).toBe(remoteS2);
+
+    // Now the stale save(S1) resolves with saved === sent.
+    await act(async () => {
+      resolvers[0]?.({ snapshot: sent!, notices: [] });
+      await Promise.resolve();
+    });
+
+    expect(result.current.state.snapshot).toBe(remoteS2);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not loop saves when an equivalent remote clone arrives while save() is in flight", async () => {
+    const resolvers: ((result: SaveResult) => void)[] = [];
+    const { result, dispatch, rawEmit, save } = await setup(
+      () => new Promise<SaveResult>((resolve) => resolvers.push(resolve)),
+    );
+
+    dispatch(rename("a", "A local", 5));
+    await waitFor(() => expect(resolvers).toHaveLength(1));
+    const sent = save.mock.calls[0]?.[0];
+    expect(sent).toBeDefined();
+
+    act(() => {
+      rawEmit(structuredClone(start), start);
+    });
+
+    await act(async () => {
+      resolvers[0]?.({ snapshot: sent!, notices: [] });
+      await Promise.resolve();
+    });
+
+    expect(result.current.state.snapshot).toBe(sent);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("prevents ABA rollback and drops stale notices when saved !== sent resolves after a value-equivalent cloned-base remote event", async () => {
+    const initialA = workspace([
+      task("a", { position: 0, title: "A", updatedAt: 1 }),
+      task("b", { position: 1, title: "b", updatedAt: 1 }),
+    ]);
+    const resolvers: ((result: SaveResult) => void)[] = [];
+    let emit: RemoteChangeListener | undefined;
+    const save = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<SaveResult>>(
+      () => new Promise<SaveResult>((resolve) => resolvers.push(resolve)),
+    );
+    const repository: TaskRepository = {
+      load: () => Promise.resolve({ snapshot: initialA, source: "v2" }),
+      save,
+      subscribe: (listener) => {
+        emit = listener;
+        return () => {};
+      },
+    };
+    const { result } = renderHook(() => useWorkspace(repository));
+    await waitFor(() => expect(result.current.isHydrating).toBe(false));
+
+    act(() => {
+      result.current.dispatch(rename("b", "B local", 5));
+    });
+    await waitFor(() => expect(resolvers).toHaveLength(1));
+
+    // Tab B changed "B" -> "A" at t=20 and emitted with a cloned copy of initialA as base.
+    const remoteR2 = workspace(
+      [
+        task("a", { position: 0, title: "A", updatedAt: 20 }),
+        task("b", { position: 1, title: "b", updatedAt: 1 }),
+      ],
+      20,
+    );
+    act(() => {
+      emit?.(remoteR2, structuredClone(initialA));
+    });
+    expect(result.current.state.snapshot.tasks[0]).toMatchObject({ title: "A", updatedAt: 20 });
+
+    // Stale save(S1) resolves with M1 where a was "B" at t=10 plus a stale notice.
+    const mergedM1 = workspace(
+      [
+        task("a", { position: 0, title: "B", updatedAt: 10 }),
+        task("b", { position: 1, title: "B local", updatedAt: 5 }),
+      ],
+      10,
+    );
+    await act(async () => {
+      resolvers[0]?.({
+        snapshot: mergedM1,
+        notices: [{ kind: "list-kept", listTitle: "Stale list" }],
+        merged: true,
+      });
+      await Promise.resolve();
+    });
+
+    expect(result.current.state.snapshot.tasks[0]).toMatchObject({ title: "A", updatedAt: 20 });
+    expect(result.current.state.snapshot.tasks[1]).toMatchObject({
+      title: "B local",
+      updatedAt: 5,
+    });
+    expect(result.current.storageWarning).toBeNull();
+    // Follow-up save persists the newer merged state rather than rolling back to "B".
+    await waitFor(() => expect(save.mock.calls.length).toBeGreaterThanOrEqual(2));
+    expect(save.mock.calls.at(-1)?.[0].tasks[0]).toMatchObject({ title: "A", updatedAt: 20 });
+  });
+
+  it("defers a misaligned remote event whose base already advanced during an in-flight save until save() settles", async () => {
+    const initialA = workspace([
+      task("a", { position: 0, title: "A", updatedAt: 1 }),
+      task("b", { position: 1, title: "b", updatedAt: 1 }),
+    ]);
+    const mergedM1 = workspace(
+      [
+        task("a", { position: 0, title: "B", updatedAt: 10 }),
+        task("b", { position: 1, title: "b", updatedAt: 1 }),
+      ],
+      10,
+    );
+    let resolveSave: ((result: SaveResult) => void) | undefined;
+    let emit: RemoteChangeListener | undefined;
+    const save = vi.fn<(snapshot: WorkspaceSnapshotV2) => Promise<SaveResult>>(
+      () =>
+        new Promise<SaveResult>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const repository: TaskRepository = {
+      load: () => Promise.resolve({ snapshot: initialA, source: "v2" }),
+      save,
+      subscribe: (listener) => {
+        emit = listener;
+        return () => {};
+      },
+    };
+    const { result } = renderHook(() => useWorkspace(repository));
+    await waitFor(() => expect(result.current.isHydrating).toBe(false));
+
+    // Local edit keeps task a as "A" while changing task b to "B local".
+    act(() => {
+      result.current.dispatch(rename("b", "B local", 5));
+    });
+    await waitFor(() => expect(resolveSave).toBeDefined());
+
+    // Simulate LocalStorageTaskRepository advancing its internal base to M1 before resolving,
+    // followed by a remote storage event based on M1 that only edits task b (keeping a: "B").
+    const remoteR2 = workspace(
+      [
+        task("a", { position: 0, title: "B", updatedAt: 10 }),
+        task("b", { position: 1, title: "B remote", updatedAt: 15 }),
+      ],
+      15,
+    );
+    act(() => {
+      emit?.(remoteR2, mergedM1);
+    });
+
+    // Event is deferred while save(S1) is still in flight.
+    expect(result.current.state.snapshot.tasks[0]?.title).toBe("A");
+    expect(result.current.state.snapshot.tasks[1]?.title).toBe("B local");
+
+    await act(async () => {
+      resolveSave?.({ snapshot: mergedM1, notices: [], merged: true });
+      await Promise.resolve();
+    });
+
+    // After save(S1) commits M1, deferred (R2, M1) flushes cleanly: "B" is preserved, never overwritten by stale "A".
+    expect(result.current.state.snapshot.tasks[0]).toMatchObject({ title: "B", updatedAt: 10 });
+    expect(result.current.state.snapshot.tasks[1]).toMatchObject({
+      title: "B remote",
+      updatedAt: 15,
+    });
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("flushes buffered deferred remote events even when the in-flight save() rejects", async () => {
+    let rejectSave: ((reason: unknown) => void) | undefined;
+    const { result, dispatch, rawEmit } = await setup(
+      () =>
+        new Promise<SaveResult>((_resolve, reject) => {
+          rejectSave = reject;
+        }),
+    );
+
+    dispatch(rename("a", "A local", 5));
+    await waitFor(() => expect(rejectSave).toBeDefined());
+
+    const otherBase = workspace([
+      task("a", { position: 0, title: "A other", updatedAt: 2 }),
+      task("b", { position: 1, title: "b", updatedAt: 1 }),
+    ]);
+    const deferredRemote = workspace(
+      [
+        task("a", { position: 0, title: "A other", updatedAt: 2 }),
+        task("b", { position: 1, title: "B deferred", updatedAt: 12 }),
+      ],
+      12,
+    );
+    act(() => {
+      rawEmit(deferredRemote, otherBase);
+    });
+
+    // Still deferred until save() rejects.
+    expect(result.current.state.snapshot.tasks[1]?.title).toBe("b");
+
+    await act(async () => {
+      rejectSave?.(new StorageError("QUOTA_EXCEEDED", "full"));
+      await Promise.resolve();
+    });
+
+    expect(result.current.storageWarning).toContain("Storage quota exceeded");
+    expect(result.current.state.snapshot.tasks[1]?.title).toBe("B deferred");
+  });
+
+  it("aborts pre-save microtask when an aligned remote event arrives before activeRepository.save() starts", async () => {
+    const { result, rawEmit, save } = await setup(kept);
+    const remote = workspace(
+      [task("a", { position: 0 }), task("b", { position: 1, title: "B remote", updatedAt: 6 })],
+      6,
+    );
+
+    // Synchronous act() commits the local edit and schedules persistLatest as a microtask.
+    // A second synchronous act() delivers the aligned remote event before save() starts.
+    act(() => {
+      result.current.dispatch(rename("a", "A local", 5));
+    });
+    expect(save).not.toHaveBeenCalled();
+    act(() => {
+      rawEmit(remote, start);
+    });
+
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0]?.[0].tasks.map((item) => item.title)).toEqual([
+      "A local",
+      "B remote",
+    ]);
+    expect(result.current.state.snapshot.tasks.map((item) => item.title)).toEqual([
+      "A local",
+      "B remote",
+    ]);
+  });
+});
+
 describe("two tabs sharing one storage", () => {
   const KEY = WORKSPACE_V2_STORAGE_KEY;
 
