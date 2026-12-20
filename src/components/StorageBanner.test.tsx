@@ -30,16 +30,14 @@ describe("StorageBanner", () => {
 
     expect(screen.getByRole("alert")).toHaveTextContent("Something happened.");
     expect(screen.queryByRole("button", { name: /copy/i })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss storage warning" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
   it("hides the dismiss button while persistence is disabled", () => {
     renderBanner({ persistence: "disabled" });
 
-    expect(
-      screen.queryByRole("button", { name: "Dismiss storage warning" }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Dismiss notice" })).not.toBeInTheDocument();
   });
 
   it("copies the discarded draft and confirms with 'Copied'", async () => {

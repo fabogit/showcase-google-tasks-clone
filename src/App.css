@@ -348,6 +348,29 @@
   font-size: 12px;
 }
 
+.storage-banner-copy-button {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--md-radius-pill);
+  border: 1px solid var(--md-sys-color-warning-border);
+  background-color: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color var(--md-transition-fast);
+}
+
+.storage-banner-copy-button:hover {
+  background-color: var(--md-sys-color-hover);
+}
+
+.storage-banner-copy-button:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
 .tasks-card {
   width: 100%;
   max-width: 720px;

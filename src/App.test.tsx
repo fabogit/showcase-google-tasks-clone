@@ -722,7 +722,7 @@ describe("App Google Tasks core workflows", () => {
     expect(alert).toHaveTextContent(/corrupted/i);
     expect(screen.getByText("No tasks yet. Add one!")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Dismiss storage warning" }));
+    await user.click(screen.getByRole("button", { name: "Dismiss notice" }));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
@@ -815,7 +815,7 @@ describe("App Google Tasks core workflows", () => {
       expect(writeText).toHaveBeenCalledWith("Unsweetened");
       expect(await screen.findByText("Copied")).toBeInTheDocument();
 
-      await user.click(screen.getByRole("button", { name: "Dismiss storage warning" }));
+      await user.click(screen.getByRole("button", { name: "Dismiss notice" }));
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
       expect(
         screen.queryByRole("button", { name: "Copy discarded changes" }),
