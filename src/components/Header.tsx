@@ -1,6 +1,6 @@
 import type { ReactElement, Ref } from "react";
 import { isThemePreference, type ThemePreference } from "../hooks/useTheme";
-import { CloseIcon, MenuIcon, SearchIcon, TasksLogoIcon } from "./Icons";
+import { CloseIcon, MenuIcon, SearchIcon, SettingsIcon, TasksLogoIcon } from "./Icons";
 
 interface HeaderProps {
   readonly searchQuery: string;
@@ -10,6 +10,8 @@ interface HeaderProps {
   readonly isSidebarOpen: boolean;
   readonly onToggleSidebar: () => void;
   readonly menuButtonRef?: Ref<HTMLButtonElement>;
+  readonly onOpenSettings: () => void;
+  readonly settingsButtonRef?: Ref<HTMLButtonElement>;
 }
 
 export function Header({
@@ -20,6 +22,8 @@ export function Header({
   isSidebarOpen,
   onToggleSidebar,
   menuButtonRef,
+  onOpenSettings,
+  settingsButtonRef,
 }: HeaderProps): ReactElement {
   return (
     <header className="app-header">
@@ -86,6 +90,17 @@ export function Header({
             <option value="system">System</option>
           </select>
         </div>
+        <button
+          ref={settingsButtonRef}
+          type="button"
+          className="icon-button"
+          onClick={onOpenSettings}
+          aria-label="Open settings"
+          aria-haspopup="dialog"
+          title="Settings"
+        >
+          <SettingsIcon />
+        </button>
       </div>
     </header>
   );
