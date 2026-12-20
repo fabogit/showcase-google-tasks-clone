@@ -172,6 +172,142 @@ describe("LocalStorageTaskRepository", () => {
       expect(result.warning).toContain("could not be backed up");
       expect(storage.getItem(WORKSPACE_V2_STORAGE_KEY)).toBe("{broken");
     });
+
+    it("appends numeric collision suffixes when same-millisecond backup keys already exist", async () => {
+      const storage = createMemoryStorage({
+        [WORKSPACE_V2_STORAGE_KEY]: "{broken-3",
+        [BACKUP_KEY]: "{broken-1",
+        [`${BACKUP_KEY}-1`]: "{broken-2",
+      });
+
+      const result = await createRepo(storage).load();
+
+      expect(result.persistence ?? "enabled").toBe("enabled");
+      expect(result.warning).toContain(`${BACKUP_KEY}-2`);
+      expect(storage.getItem(BACKUP_KEY)).toBe("{broken-1");
+      expect(storage.getItem(`${BACKUP_KEY}-1`)).toBe("{broken-2");
+      expect(storage.getItem(`${BACKUP_KEY}-2`)).toBe("{broken-3");
+    });
+
+    it("returns disabled and does not overwrite or prune when collision probes are exhausted", async () => {
+      const initial: Record<string, string> = {
+        [WORKSPACE_V2_STORAGE_KEY]: "{broken-latest",
+        [BACKUP_KEY]: "{existing-0",
+      };
+      for (let counter = 1; counter <= 1000; counter += 1) {
+        initial[`${BACKUP_KEY}-${counter}`] = `{existing-${counter}`;
+      }
+      const storage = createMemoryStorage(initial);
+      const removeSpy = vi.spyOn(storage, "removeItem");
+
+      const result = await createRepo(storage).load();
+
+      expect(result.persistence).toBe("disabled");
+      expect(result.warning).toContain("could not be backed up");
+      expect(storage.getItem(WORKSPACE_V2_STORAGE_KEY)).toBe("{broken-latest");
+      expect(storage.getItem(BACKUP_KEY)).toBe("{existing-0");
+      expect(removeSpy).not.toHaveBeenCalled();
+    });
+
+    it("prunes older backups to keep at most 3, dropping malformed keys first", async () => {
+      const p = WORKSPACE_V2_BACKUP_KEY_PREFIX;
+      const storage = createMemoryStorage({
+        [WORKSPACE_V2_STORAGE_KEY]: "{broken-new",
+        [`${p}corrupt`]: "bad",
+        [`${p}100`]: "old-100",
+        [`${p}200`]: "old-200",
+      });
+
+      const result = await createRepo(storage).load();
+
+      expect(result.persistence ?? "enabled").toBe("enabled");
+      expect(storage.getItem(BACKUP_KEY)).toBe("{broken-new");
+      expect(storage.getItem(`${p}200`)).toBe("old-200");
+      expect(storage.getItem(`${p}100`)).toBe("old-100");
+      expect(storage.getItem(`${p}corrupt`)).toBeNull();
+    });
+
+    it("never prunes the backup just written even when the clock jumps backwards", async () => {
+      const p = WORKSPACE_V2_BACKUP_KEY_PREFIX;
+      const storage = createMemoryStorage({
+        [WORKSPACE_V2_STORAGE_KEY]: "{broken-backward",
+        [`${p}500`]: "newer-500",
+        [`${p}600`]: "newer-600",
+        [`${p}700`]: "newer-700",
+      });
+
+      const result = await createRepo(storage).load();
+
+      expect(result.persistence ?? "enabled").toBe("enabled");
+      expect(storage.getItem(BACKUP_KEY)).toBe("{broken-backward");
+      expect(storage.getItem(`${p}700`)).toBe("newer-700");
+      expect(storage.getItem(`${p}600`)).toBe("newer-600");
+      expect(storage.getItem(`${p}500`)).toBeNull();
+    });
+
+    it("does not prune existing backups when writing the new backup fails", async () => {
+      const p = WORKSPACE_V2_BACKUP_KEY_PREFIX;
+      const storage = createMemoryStorage({
+        [WORKSPACE_V2_STORAGE_KEY]: "{broken",
+        [`${p}100`]: "b1",
+        [`${p}200`]: "b2",
+        [`${p}250`]: "b3",
+        [`${p}280`]: "b4",
+      });
+      const originalSetItem = storage.setItem.bind(storage);
+      storage.setItem = (key, value) => {
+        if (key.startsWith(p)) {
+          throw new DOMException("Full", "QuotaExceededError");
+        }
+        originalSetItem(key, value);
+      };
+
+      const result = await createRepo(storage).load();
+
+      expect(result.persistence).toBe("disabled");
+      expect(storage.getItem(`${p}100`)).toBe("b1");
+      expect(storage.getItem(`${p}200`)).toBe("b2");
+      expect(storage.getItem(`${p}250`)).toBe("b3");
+      expect(storage.getItem(`${p}280`)).toBe("b4");
+    });
+
+    it("swallows pruning errors after a successful backup write", async () => {
+      const p = WORKSPACE_V2_BACKUP_KEY_PREFIX;
+      const storage = createMemoryStorage({
+        [WORKSPACE_V2_STORAGE_KEY]: "{broken",
+        [`${p}100`]: "b1",
+        [`${p}200`]: "b2",
+        [`${p}250`]: "b3",
+      });
+      storage.removeItem = () => {
+        throw new DOMException("Blocked", "SecurityError");
+      };
+
+      const result = await createRepo(storage).load();
+
+      expect(result.persistence ?? "enabled").toBe("enabled");
+      expect(result.warning).toContain(BACKUP_KEY);
+      expect(storage.getItem(BACKUP_KEY)).toBe("{broken");
+    });
+
+    it("never prunes backups when a newer schema disables persistence", async () => {
+      const p = WORKSPACE_V2_BACKUP_KEY_PREFIX;
+      const storage = createMemoryStorage({
+        [WORKSPACE_V2_STORAGE_KEY]: JSON.stringify({ schemaVersion: 9 }),
+        [`${p}100`]: "b1",
+        [`${p}200`]: "b2",
+        [`${p}300`]: "b3",
+        [`${p}400`]: "b4",
+      });
+
+      const result = await createRepo(storage).load();
+
+      expect(result.persistence).toBe("disabled");
+      expect(storage.getItem(`${p}100`)).toBe("b1");
+      expect(storage.getItem(`${p}200`)).toBe("b2");
+      expect(storage.getItem(`${p}300`)).toBe("b3");
+      expect(storage.getItem(`${p}400`)).toBe("b4");
+    });
   });
 
   it("falls back to memory-only fresh workspace when storage is unavailable or throws", async () => {
