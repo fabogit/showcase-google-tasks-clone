@@ -724,3 +724,151 @@ describe("useWorkspace remote deletion of a task being edited", () => {
     expect(result.current.recoverableDraft).toBe("A\n\n---\n\nB");
   });
 });
+
+describe("useWorkspace resetWorkspace", () => {
+  it("returns false and never calls save() while hydrating or when persistence is disabled", async () => {
+    let resolveLoad: ((value: LoadWorkspaceResult) => void) | undefined;
+    const { repository, save } = createMockRepository(
+      () =>
+        new Promise<LoadWorkspaceResult>((resolve) => {
+          resolveLoad = resolve;
+        }),
+    );
+
+    const { result } = renderHook(() => useWorkspace(repository));
+    expect(result.current.isHydrating).toBe(true);
+
+    let resetWhileHydrating = true;
+    await act(async () => {
+      resetWhileHydrating = await result.current.resetWorkspace();
+    });
+    expect(resetWhileHydrating).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveLoad?.({
+        snapshot: freshSnapshot(),
+        source: "fresh",
+        persistence: "disabled",
+        warning: "Read only",
+      });
+    });
+    await waitFor(() => expect(result.current.isHydrating).toBe(false));
+
+    let resetWhileDisabled = true;
+    await act(async () => {
+      resetWhileDisabled = await result.current.resetWorkspace();
+    });
+    expect(resetWhileDisabled).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("writes a fresh workspace with strictly newer updatedAt and clears local state on success", async () => {
+    const futureSnapshot = createEmptyWorkspace({
+      now: () => Date.now() + 60_000,
+      createId: () => "list-future",
+    });
+    const { repository, save } = createMockRepository(() =>
+      Promise.resolve({ snapshot: futureSnapshot, source: "v2" }),
+    );
+    const { result } = renderHook(() => useWorkspace(repository));
+    await waitFor(() => expect(result.current.isHydrating).toBe(false));
+
+    act(() => {
+      result.current.dispatch({
+        type: "ADD_TASK",
+        id: "t1",
+        listId: "list-future",
+        title: "Keep or reset",
+        now: futureSnapshot.updatedAt + 5,
+      });
+    });
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      result.current.dispatch({
+        type: "DELETE_TASK",
+        taskId: "t1",
+        now: futureSnapshot.updatedAt + 10,
+        undoId: "u1",
+      });
+    });
+    expect(result.current.state.undoEntry).not.toBeNull();
+
+    let didReset = false;
+    await act(async () => {
+      didReset = await result.current.resetWorkspace();
+    });
+
+    expect(didReset).toBe(true);
+    const resetArg = save.mock.lastCall?.[0];
+    expect(resetArg).toBeDefined();
+    expect(resetArg?.tasks).toEqual([]);
+    expect(resetArg?.lists).toHaveLength(1);
+    expect(resetArg?.updatedAt).toBeGreaterThan(futureSnapshot.updatedAt + 10);
+    expect(result.current.state.undoEntry).toBeNull();
+    expect(result.current.storageWarning).toBeNull();
+    expect(result.current.recoverableDraft).toBeNull();
+  });
+
+  it("preserves existing state and disables persistence on UNSUPPORTED_SCHEMA reset failure", async () => {
+    const initial = createEmptyWorkspace({ now: () => 10, createId: () => "list-1" });
+    const withTask: WorkspaceSnapshotV2 = {
+      ...initial,
+      tasks: [
+        {
+          id: "t1",
+          listId: "list-1",
+          parentId: null,
+          title: "Existing task",
+          notes: "",
+          dueDate: null,
+          isCompleted: false,
+          isStarred: false,
+          position: 0,
+          createdAt: 10,
+          updatedAt: 10,
+          completedAt: null,
+        },
+      ],
+    };
+    const { repository, save } = createMockRepository(() =>
+      Promise.resolve({ snapshot: withTask, source: "v2" }),
+    );
+    save.mockRejectedValueOnce(new StorageError("UNSUPPORTED_SCHEMA", "Newer schema"));
+
+    const { result } = renderHook(() => useWorkspace(repository));
+    await waitFor(() => expect(result.current.isHydrating).toBe(false));
+
+    let didReset = true;
+    await act(async () => {
+      didReset = await result.current.resetWorkspace();
+    });
+
+    expect(didReset).toBe(false);
+    expect(result.current.persistence).toBe("disabled");
+    expect(result.current.state.snapshot.tasks.map((t) => t.title)).toEqual(["Existing task"]);
+    expect(result.current.storageWarning).toMatch(/newer version/i);
+  });
+
+  it("returns false and keeps workspace intact on QUOTA_EXCEEDED reset failure", async () => {
+    const initial = createEmptyWorkspace({ now: () => 10, createId: () => "list-1" });
+    const { repository, save } = createMockRepository(() =>
+      Promise.resolve({ snapshot: initial, source: "v2" }),
+    );
+    save.mockRejectedValueOnce(new StorageError("QUOTA_EXCEEDED", "Quota full"));
+
+    const { result } = renderHook(() => useWorkspace(repository));
+    await waitFor(() => expect(result.current.isHydrating).toBe(false));
+
+    let didReset = true;
+    await act(async () => {
+      didReset = await result.current.resetWorkspace();
+    });
+
+    expect(didReset).toBe(false);
+    expect(result.current.persistence).toBe("enabled");
+    expect(result.current.state.snapshot.lists[0].id).toBe("list-1");
+    expect(result.current.storageWarning).toMatch(/quota/i);
+  });
+});

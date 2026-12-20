@@ -37,6 +37,12 @@ export interface UseWorkspaceResult {
   readonly recoverableDraft: string | null;
   readonly dismissStorageWarning: () => void;
   /**
+   * Replaces the stored workspace with a fresh empty snapshot (serialized on the save queue).
+   * Resolves to `true` only when the reset write succeeded; returns `false` on guard block,
+   * cancellation, or storage error (leaving existing data untouched).
+   */
+  readonly resetWorkspace: () => Promise<boolean>;
+  /**
    * Call before applying an update from the details editor. Returns `true` when the task
    * was deleted in another tab: the update must then be dropped, and a warning carrying
    * the discarded title/notes is shown instead of losing them silently.
@@ -167,6 +173,11 @@ type WorkspaceSyncAction =
       readonly merged: boolean;
       readonly saveRemoteEpoch: number;
     }
+  | {
+      readonly type: "SYNC_RESET_SUCCEEDED";
+      readonly snapshot: WorkspaceSnapshotV2;
+      readonly notices: readonly MergeNotice[];
+    }
   | { readonly type: "SYNC_BUMP_SAVE_TICK" }
   | {
       readonly type: "SYNC_SAVE_FAILED";
@@ -191,6 +202,8 @@ interface PersistSession {
   isSaving: boolean;
   saveStarted: boolean;
   preSaveRemoteCount: number;
+  pendingResetCount: number;
+  lastSavedUpdatedAt: number;
   deferredEvents: DeferredRemoteEvent[];
 }
 
@@ -495,6 +508,20 @@ function workspaceSyncReducer(
       }
     }
 
+    case "SYNC_RESET_SUCCEEDED":
+      return {
+        ...state,
+        workspace: createInitialWorkspaceState(action.snapshot),
+        persistedSnapshot: action.snapshot,
+        remotelyDeletedTasks: EMPTY_DELETED_TASKS,
+        saveWarning: null,
+        mergeNotices: appendMergeNotices([], action.notices),
+        discardedDrafts: EMPTY_DISCARDED_DRAFTS,
+        failedSave: null,
+        saveTick: state.saveTick + 1,
+        remoteEpoch: state.remoteEpoch + 1,
+      };
+
     case "SYNC_BUMP_SAVE_TICK":
       return {
         ...state,
@@ -559,6 +586,29 @@ interface ExecutePersistLatestParams {
   readonly dispatchSync: React.Dispatch<WorkspaceSyncAction>;
 }
 
+function drainDeferredEvents(
+  session: PersistSession,
+  dispatchSync: React.Dispatch<WorkspaceSyncAction>,
+): void {
+  if (session.cancelled) {
+    session.deferredEvents.length = 0;
+    return;
+  }
+  if (session.deferredEvents.length > 0) {
+    const pending = session.deferredEvents.splice(0);
+    for (const event of pending) {
+      if (session.cancelled) {
+        break;
+      }
+      dispatchSync({
+        type: "SYNC_MERGE_REMOTE",
+        remote: event.remote,
+        base: event.base,
+      });
+    }
+  }
+}
+
 /**
  * Runs a single queued save and drains any deferred remote events on exit.
  * Kept outside `useWorkspace` because React Compiler does not analyze `try`/`finally` without `catch`.
@@ -575,7 +625,7 @@ async function executePersistLatest({
   try {
     const target = getTarget();
     const sent = target.snapshot;
-    if (session.cancelled) {
+    if (session.cancelled || session.pendingResetCount > 0) {
       return;
     }
     if (session.preSaveRemoteCount !== expectedPreSaveRemoteCount) {
@@ -600,6 +650,7 @@ async function executePersistLatest({
       if (session.cancelled) {
         return;
       }
+      session.lastSavedUpdatedAt = Math.max(session.lastSavedUpdatedAt, result.snapshot.updatedAt);
       session.isSaving = false;
       session.saveStarted = false;
       dispatchSync({
@@ -631,21 +682,93 @@ async function executePersistLatest({
   } finally {
     session.isSaving = false;
     session.saveStarted = false;
-    if (session.cancelled) {
-      session.deferredEvents.length = 0;
-    } else if (session.deferredEvents.length > 0) {
-      const pending = session.deferredEvents.splice(0);
-      for (const event of pending) {
-        if (session.cancelled) {
-          break;
-        }
-        dispatchSync({
-          type: "SYNC_MERGE_REMOTE",
-          remote: event.remote,
-          base: event.base,
-        });
-      }
+    drainDeferredEvents(session, dispatchSync);
+  }
+}
+
+interface ExecuteResetWorkspaceParams {
+  readonly repository: TaskRepository;
+  readonly session: PersistSession;
+  readonly getIsHydrating: () => boolean;
+  readonly getTarget: () => PersistTarget;
+  readonly getPersistence: () => PersistenceStatus;
+  readonly disablePersistence: () => void;
+  readonly dispatchSync: React.Dispatch<WorkspaceSyncAction>;
+}
+
+/**
+ * Runs a queued workspace reset and drains deferred remote events on exit.
+ * Kept outside `useWorkspace` because React Compiler does not analyze `try`/`finally` without `catch`.
+ */
+async function executeResetWorkspace({
+  repository,
+  session,
+  getIsHydrating,
+  getTarget,
+  getPersistence,
+  disablePersistence,
+  dispatchSync,
+}: ExecuteResetWorkspaceParams): Promise<boolean> {
+  try {
+    const target = getTarget();
+    if (
+      session.cancelled ||
+      getIsHydrating() ||
+      getPersistence() === "disabled" ||
+      target.persistence === "disabled"
+    ) {
+      return false;
     }
+
+    const prevUpdatedAt = Math.max(
+      target.snapshot.updatedAt,
+      target.persistedSnapshot?.updatedAt ?? 0,
+      session.lastSavedUpdatedAt,
+    );
+    const fresh = createEmptyWorkspace({
+      now: () => Math.max(Date.now(), prevUpdatedAt + 1),
+    });
+
+    session.isSaving = true;
+    session.saveStarted = true;
+    try {
+      const result = await repository.save(fresh);
+      if (session.cancelled) {
+        return false;
+      }
+      session.lastSavedUpdatedAt = Math.max(session.lastSavedUpdatedAt, result.snapshot.updatedAt);
+      session.isSaving = false;
+      session.saveStarted = false;
+      dispatchSync({
+        type: "SYNC_RESET_SUCCEEDED",
+        snapshot: result.snapshot,
+        notices: result.notices,
+      });
+      return true;
+    } catch (error) {
+      if (session.cancelled) {
+        return false;
+      }
+      session.isSaving = false;
+      session.saveStarted = false;
+      const shouldDisablePersistence =
+        error instanceof StorageError && error.code === "UNSUPPORTED_SCHEMA";
+      if (shouldDisablePersistence) {
+        disablePersistence();
+      }
+      dispatchSync({
+        type: "SYNC_SAVE_FAILED",
+        sent: target.snapshot,
+        warning: formatStorageSaveError(error),
+        disablePersistence: shouldDisablePersistence,
+      });
+      return false;
+    }
+  } finally {
+    session.isSaving = false;
+    session.saveStarted = false;
+    session.pendingResetCount = Math.max(0, session.pendingResetCount - 1);
+    drainDeferredEvents(session, dispatchSync);
   }
 }
 
@@ -667,6 +790,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   const [hydratedRepository, setHydratedRepository] = useState<TaskRepository | null>(null);
 
   const isHydrating = hydratedRepository !== activeRepository;
+  const isHydratingRef = useRef<boolean>(isHydrating);
   const persistenceRef = useRef<PersistenceStatus>(syncState.persistence);
   // Saves run one at a time: a second save started while one is pending would not know what the
   // first one merged in and could write the other tab's changes away.
@@ -687,6 +811,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   });
 
   useLayoutEffect(() => {
+    isHydratingRef.current = isHydrating;
     persistenceRef.current = syncState.persistence;
     remotelyDeletedTasksRef.current = syncState.remotelyDeletedTasks;
     latestPersistTargetRef.current = {
@@ -697,6 +822,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
       remoteEpoch: syncState.remoteEpoch,
     };
   }, [
+    isHydrating,
     syncState.failedSave,
     syncState.persistedSnapshot,
     syncState.persistence,
@@ -711,6 +837,8 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
       isSaving: false,
       saveStarted: false,
       preSaveRemoteCount: 0,
+      pendingResetCount: 0,
+      lastSavedUpdatedAt: 0,
       deferredEvents: [],
     };
     activeSessionRef.current = session;
@@ -807,7 +935,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
       return;
     }
     const session = activeSessionRef.current;
-    if (!session || session.cancelled || session.isSaving) {
+    if (!session || session.cancelled || session.isSaving || session.pendingResetCount > 0) {
       return;
     }
     session.isSaving = true;
@@ -821,7 +949,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   useEffect(() => {
     return activeRepository.subscribe((remote, base) => {
       const session = activeSessionRef.current;
-      if (session && !session.cancelled && session.isSaving) {
+      if (session && !session.cancelled && (session.isSaving || session.pendingResetCount > 0)) {
         const persisted = latestPersistTargetRef.current.persistedSnapshot;
         const misalignedBase = persisted !== null && !areWorkspacesEquivalent(base, persisted);
         if (session.deferredEvents.length > 0 || misalignedBase) {
@@ -839,6 +967,35 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   const dismissStorageWarning = useCallback(() => {
     dispatchSync({ type: "SYNC_DISMISS_WARNINGS" });
   }, []);
+
+  const resetWorkspace = useCallback((): Promise<boolean> => {
+    const session = activeSessionRef.current;
+    if (
+      isHydratingRef.current ||
+      persistenceRef.current === "disabled" ||
+      !session ||
+      session.cancelled
+    ) {
+      return Promise.resolve(false);
+    }
+
+    session.pendingResetCount += 1;
+    const resetPromise = saveQueueRef.current.then(() =>
+      executeResetWorkspace({
+        repository: activeRepository,
+        session,
+        getIsHydrating: () => isHydratingRef.current,
+        getTarget: () => latestPersistTargetRef.current,
+        getPersistence: () => persistenceRef.current,
+        disablePersistence: () => {
+          persistenceRef.current = "disabled";
+        },
+        dispatchSync,
+      }),
+    );
+    saveQueueRef.current = resetPromise.then(() => undefined);
+    return resetPromise;
+  }, [activeRepository]);
 
   const rejectEditOfRemotelyDeletedTask = useCallback(
     (taskId: string, patch: DraftPatch): boolean => {
@@ -883,6 +1040,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     persistence,
     recoverableDraft,
     dismissStorageWarning,
+    resetWorkspace,
     rejectEditOfRemotelyDeletedTask,
   };
 }

@@ -38,13 +38,31 @@ function writeStoredThemePreference(preference: ThemePreference): void {
   }
 }
 
+function removeStoredThemePreference(): void {
+  try {
+    localStorage.removeItem(THEME_STORAGE_KEY);
+  } catch {
+    // Ignore storage removal errors in restricted browsing contexts.
+  }
+}
+
 /**
  * Manages the application's tri-state theme (`light` | `dark` | `system`),
  * safely persisting preferences and syncing across OS changes and browser tabs.
  */
-export const useTheme = (): [ThemePreference, (theme: ThemePreference) => void] => {
-  const [themePreference, setThemePreference] =
+export const useTheme = (): [ThemePreference, (theme: ThemePreference) => void, () => void] => {
+  const [themePreference, setThemePreferenceState] =
     useState<ThemePreference>(readStoredThemePreference);
+
+  const setThemePreference = useCallback((theme: ThemePreference) => {
+    writeStoredThemePreference(theme);
+    setThemePreferenceState(theme);
+  }, []);
+
+  const resetThemePreference = useCallback(() => {
+    removeStoredThemePreference();
+    setThemePreferenceState("system");
+  }, []);
 
   const applyTheme = useCallback((theme: AppliedTheme) => {
     if (typeof document === "undefined") {
@@ -61,7 +79,6 @@ export const useTheme = (): [ThemePreference, (theme: ThemePreference) => void] 
       themePreference === "system" ? getSystemTheme() : themePreference;
 
     applyTheme(actualTheme);
-    writeStoredThemePreference(themePreference);
 
     const mediaQuery =
       typeof window !== "undefined" && typeof window.matchMedia === "function"
@@ -77,8 +94,12 @@ export const useTheme = (): [ThemePreference, (theme: ThemePreference) => void] 
     mediaQuery?.addEventListener("change", handleSystemChange);
 
     const handleStorageChange = (event: StorageEvent) => {
+      if (event.key === null || (event.key === THEME_STORAGE_KEY && event.newValue === null)) {
+        setThemePreferenceState("system");
+        return;
+      }
       if (event.key === THEME_STORAGE_KEY && isThemePreference(event.newValue)) {
-        setThemePreference(event.newValue);
+        setThemePreferenceState(event.newValue);
       }
     };
 
@@ -94,5 +115,5 @@ export const useTheme = (): [ThemePreference, (theme: ThemePreference) => void] 
     };
   }, [themePreference, applyTheme]);
 
-  return [themePreference, setThemePreference];
+  return [themePreference, setThemePreference, resetThemePreference];
 };
