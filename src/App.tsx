@@ -13,7 +13,8 @@ import { UndoSnackbar } from "./components/UndoSnackbar";
 import { isSortMode } from "./domain/schema";
 import { selectGlobalSearchResults, selectStarredTasks } from "./domain/selectors";
 import { createStableListGroupsSelector } from "./domain/stableListGroups";
-import type { SortMode } from "./domain/types";
+import type { SortMode, WorkspaceSnapshotV2 } from "./domain/types";
+import { usePruningPolicy } from "./hooks/usePruningPolicy";
 import { useTheme } from "./hooks/useTheme";
 import { useWorkspace } from "./hooks/useWorkspace";
 import { deleteAllBackups } from "./storage/storageMaintenance";
@@ -45,12 +46,14 @@ async function runGuardedReset(
 
 function App({ repository }: AppProps): ReactElement {
   const [themePreference, setThemePreference, resetThemePreference] = useTheme();
+  const [pruningPolicy, setPruningPolicy, resetPruningPolicy] = usePruningPolicy();
   const {
     state,
     dispatch,
     isHydrating,
     storageWarning,
     persistence,
+    persistVersion,
     recoverableDraft,
     dismissStorageWarning,
     resetWorkspace,
@@ -341,6 +344,42 @@ function App({ repository }: AppProps): ReactElement {
     setIsSettingsOpen(false);
   };
 
+  const handleImportWorkspace = (snapshot: WorkspaceSnapshotV2) => {
+    if (isHydrating || persistence === "disabled" || isResettingRef.current) {
+      return;
+    }
+    flushActiveEditorDraft();
+    setExpandedTaskId(null);
+    setSearchQuery("");
+    setSelectedView(null);
+    setLastVisitedListId(null);
+    dispatch({
+      type: "REPLACE_WORKSPACE",
+      snapshot,
+      now: Date.now(),
+      undoId: createId(),
+    });
+  };
+
+  const handlePruneCompleted = (taskIds: readonly string[]) => {
+    if (
+      isHydrating ||
+      persistence === "disabled" ||
+      isResettingRef.current ||
+      taskIds.length === 0
+    ) {
+      return;
+    }
+    flushActiveEditorDraft();
+    setExpandedTaskId(null);
+    dispatch({
+      type: "PRUNE_COMPLETED_TASKS",
+      taskIds,
+      now: Date.now(),
+      undoId: createId(),
+    });
+  };
+
   const handleResetAllData = async (): Promise<boolean> => {
     if (isHydrating || persistence === "disabled" || isResettingRef.current) {
       return false;
@@ -349,6 +388,7 @@ function App({ repository }: AppProps): ReactElement {
     if (didReset) {
       deleteAllBackups();
       resetThemePreference();
+      resetPruningPolicy();
       setExpandedTaskId(null);
       setSelectedView(null);
       setLastVisitedListId(null);
@@ -541,6 +581,12 @@ function App({ repository }: AppProps): ReactElement {
         <SettingsModal
           themePreference={themePreference}
           onThemePreferenceChange={setThemePreference}
+          workspaceSnapshot={state.snapshot}
+          persistVersion={persistVersion}
+          onImportWorkspace={handleImportWorkspace}
+          pruningPolicy={pruningPolicy}
+          onPruningPolicyChange={setPruningPolicy}
+          onPruneCompleted={handlePruneCompleted}
           persistence={persistence}
           isHydrating={isHydrating}
           onResetAllData={handleResetAllData}
