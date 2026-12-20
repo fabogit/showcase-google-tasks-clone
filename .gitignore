@@ -27,4 +27,5 @@ coverage
 # Local agent tooling
 .agents/
 .claude/
+docs/
 skills-lock.json

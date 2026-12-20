@@ -11,13 +11,13 @@ import { defineConfig } from "vite-plus";
 export default defineConfig({
   plugins: [react({ compiler: true })],
   fmt: {
-    ignorePatterns: ["dist/**", "coverage/**", ".agents/**", ".claude/**"],
+    ignorePatterns: ["dist/**", "coverage/**", ".agents/**", ".claude/**", "docs/**"],
     semi: true,
     singleQuote: false,
     sortPackageJson: true,
   },
   lint: {
-    ignorePatterns: ["dist/**", "coverage/**", ".agents/**", ".claude/**"],
+    ignorePatterns: ["dist/**", "coverage/**", ".agents/**", ".claude/**", "docs/**"],
     plugins: ["eslint", "typescript", "oxc", "react", "jsx-a11y", "vitest"],
     options: {
       typeAware: true,
