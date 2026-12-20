@@ -3,6 +3,9 @@ import { isRecord } from "../utils/isRecord";
 import { isCalendarDate } from "./calendarDate";
 import {
   DEFAULT_LIST_TITLE,
+  MAX_LIST_TITLE_LENGTH,
+  MAX_TASK_NOTES_LENGTH,
+  MAX_TASK_TITLE_LENGTH,
   WORKSPACE_SCHEMA_VERSION,
   type SortMode,
   type TaskEntity,
@@ -103,9 +106,28 @@ export function normalizeTaskPositions(tasks: readonly TaskEntity[]): TaskEntity
   });
 }
 
-function parseTaskListEntity(raw: unknown): TaskListEntity | null {
+export interface ParseWorkspaceDiagnosticsOptions {
+  /** When `true`, clamps titles (after trim) and notes to `MAX_*_LENGTH` and reports warnings. */
+  readonly enforceLengthLimits?: boolean;
+}
+
+export interface ParsedWorkspaceDiagnostics {
+  readonly snapshot: WorkspaceSnapshotV2 | null;
+  readonly warnings: readonly string[];
+}
+
+function pluralize(count: number, singular: string, plural = `${singular}s`): string {
+  return count === 1 ? singular : plural;
+}
+
+interface ParsedListOutcome {
+  readonly list: TaskListEntity | null;
+  readonly titleClamped: boolean;
+}
+
+function parseTaskListEntity(raw: unknown, enforceLengthLimits: boolean): ParsedListOutcome {
   if (!isRecord(raw)) {
-    return null;
+    return { list: null, titleClamped: false };
   }
 
   if (
@@ -115,27 +137,46 @@ function parseTaskListEntity(raw: unknown): TaskListEntity | null {
     !isFiniteNumber(raw.createdAt) ||
     !isFiniteNumber(raw.updatedAt)
   ) {
-    return null;
+    return { list: null, titleClamped: false };
   }
 
+  const trimmedTitle = raw.title.trim();
+  const titleClamped = enforceLengthLimits && trimmedTitle.length > MAX_LIST_TITLE_LENGTH;
+  const title = titleClamped
+    ? trimmedTitle.slice(0, MAX_LIST_TITLE_LENGTH).trimEnd()
+    : trimmedTitle;
+
   return {
-    id: raw.id,
-    title: raw.title.trim(),
-    sortMode: raw.sortMode,
-    createdAt: raw.createdAt,
-    updatedAt: raw.updatedAt,
+    list: {
+      id: raw.id,
+      title,
+      sortMode: raw.sortMode,
+      createdAt: raw.createdAt,
+      updatedAt: raw.updatedAt,
+    },
+    titleClamped,
   };
 }
 
-function parseTaskEntity(raw: unknown, validListIds: ReadonlySet<string>): TaskEntity | null {
+interface ParsedTaskOutcome {
+  readonly task: TaskEntity | null;
+  readonly missingList: boolean;
+  readonly titleClamped: boolean;
+  readonly notesClamped: boolean;
+}
+
+function parseTaskEntity(
+  raw: unknown,
+  validListIds: ReadonlySet<string>,
+  enforceLengthLimits: boolean,
+): ParsedTaskOutcome {
   if (!isRecord(raw)) {
-    return null;
+    return { task: null, missingList: false, titleClamped: false, notesClamped: false };
   }
 
   if (
     !isNonEmptyString(raw.id) ||
     !isNonEmptyString(raw.listId) ||
-    !validListIds.has(raw.listId) ||
     !isNonEmptyString(raw.title) ||
     typeof raw.notes !== "string" ||
     typeof raw.isCompleted !== "boolean" ||
@@ -144,7 +185,11 @@ function parseTaskEntity(raw: unknown, validListIds: ReadonlySet<string>): TaskE
     !isFiniteNumber(raw.createdAt) ||
     !isFiniteNumber(raw.updatedAt)
   ) {
-    return null;
+    return { task: null, missingList: false, titleClamped: false, notesClamped: false };
+  }
+
+  if (!validListIds.has(raw.listId)) {
+    return { task: null, missingList: true, titleClamped: false, notesClamped: false };
   }
 
   let parentId: string | null;
@@ -153,7 +198,7 @@ function parseTaskEntity(raw: unknown, validListIds: ReadonlySet<string>): TaskE
   } else if (isNonEmptyString(raw.parentId)) {
     parentId = raw.parentId;
   } else {
-    return null;
+    return { task: null, missingList: false, titleClamped: false, notesClamped: false };
   }
 
   let dueDate: TaskEntity["dueDate"];
@@ -162,7 +207,7 @@ function parseTaskEntity(raw: unknown, validListIds: ReadonlySet<string>): TaskE
   } else if (isCalendarDate(raw.dueDate)) {
     dueDate = raw.dueDate;
   } else {
-    return null;
+    return { task: null, missingList: false, titleClamped: false, notesClamped: false };
   }
 
   let completedAt: number | null;
@@ -171,22 +216,36 @@ function parseTaskEntity(raw: unknown, validListIds: ReadonlySet<string>): TaskE
   } else if (isFiniteNumber(raw.completedAt)) {
     completedAt = raw.completedAt;
   } else {
-    return null;
+    return { task: null, missingList: false, titleClamped: false, notesClamped: false };
   }
 
+  const trimmedTitle = raw.title.trim();
+  const titleClamped = enforceLengthLimits && trimmedTitle.length > MAX_TASK_TITLE_LENGTH;
+  const title = titleClamped
+    ? trimmedTitle.slice(0, MAX_TASK_TITLE_LENGTH).trimEnd()
+    : trimmedTitle;
+
+  const notesClamped = enforceLengthLimits && raw.notes.length > MAX_TASK_NOTES_LENGTH;
+  const notes = notesClamped ? raw.notes.slice(0, MAX_TASK_NOTES_LENGTH) : raw.notes;
+
   return {
-    id: raw.id,
-    listId: raw.listId,
-    parentId,
-    title: raw.title.trim(),
-    notes: raw.notes,
-    dueDate,
-    isCompleted: raw.isCompleted,
-    isStarred: raw.isStarred,
-    position: raw.position,
-    createdAt: raw.createdAt,
-    updatedAt: raw.updatedAt,
-    completedAt: raw.isCompleted ? (completedAt ?? raw.updatedAt) : null,
+    task: {
+      id: raw.id,
+      listId: raw.listId,
+      parentId,
+      title,
+      notes,
+      dueDate,
+      isCompleted: raw.isCompleted,
+      isStarred: raw.isStarred,
+      position: raw.position,
+      createdAt: raw.createdAt,
+      updatedAt: raw.updatedAt,
+      completedAt: raw.isCompleted ? (completedAt ?? raw.updatedAt) : null,
+    },
+    missingList: false,
+    titleClamped,
+    notesClamped,
   };
 }
 
@@ -204,12 +263,17 @@ export function isNewerSchemaVersion(raw: unknown): boolean {
 }
 
 /**
- * Strictly validates an untrusted value as a `WorkspaceSnapshotV2`.
- * Enforces 1-level subtask invariants, deduplicates IDs, and normalizes positions.
+ * Validates an untrusted value as a `WorkspaceSnapshotV2` and collects explicit warnings
+ * for every dropped, duplicated, promoted, reopened, or length-clamped entry.
  */
-export function parseWorkspaceSnapshotV2(raw: unknown): WorkspaceSnapshotV2 | null {
+export function parseWorkspaceSnapshotV2WithDiagnostics(
+  raw: unknown,
+  options?: ParseWorkspaceDiagnosticsOptions,
+): ParsedWorkspaceDiagnostics {
+  const enforceLengthLimits = options?.enforceLengthLimits ?? false;
+
   if (!isRecord(raw)) {
-    return null;
+    return { snapshot: null, warnings: [] };
   }
 
   if (
@@ -217,33 +281,109 @@ export function parseWorkspaceSnapshotV2(raw: unknown): WorkspaceSnapshotV2 | nu
     !Array.isArray(raw.lists) ||
     !Array.isArray(raw.tasks)
   ) {
-    return null;
+    return { snapshot: null, warnings: [] };
   }
 
+  const warnings: string[] = [];
   const lists: TaskListEntity[] = [];
   const validListIds = new Set<string>();
+  let droppedInvalidLists = 0;
+  let droppedDuplicateLists = 0;
+  let clampedListTitles = 0;
 
   for (const item of raw.lists) {
-    const list = parseTaskListEntity(item);
-    if (list && !validListIds.has(list.id)) {
-      validListIds.add(list.id);
-      lists.push(list);
+    const parsed = parseTaskListEntity(item, enforceLengthLimits);
+    if (!parsed.list) {
+      droppedInvalidLists += 1;
+      continue;
+    }
+    if (validListIds.has(parsed.list.id)) {
+      droppedDuplicateLists += 1;
+      continue;
+    }
+    validListIds.add(parsed.list.id);
+    lists.push(parsed.list);
+    if (parsed.titleClamped) {
+      clampedListTitles += 1;
     }
   }
 
+  if (droppedInvalidLists > 0) {
+    warnings.push(
+      `Dropped ${droppedInvalidLists} invalid ${pluralize(droppedInvalidLists, "list")}.`,
+    );
+  }
+  if (droppedDuplicateLists > 0) {
+    warnings.push(
+      `Dropped ${droppedDuplicateLists} duplicate ${pluralize(droppedDuplicateLists, "list")}.`,
+    );
+  }
+  if (clampedListTitles > 0) {
+    warnings.push(
+      `Truncated ${clampedListTitles} list ${pluralize(clampedListTitles, "title")} to ${MAX_LIST_TITLE_LENGTH} characters.`,
+    );
+  }
+
   if (lists.length === 0) {
-    return null;
+    return { snapshot: null, warnings };
   }
 
   const parsedTasks: TaskEntity[] = [];
   const taskById = new Map<string, TaskEntity>();
+  let droppedInvalidTasks = 0;
+  let droppedMissingListTasks = 0;
+  let droppedDuplicateTasks = 0;
+  let clampedTaskTitles = 0;
+  let clampedTaskNotes = 0;
 
   for (const item of raw.tasks) {
-    const task = parseTaskEntity(item, validListIds);
-    if (task && !taskById.has(task.id)) {
-      taskById.set(task.id, task);
-      parsedTasks.push(task);
+    const parsed = parseTaskEntity(item, validListIds, enforceLengthLimits);
+    if (!parsed.task) {
+      if (parsed.missingList) {
+        droppedMissingListTasks += 1;
+      } else {
+        droppedInvalidTasks += 1;
+      }
+      continue;
     }
+    if (taskById.has(parsed.task.id)) {
+      droppedDuplicateTasks += 1;
+      continue;
+    }
+    taskById.set(parsed.task.id, parsed.task);
+    parsedTasks.push(parsed.task);
+    if (parsed.titleClamped) {
+      clampedTaskTitles += 1;
+    }
+    if (parsed.notesClamped) {
+      clampedTaskNotes += 1;
+    }
+  }
+
+  if (droppedInvalidTasks > 0) {
+    warnings.push(
+      `Dropped ${droppedInvalidTasks} invalid ${pluralize(droppedInvalidTasks, "task")}.`,
+    );
+  }
+  if (droppedMissingListTasks > 0) {
+    warnings.push(
+      `Dropped ${droppedMissingListTasks} ${pluralize(droppedMissingListTasks, "task")} referencing a missing or invalid list.`,
+    );
+  }
+  if (droppedDuplicateTasks > 0) {
+    warnings.push(
+      `Dropped ${droppedDuplicateTasks} duplicate ${pluralize(droppedDuplicateTasks, "task")}.`,
+    );
+  }
+  if (clampedTaskTitles > 0) {
+    warnings.push(
+      `Truncated ${clampedTaskTitles} task ${pluralize(clampedTaskTitles, "title")} to ${MAX_TASK_TITLE_LENGTH} characters.`,
+    );
+  }
+  if (clampedTaskNotes > 0) {
+    warnings.push(
+      `Truncated ${clampedTaskNotes} task ${pluralize(clampedTaskNotes, "note")} to ${MAX_TASK_NOTES_LENGTH} characters.`,
+    );
   }
 
   // Enforce 1-level subtask invariant: parent must exist, be in the same list,
@@ -255,6 +395,7 @@ export function parseWorkspaceSnapshotV2(raw: unknown): WorkspaceSnapshotV2 | nu
     }
   }
 
+  let promotedSubtasks = 0;
   const enforcedTasks = parsedTasks.map((task) => {
     if (task.parentId === null) {
       return task;
@@ -267,8 +408,18 @@ export function parseWorkspaceSnapshotV2(raw: unknown): WorkspaceSnapshotV2 | nu
       parent.listId === task.listId &&
       validParentIds.has(parent.id);
 
-    return isValidParent ? task : { ...task, parentId: null };
+    if (isValidParent) {
+      return task;
+    }
+    promotedSubtasks += 1;
+    return { ...task, parentId: null };
   });
+
+  if (promotedSubtasks > 0) {
+    warnings.push(
+      `Promoted ${promotedSubtasks} ${pluralize(promotedSubtasks, "subtask")} to top-level tasks due to missing or invalid parents.`,
+    );
+  }
 
   // An active subtask under a completed parent would be invisible in the UI yet
   // still counted by badges: reopen the parent rather than hide open work.
@@ -278,14 +429,23 @@ export function parseWorkspaceSnapshotV2(raw: unknown): WorkspaceSnapshotV2 | nu
       parentIdsToReopen.add(task.parentId);
     }
   }
+  let reopenedParents = 0;
   const consistentTasks =
     parentIdsToReopen.size === 0
       ? enforcedTasks
-      : enforcedTasks.map((task) =>
-          parentIdsToReopen.has(task.id) && task.isCompleted
-            ? { ...task, isCompleted: false, completedAt: null }
-            : task,
-        );
+      : enforcedTasks.map((task) => {
+          if (parentIdsToReopen.has(task.id) && task.isCompleted) {
+            reopenedParents += 1;
+            return { ...task, isCompleted: false, completedAt: null };
+          }
+          return task;
+        });
+
+  if (reopenedParents > 0) {
+    warnings.push(
+      `Reopened ${reopenedParents} completed parent ${pluralize(reopenedParents, "task")} that had active subtasks.`,
+    );
+  }
 
   const normalizedTasks = normalizeTaskPositions(consistentTasks);
 
@@ -297,11 +457,23 @@ export function parseWorkspaceSnapshotV2(raw: unknown): WorkspaceSnapshotV2 | nu
   }
 
   return {
-    schemaVersion: WORKSPACE_SCHEMA_VERSION,
-    lists,
-    tasks: normalizedTasks,
-    updatedAt,
+    snapshot: {
+      schemaVersion: WORKSPACE_SCHEMA_VERSION,
+      lists,
+      tasks: normalizedTasks,
+      updatedAt,
+    },
+    warnings,
   };
+}
+
+/**
+ * Strictly validates an untrusted value as a `WorkspaceSnapshotV2`.
+ * Enforces 1-level subtask invariants, deduplicates IDs, and normalizes positions.
+ * Preserves grandfathered strings stored before length limits existed.
+ */
+export function parseWorkspaceSnapshotV2(raw: unknown): WorkspaceSnapshotV2 | null {
+  return parseWorkspaceSnapshotV2WithDiagnostics(raw, { enforceLengthLimits: false }).snapshot;
 }
 
 /**
