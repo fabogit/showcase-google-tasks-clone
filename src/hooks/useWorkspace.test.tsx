@@ -181,6 +181,75 @@ describe("useWorkspace load retry", () => {
 
     expect(load).toHaveBeenCalledTimes(1);
   });
+
+  it("resets workspace to a fresh empty snapshot and disables persistence when load() fails after swapping activeRepository", async () => {
+    const repoASnapshot: WorkspaceSnapshotV2 = {
+      ...freshSnapshot(),
+      tasks: [
+        {
+          id: "a-1",
+          listId: "list-1",
+          parentId: null,
+          title: "Repo A task",
+          notes: "",
+          dueDate: null,
+          isCompleted: false,
+          isStarred: false,
+          position: 0,
+          createdAt: 1,
+          updatedAt: 1,
+          completedAt: null,
+        },
+      ],
+    };
+    const repoA = createMockRepository(() =>
+      Promise.resolve({ snapshot: repoASnapshot, source: "v2" }),
+    );
+    const repoB = createMockRepository(() => Promise.reject(new Error("repo B unavailable")));
+
+    const { result, rerender } = renderHook(({ repo }) => useWorkspace(repo), {
+      initialProps: { repo: repoA.repository },
+    });
+    await waitFor(() => expect(result.current.isHydrating).toBe(false));
+    expect(result.current.state.snapshot.tasks).toHaveLength(1);
+
+    vi.useFakeTimers();
+    rerender({ repo: repoB.repository });
+    expect(result.current.isHydrating).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(repoB.load).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(repoB.load).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(repoB.load).toHaveBeenCalledTimes(3);
+    expect(result.current.isHydrating).toBe(false);
+    expect(result.current.persistence).toBe("disabled");
+    expect(result.current.state.snapshot.tasks).toEqual([]);
+    expect(result.current.storageWarning).toContain("will not be saved");
+
+    act(() => {
+      result.current.dispatch({
+        type: "ADD_TASK",
+        id: "b-local",
+        listId: result.current.state.snapshot.lists[0].id,
+        title: "Session-only task",
+        now: 10,
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(repoB.save).not.toHaveBeenCalled();
+  });
 });
 
 describe("useWorkspace cross-tab sync", () => {

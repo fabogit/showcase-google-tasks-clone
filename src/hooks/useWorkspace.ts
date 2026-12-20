@@ -151,6 +151,7 @@ type WorkspaceSyncAction =
     }
   | {
       readonly type: "SYNC_LOAD_FAILED";
+      readonly snapshot: WorkspaceSnapshotV2;
       readonly warning: string;
     }
   | {
@@ -317,6 +318,8 @@ function workspaceSyncReducer(
     case "SYNC_LOAD_FAILED":
       return {
         ...state,
+        workspace: createInitialWorkspaceState(action.snapshot),
+        persistedSnapshot: null,
         persistence: "disabled",
         remotelyDeletedTasks: EMPTY_DELETED_TASKS,
         saveWarning: action.warning,
@@ -647,6 +650,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
           persistenceRef.current = "disabled";
           dispatchSync({
             type: "SYNC_LOAD_FAILED",
+            snapshot: createEmptyWorkspace(),
             warning: LOAD_FAILED_WARNING,
           });
           setHydratedRepository(activeRepository);
