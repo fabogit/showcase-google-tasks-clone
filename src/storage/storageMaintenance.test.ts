@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
-import { THEME_STORAGE_KEY } from "../hooks/useTheme";
-import { WORKSPACE_V2_BACKUP_KEY_PREFIX, WORKSPACE_V2_STORAGE_KEY } from "./storageKeys";
+import {
+  PRUNING_POLICY_STORAGE_KEY,
+  THEME_STORAGE_KEY,
+  WORKSPACE_V2_BACKUP_KEY_PREFIX,
+  WORKSPACE_V2_STORAGE_KEY,
+} from "./storageKeys";
 import {
   MAX_BACKUP_COUNT,
+  clearPruningPolicy,
   clearThemePreference,
   compareBackupKeysNewestFirst,
   deleteAllBackups,
@@ -11,6 +16,8 @@ import {
   parseBackupKey,
   pruneBackupKeys,
   readBackupPayload,
+  readPruningPolicy,
+  writePruningPolicy,
 } from "./storageMaintenance";
 
 function createMemoryStorage(initial?: Record<string, string>): Storage {
@@ -174,11 +181,13 @@ describe("storageMaintenance", () => {
       const p = WORKSPACE_V2_BACKUP_KEY_PREFIX;
       const workspaceText = '{"note":"café"}'; // 16 UTF-8 bytes (é is 2 bytes)
       const themeText = "dark"; // 4 bytes
+      const policyText = '{"mode":"off"}'; // 14 bytes
       const oldBackup = "ab"; // 2 bytes
       const newBackup = "€"; // 3 UTF-8 bytes
       const storage = createMemoryStorage({
         [WORKSPACE_V2_STORAGE_KEY]: workspaceText,
         [THEME_STORAGE_KEY]: themeText,
+        [PRUNING_POLICY_STORAGE_KEY]: policyText,
         [`${p}1000-2`]: oldBackup,
         [`${p}1000-10`]: newBackup,
         unrelatedKey: "ignored",
@@ -189,12 +198,13 @@ describe("storageMaintenance", () => {
         available: true,
         workspaceBytes: 16,
         themeBytes: 4,
+        pruningPolicyBytes: 14,
         backups: [
           { key: `${p}1000-10`, timestamp: 1000, sequence: 10, bytes: 3 },
           { key: `${p}1000-2`, timestamp: 1000, sequence: 2, bytes: 2 },
         ],
         totalBackupBytes: 5,
-        totalBytes: 25,
+        totalBytes: 39,
       });
     });
 
@@ -203,6 +213,7 @@ describe("storageMaintenance", () => {
         available: false,
         workspaceBytes: 0,
         themeBytes: 0,
+        pruningPolicyBytes: 0,
         backups: [],
         totalBackupBytes: 0,
         totalBytes: 0,
@@ -256,6 +267,41 @@ describe("storageMaintenance", () => {
       expect(storage.getItem(WORKSPACE_V2_STORAGE_KEY)).toBe("workspace");
       expect(clearThemePreference(null)).toBe(false);
       expect(clearThemePreference(createThrowingStorage())).toBe(false);
+    });
+
+    it("reads, writes, validates, and clears pruning policy safely", () => {
+      const storage = createMemoryStorage({
+        [WORKSPACE_V2_STORAGE_KEY]: "workspace",
+      });
+
+      expect(readPruningPolicy(storage)).toEqual({ mode: "off" });
+      expect(writePruningPolicy({ mode: "olderThanDays", days: 30 }, storage)).toBe(true);
+      expect(readPruningPolicy(storage)).toEqual({ mode: "olderThanDays", days: 30 });
+
+      expect(writePruningPolicy({ mode: "off" }, storage)).toBe(true);
+      expect(storage.getItem(PRUNING_POLICY_STORAGE_KEY)).toBe('{"mode":"off"}');
+
+      expect(writePruningPolicy({ mode: "olderThanDays", days: 0 } as const, storage)).toBe(false);
+
+      storage.setItem(PRUNING_POLICY_STORAGE_KEY, "{bad-json");
+      expect(readPruningPolicy(storage)).toEqual({ mode: "off" });
+
+      storage.setItem(
+        PRUNING_POLICY_STORAGE_KEY,
+        JSON.stringify({ mode: "keepLatest", maxCompletedGroups: -1 }),
+      );
+      expect(readPruningPolicy(storage)).toEqual({ mode: "off" });
+
+      expect(clearPruningPolicy(storage)).toBe(true);
+      expect(storage.getItem(PRUNING_POLICY_STORAGE_KEY)).toBeNull();
+      expect(storage.getItem(WORKSPACE_V2_STORAGE_KEY)).toBe("workspace");
+
+      expect(readPruningPolicy(null)).toEqual({ mode: "off" });
+      expect(readPruningPolicy(createThrowingStorage())).toEqual({ mode: "off" });
+      expect(writePruningPolicy({ mode: "off" }, null)).toBe(false);
+      expect(writePruningPolicy({ mode: "off" }, createThrowingStorage())).toBe(false);
+      expect(clearPruningPolicy(null)).toBe(false);
+      expect(clearPruningPolicy(createThrowingStorage())).toBe(false);
     });
 
     it("survives null and throwing storage for read/delete helpers", () => {

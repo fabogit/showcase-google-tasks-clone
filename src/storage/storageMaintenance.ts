@@ -1,5 +1,10 @@
-import { THEME_STORAGE_KEY } from "../hooks/useTheme";
-import { WORKSPACE_V2_BACKUP_KEY_PREFIX, WORKSPACE_V2_STORAGE_KEY } from "./storageKeys";
+import { DEFAULT_PRUNING_POLICY, isPruningPolicy, type PruningPolicy } from "../domain/pruning";
+import {
+  PRUNING_POLICY_STORAGE_KEY,
+  THEME_STORAGE_KEY,
+  WORKSPACE_V2_BACKUP_KEY_PREFIX,
+  WORKSPACE_V2_STORAGE_KEY,
+} from "./storageKeys";
 
 export const MAX_BACKUP_COUNT = 3;
 
@@ -22,6 +27,7 @@ export interface StorageUsageSnapshot {
   readonly available: boolean;
   readonly workspaceBytes: number;
   readonly themeBytes: number;
+  readonly pruningPolicyBytes: number;
   readonly backups: readonly BackupEntry[];
   readonly totalBackupBytes: number;
   readonly totalBytes: number;
@@ -31,6 +37,7 @@ const UNAVAILABLE_USAGE: StorageUsageSnapshot = {
   available: false,
   workspaceBytes: 0,
   themeBytes: 0,
+  pruningPolicyBytes: 0,
   backups: [],
   totalBackupBytes: 0,
   totalBytes: 0,
@@ -157,6 +164,7 @@ export function inspectStorageUsage(storage?: Storage | null): StorageUsageSnaps
   try {
     const workspaceBytes = measureUtf8Bytes(target.getItem(WORKSPACE_V2_STORAGE_KEY));
     const themeBytes = measureUtf8Bytes(target.getItem(THEME_STORAGE_KEY));
+    const pruningPolicyBytes = measureUtf8Bytes(target.getItem(PRUNING_POLICY_STORAGE_KEY));
     const backupKeys = collectBackupKeys(target).sort(compareBackupKeysNewestFirst);
 
     let totalBackupBytes = 0;
@@ -176,9 +184,10 @@ export function inspectStorageUsage(storage?: Storage | null): StorageUsageSnaps
       available: true,
       workspaceBytes,
       themeBytes,
+      pruningPolicyBytes,
       backups,
       totalBackupBytes,
-      totalBytes: workspaceBytes + themeBytes + totalBackupBytes,
+      totalBytes: workspaceBytes + themeBytes + pruningPolicyBytes + totalBackupBytes,
     };
   } catch {
     return UNAVAILABLE_USAGE;
@@ -246,6 +255,55 @@ export function clearThemePreference(storage?: Storage | null): boolean {
   }
   try {
     target.removeItem(THEME_STORAGE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Reads and validates the persisted pruning policy, falling back to `DEFAULT_PRUNING_POLICY`. */
+export function readPruningPolicy(storage?: Storage | null): PruningPolicy {
+  const target = resolveStorage(storage);
+  if (!target) {
+    return DEFAULT_PRUNING_POLICY;
+  }
+  try {
+    const raw = target.getItem(PRUNING_POLICY_STORAGE_KEY);
+    if (raw === null) {
+      return DEFAULT_PRUNING_POLICY;
+    }
+    const parsed: unknown = JSON.parse(raw);
+    return isPruningPolicy(parsed) ? parsed : DEFAULT_PRUNING_POLICY;
+  } catch {
+    return DEFAULT_PRUNING_POLICY;
+  }
+}
+
+/** Validates and persists the pruning policy safely (explicitly writing `{ mode: "off" }`). */
+export function writePruningPolicy(policy: PruningPolicy, storage?: Storage | null): boolean {
+  if (!isPruningPolicy(policy)) {
+    return false;
+  }
+  const target = resolveStorage(storage);
+  if (!target) {
+    return false;
+  }
+  try {
+    target.setItem(PRUNING_POLICY_STORAGE_KEY, JSON.stringify(policy));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Removes the persisted pruning policy key safely. */
+export function clearPruningPolicy(storage?: Storage | null): boolean {
+  const target = resolveStorage(storage);
+  if (!target) {
+    return false;
+  }
+  try {
+    target.removeItem(PRUNING_POLICY_STORAGE_KEY);
     return true;
   } catch {
     return false;
