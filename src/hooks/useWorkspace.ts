@@ -124,7 +124,7 @@ interface WorkspaceSyncState {
   /** Last snapshot known to be in the store (loaded, saved, or received remotely). `null` before first load. */
   readonly persistedSnapshot: WorkspaceSnapshotV2 | null;
   readonly persistence: PersistenceStatus;
-  /** Tasks (id -> title) removed by the most recent remote merge or adoption. */
+  /** Tasks (id -> title) removed by remote merges/adoptions, retained until restored, dismissed, or evicted. */
   readonly remotelyDeletedTasks: ReadonlyMap<string, string>;
   readonly saveWarning: string | null;
   readonly mergeNotices: readonly string[];
@@ -137,6 +137,8 @@ interface WorkspaceSyncState {
   readonly failedSave: FailedSaveKey | null;
   /** Incremented whenever a save settles so the save effect re-evaluates pending local edits. */
   readonly saveTick: number;
+  /** Monotonically incremented whenever external state advances `persistedSnapshot` or reloads. */
+  readonly remoteEpoch: number;
 }
 
 type WorkspaceSyncAction =
@@ -149,6 +151,7 @@ type WorkspaceSyncAction =
     }
   | {
       readonly type: "SYNC_LOAD_FAILED";
+      readonly snapshot: WorkspaceSnapshotV2;
       readonly warning: string;
     }
   | {
@@ -162,7 +165,9 @@ type WorkspaceSyncAction =
       readonly saved: WorkspaceSnapshotV2;
       readonly notices: readonly MergeNotice[];
       readonly merged: boolean;
+      readonly saveRemoteEpoch: number;
     }
+  | { readonly type: "SYNC_BUMP_SAVE_TICK" }
   | {
       readonly type: "SYNC_SAVE_FAILED";
       readonly sent: WorkspaceSnapshotV2;
@@ -176,9 +181,17 @@ type WorkspaceSyncAction =
     }
   | { readonly type: "SYNC_DISMISS_WARNINGS" };
 
+interface DeferredRemoteEvent {
+  readonly remote: WorkspaceSnapshotV2;
+  readonly base: WorkspaceSnapshotV2;
+}
+
 interface PersistSession {
   cancelled: boolean;
   isSaving: boolean;
+  saveStarted: boolean;
+  preSaveRemoteCount: number;
+  deferredEvents: DeferredRemoteEvent[];
 }
 
 const EMPTY_DELETED_TASKS: ReadonlyMap<string, string> = new Map();
@@ -195,6 +208,7 @@ function createInitialWorkspaceSyncState(): WorkspaceSyncState {
     discardedDrafts: EMPTY_DISCARDED_DRAFTS,
     failedSave: null,
     saveTick: 0,
+    remoteEpoch: 0,
   };
 }
 
@@ -216,18 +230,59 @@ function recordDiscardedDraft(
   };
 }
 
-function diffRemovedTasks(
+const MAX_REMOTELY_DELETED_TASKS = 200;
+
+export function updateRemotelyDeletedTasks(
+  previous: ReadonlyMap<string, string>,
   from: WorkspaceSnapshotV2,
   next: WorkspaceSnapshotV2,
+  maxEntries = MAX_REMOTELY_DELETED_TASKS,
 ): ReadonlyMap<string, string> {
+  const cap = Math.max(0, maxEntries);
   const nextIds = new Set(next.tasks.map((task) => task.id));
-  const removed = new Map<string, string>();
-  for (const task of from.tasks) {
-    if (!nextIds.has(task.id)) {
-      removed.set(task.id, task.title);
+
+  let hasRestored = false;
+  for (const id of previous.keys()) {
+    if (nextIds.has(id)) {
+      hasRestored = true;
+      break;
     }
   }
-  return removed.size > 0 ? removed : EMPTY_DELETED_TASKS;
+
+  let hasAdded = false;
+  for (const task of from.tasks) {
+    if (!nextIds.has(task.id) && previous.get(task.id) !== task.title) {
+      hasAdded = true;
+      break;
+    }
+  }
+
+  if (!hasRestored && !hasAdded && previous.size <= cap) {
+    return previous;
+  }
+
+  const updated = new Map<string, string>();
+  // Remove restored IDs before applying the cap so valid entries are not evicted needlessly.
+  for (const [id, title] of previous) {
+    if (!nextIds.has(id)) {
+      updated.set(id, title);
+    }
+  }
+  for (const task of from.tasks) {
+    if (!nextIds.has(task.id) && updated.get(task.id) !== task.title) {
+      updated.delete(task.id);
+      updated.set(task.id, task.title);
+    }
+  }
+  while (updated.size > cap) {
+    const oldestKey = updated.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    updated.delete(oldestKey);
+  }
+
+  return updated.size > 0 ? updated : EMPTY_DELETED_TASKS;
 }
 
 function appendMergeNotices(
@@ -257,17 +312,21 @@ function workspaceSyncReducer(
         mergeNotices: [],
         discardedDrafts: EMPTY_DISCARDED_DRAFTS,
         failedSave: null,
+        remoteEpoch: state.remoteEpoch + 1,
       };
 
     case "SYNC_LOAD_FAILED":
       return {
         ...state,
+        workspace: createInitialWorkspaceState(action.snapshot),
+        persistedSnapshot: null,
         persistence: "disabled",
         remotelyDeletedTasks: EMPTY_DELETED_TASKS,
         saveWarning: action.warning,
         mergeNotices: [],
         discardedDrafts: EMPTY_DISCARDED_DRAFTS,
         failedSave: null,
+        remoteEpoch: state.remoteEpoch + 1,
       };
 
     case "SYNC_MERGE_REMOTE": {
@@ -278,8 +337,13 @@ function workspaceSyncReducer(
           ...state,
           workspace: createInitialWorkspaceState(action.remote),
           persistedSnapshot: action.remote,
-          remotelyDeletedTasks: diffRemovedTasks(local, action.remote),
+          remotelyDeletedTasks: updateRemotelyDeletedTasks(
+            state.remotelyDeletedTasks,
+            local,
+            action.remote,
+          ),
           failedSave: null,
+          remoteEpoch: state.remoteEpoch + 1,
         };
       }
 
@@ -306,10 +370,15 @@ function workspaceSyncReducer(
                   ? state.workspace
                   : createInitialWorkspaceState(local),
               persistedSnapshot: action.remote,
-              remotelyDeletedTasks: EMPTY_DELETED_TASKS,
+              remotelyDeletedTasks: updateRemotelyDeletedTasks(
+                state.remotelyDeletedTasks,
+                local,
+                local,
+              ),
               mergeNotices: appendMergeNotices(state.mergeNotices, merged.notices),
               failedSave: null,
               saveTick: state.saveTick + 1,
+              remoteEpoch: state.remoteEpoch + 1,
             };
           }
           return state;
@@ -322,23 +391,40 @@ function workspaceSyncReducer(
           ...state,
           workspace: createInitialWorkspaceState(merged.snapshot),
           persistedSnapshot: action.remote,
-          remotelyDeletedTasks: diffRemovedTasks(local, merged.snapshot),
+          remotelyDeletedTasks: updateRemotelyDeletedTasks(
+            state.remotelyDeletedTasks,
+            local,
+            merged.snapshot,
+          ),
           mergeNotices: appendMergeNotices(state.mergeNotices, merged.notices),
           failedSave: null,
+          remoteEpoch: state.remoteEpoch + 1,
         };
       } catch {
         return {
           ...state,
           workspace: createInitialWorkspaceState(action.remote),
           persistedSnapshot: action.remote,
-          remotelyDeletedTasks: diffRemovedTasks(local, action.remote),
+          remotelyDeletedTasks: updateRemotelyDeletedTasks(
+            state.remotelyDeletedTasks,
+            local,
+            action.remote,
+          ),
           saveWarning: MERGE_FALLBACK_WARNING,
           failedSave: null,
+          remoteEpoch: state.remoteEpoch + 1,
         };
       }
     }
 
     case "SYNC_REBASE_SAVED": {
+      if (action.saveRemoteEpoch !== state.remoteEpoch) {
+        return {
+          ...state,
+          saveTick: state.saveTick + 1,
+        };
+      }
+
       if (action.saved === action.sent) {
         const shouldClearUndo =
           (action.merged || action.notices.length > 0) && state.workspace.undoEntry !== null;
@@ -360,7 +446,11 @@ function workspaceSyncReducer(
           ...state,
           workspace: createInitialWorkspaceState(action.saved),
           persistedSnapshot: action.saved,
-          remotelyDeletedTasks: diffRemovedTasks(action.sent, action.saved),
+          remotelyDeletedTasks: updateRemotelyDeletedTasks(
+            state.remotelyDeletedTasks,
+            action.sent,
+            action.saved,
+          ),
           mergeNotices: appendMergeNotices(state.mergeNotices, action.notices),
           failedSave: null,
           saveTick: state.saveTick + 1,
@@ -375,7 +465,11 @@ function workspaceSyncReducer(
           ...state,
           workspace: createInitialWorkspaceState(rebased.snapshot),
           persistedSnapshot: action.saved,
-          remotelyDeletedTasks: diffRemovedTasks(current, rebased.snapshot),
+          remotelyDeletedTasks: updateRemotelyDeletedTasks(
+            state.remotelyDeletedTasks,
+            current,
+            rebased.snapshot,
+          ),
           mergeNotices: appendMergeNotices(state.mergeNotices, [
             ...action.notices,
             ...rebased.notices,
@@ -388,7 +482,11 @@ function workspaceSyncReducer(
           ...state,
           workspace: createInitialWorkspaceState(action.saved),
           persistedSnapshot: action.saved,
-          remotelyDeletedTasks: diffRemovedTasks(current, action.saved),
+          remotelyDeletedTasks: updateRemotelyDeletedTasks(
+            state.remotelyDeletedTasks,
+            current,
+            action.saved,
+          ),
           mergeNotices: appendMergeNotices(state.mergeNotices, action.notices),
           saveWarning: MERGE_FALLBACK_WARNING,
           failedSave: null,
@@ -396,6 +494,12 @@ function workspaceSyncReducer(
         };
       }
     }
+
+    case "SYNC_BUMP_SAVE_TICK":
+      return {
+        ...state,
+        saveTick: state.saveTick + 1,
+      };
 
     case "SYNC_SAVE_FAILED":
       return {
@@ -415,6 +519,7 @@ function workspaceSyncReducer(
     case "SYNC_DISMISS_WARNINGS":
       return {
         ...state,
+        remotelyDeletedTasks: EMPTY_DELETED_TASKS,
         saveWarning: null,
         mergeNotices: [],
         discardedDrafts: EMPTY_DISCARDED_DRAFTS,
@@ -432,6 +537,114 @@ function workspaceSyncReducer(
     default: {
       const nextWorkspace = workspaceReducer(state.workspace, action);
       return nextWorkspace === state.workspace ? state : { ...state, workspace: nextWorkspace };
+    }
+  }
+}
+
+interface PersistTarget {
+  readonly snapshot: WorkspaceSnapshotV2;
+  readonly persistedSnapshot: WorkspaceSnapshotV2 | null;
+  readonly persistence: PersistenceStatus;
+  readonly failedSave: FailedSaveKey | null;
+  readonly remoteEpoch: number;
+}
+
+interface ExecutePersistLatestParams {
+  readonly repository: TaskRepository;
+  readonly session: PersistSession;
+  readonly expectedPreSaveRemoteCount: number;
+  readonly getTarget: () => PersistTarget;
+  readonly getPersistence: () => PersistenceStatus;
+  readonly disablePersistence: () => void;
+  readonly dispatchSync: React.Dispatch<WorkspaceSyncAction>;
+}
+
+/**
+ * Runs a single queued save and drains any deferred remote events on exit.
+ * Kept outside `useWorkspace` because React Compiler does not analyze `try`/`finally` without `catch`.
+ */
+async function executePersistLatest({
+  repository,
+  session,
+  expectedPreSaveRemoteCount,
+  getTarget,
+  getPersistence,
+  disablePersistence,
+  dispatchSync,
+}: ExecutePersistLatestParams): Promise<void> {
+  try {
+    const target = getTarget();
+    const sent = target.snapshot;
+    if (session.cancelled) {
+      return;
+    }
+    if (session.preSaveRemoteCount !== expectedPreSaveRemoteCount) {
+      dispatchSync({ type: "SYNC_BUMP_SAVE_TICK" });
+      return;
+    }
+    if (
+      getPersistence() === "disabled" ||
+      target.persistence === "disabled" ||
+      sent === target.persistedSnapshot ||
+      (target.failedSave !== null &&
+        target.failedSave.snapshot === sent &&
+        target.failedSave.persistedSnapshot === target.persistedSnapshot)
+    ) {
+      return;
+    }
+
+    const saveRemoteEpoch = target.remoteEpoch;
+    session.saveStarted = true;
+    try {
+      const result = await repository.save(sent);
+      if (session.cancelled) {
+        return;
+      }
+      session.isSaving = false;
+      session.saveStarted = false;
+      dispatchSync({
+        type: "SYNC_REBASE_SAVED",
+        sent,
+        saved: result.snapshot,
+        notices: result.notices,
+        merged: result.merged ?? false,
+        saveRemoteEpoch,
+      });
+    } catch (error) {
+      if (session.cancelled) {
+        return;
+      }
+      session.isSaving = false;
+      session.saveStarted = false;
+      const shouldDisablePersistence =
+        error instanceof StorageError && error.code === "UNSUPPORTED_SCHEMA";
+      if (shouldDisablePersistence) {
+        disablePersistence();
+      }
+      dispatchSync({
+        type: "SYNC_SAVE_FAILED",
+        sent,
+        warning: formatStorageSaveError(error),
+        disablePersistence: shouldDisablePersistence,
+      });
+    }
+  } finally {
+    session.isSaving = false;
+    session.saveStarted = false;
+    if (session.cancelled) {
+      session.deferredEvents.length = 0;
+    } else if (session.deferredEvents.length > 0) {
+      const pending = session.deferredEvents.splice(0);
+      for (const event of pending) {
+        if (session.cancelled) {
+          break;
+        }
+        dispatchSync({
+          type: "SYNC_MERGE_REMOTE",
+          remote: event.remote,
+          base: event.base,
+        });
+      }
     }
   }
 }
@@ -470,6 +683,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     persistedSnapshot: syncState.persistedSnapshot,
     persistence: syncState.persistence,
     failedSave: syncState.failedSave,
+    remoteEpoch: syncState.remoteEpoch,
   });
 
   useLayoutEffect(() => {
@@ -480,21 +694,30 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
       persistedSnapshot: syncState.persistedSnapshot,
       persistence: syncState.persistence,
       failedSave: syncState.failedSave,
+      remoteEpoch: syncState.remoteEpoch,
     };
   }, [
     syncState.failedSave,
     syncState.persistedSnapshot,
     syncState.persistence,
+    syncState.remoteEpoch,
     syncState.remotelyDeletedTasks,
     syncState.workspace.snapshot,
   ]);
 
   useEffect(() => {
-    const session: PersistSession = { cancelled: false, isSaving: false };
+    const session: PersistSession = {
+      cancelled: false,
+      isSaving: false,
+      saveStarted: false,
+      preSaveRemoteCount: 0,
+      deferredEvents: [],
+    };
     activeSessionRef.current = session;
     saveQueueRef.current = Promise.resolve();
     return () => {
       session.cancelled = true;
+      session.deferredEvents.length = 0;
     };
   }, [activeRepository]);
 
@@ -535,6 +758,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
           persistenceRef.current = "disabled";
           dispatchSync({
             type: "SYNC_LOAD_FAILED",
+            snapshot: createEmptyWorkspace(),
             warning: LOAD_FAILED_WARNING,
           });
           setHydratedRepository(activeRepository);
@@ -550,53 +774,18 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   }, [activeRepository]);
 
   const persistLatest = useCallback(
-    async (session: PersistSession) => {
-      const target = latestPersistTargetRef.current;
-      const sent = target.snapshot;
-      if (
-        session.cancelled ||
-        persistenceRef.current === "disabled" ||
-        target.persistence === "disabled" ||
-        sent === target.persistedSnapshot ||
-        (target.failedSave !== null &&
-          target.failedSave.snapshot === sent &&
-          target.failedSave.persistedSnapshot === target.persistedSnapshot)
-      ) {
-        session.isSaving = false;
-        return;
-      }
-
-      try {
-        const result = await activeRepository.save(sent);
-        if (session.cancelled) {
-          return;
-        }
-        session.isSaving = false;
-        dispatchSync({
-          type: "SYNC_REBASE_SAVED",
-          sent,
-          saved: result.snapshot,
-          notices: result.notices,
-          merged: result.merged ?? false,
-        });
-      } catch (error) {
-        if (session.cancelled) {
-          return;
-        }
-        session.isSaving = false;
-        const disablePersistence =
-          error instanceof StorageError && error.code === "UNSUPPORTED_SCHEMA";
-        if (disablePersistence) {
+    (session: PersistSession, expectedPreSaveRemoteCount: number) =>
+      executePersistLatest({
+        repository: activeRepository,
+        session,
+        expectedPreSaveRemoteCount,
+        getTarget: () => latestPersistTargetRef.current,
+        getPersistence: () => persistenceRef.current,
+        disablePersistence: () => {
           persistenceRef.current = "disabled";
-        }
-        dispatchSync({
-          type: "SYNC_SAVE_FAILED",
-          sent,
-          warning: formatStorageSaveError(error),
-          disablePersistence,
-        });
-      }
-    },
+        },
+        dispatchSync,
+      }),
     [activeRepository],
   );
 
@@ -622,11 +811,27 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
       return;
     }
     session.isSaving = true;
-    saveQueueRef.current = saveQueueRef.current.then(() => persistLatest(session));
+    session.saveStarted = false;
+    const expectedPreSaveRemoteCount = session.preSaveRemoteCount;
+    saveQueueRef.current = saveQueueRef.current.then(() =>
+      persistLatest(session, expectedPreSaveRemoteCount),
+    );
   }, [failedSave, isHydrating, persistedSnapshot, persistence, persistLatest, saveTick, snapshot]);
 
   useEffect(() => {
     return activeRepository.subscribe((remote, base) => {
+      const session = activeSessionRef.current;
+      if (session && !session.cancelled && session.isSaving) {
+        const persisted = latestPersistTargetRef.current.persistedSnapshot;
+        const misalignedBase = persisted !== null && !areWorkspacesEquivalent(base, persisted);
+        if (session.deferredEvents.length > 0 || misalignedBase) {
+          session.deferredEvents.push({ remote, base });
+          return;
+        }
+        if (!session.saveStarted) {
+          session.preSaveRemoteCount += 1;
+        }
+      }
       dispatchSync({ type: "SYNC_MERGE_REMOTE", remote, base });
     });
   }, [activeRepository]);
