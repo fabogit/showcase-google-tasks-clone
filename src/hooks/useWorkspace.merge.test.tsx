@@ -1,6 +1,8 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { StrictMode, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
+import App from "../App";
 import { createEmptyWorkspace } from "../domain/schema";
 import type { TaskEntity, WorkspaceSnapshotV2 } from "../domain/types";
 import type { WorkspaceAction } from "../domain/workspaceReducer";
@@ -1058,6 +1060,45 @@ describe("in-flight save rebase and deferred remote event races (#23)", () => {
       "A local",
       "B remote",
     ]);
+  });
+
+  it("preserves editor draft warning and Copy button on back-to-back remote events (delete T1 then edit T2)", async () => {
+    const user = userEvent.setup();
+    const initial = workspace([
+      task("t1", { position: 0, title: "Task one", updatedAt: 1 }),
+      task("t2", { position: 1, title: "Task two", updatedAt: 1 }),
+    ]);
+    let emit: RemoteChangeListener | undefined;
+    const repository: TaskRepository = {
+      load: () => Promise.resolve({ snapshot: initial, source: "v2" }),
+      save: kept,
+      subscribe: (listener) => {
+        emit = listener;
+        return () => {};
+      },
+    };
+
+    render(<App repository={repository} />);
+    expect(await screen.findByText("Task one")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: 'Edit task "Task one"' }));
+    await user.type(screen.getByLabelText("Task notes"), "Unsaved recovery draft");
+
+    const deletedT1 = workspace([task("t2", { position: 0, title: "Task two", updatedAt: 1 })], 5);
+    const editedT2 = workspace(
+      [task("t2", { position: 0, title: "Task two edited", updatedAt: 6 })],
+      6,
+    );
+
+    // Emit both remote events back-to-back before unmount cleanup flushes the editor draft.
+    act(() => {
+      emit?.(deletedT1, initial);
+      emit?.(editedT2, deletedT1);
+    });
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent('"Task one" was deleted in another tab');
+    expect(screen.getByRole("button", { name: "Copy discarded changes" })).toBeInTheDocument();
   });
 });
 

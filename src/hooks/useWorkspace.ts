@@ -124,7 +124,7 @@ interface WorkspaceSyncState {
   /** Last snapshot known to be in the store (loaded, saved, or received remotely). `null` before first load. */
   readonly persistedSnapshot: WorkspaceSnapshotV2 | null;
   readonly persistence: PersistenceStatus;
-  /** Tasks (id -> title) removed by the most recent remote merge or adoption. */
+  /** Tasks (id -> title) removed by remote merges/adoptions, retained until restored, dismissed, or evicted. */
   readonly remotelyDeletedTasks: ReadonlyMap<string, string>;
   readonly saveWarning: string | null;
   readonly mergeNotices: readonly string[];
@@ -229,18 +229,59 @@ function recordDiscardedDraft(
   };
 }
 
-function diffRemovedTasks(
+const MAX_REMOTELY_DELETED_TASKS = 200;
+
+export function updateRemotelyDeletedTasks(
+  previous: ReadonlyMap<string, string>,
   from: WorkspaceSnapshotV2,
   next: WorkspaceSnapshotV2,
+  maxEntries = MAX_REMOTELY_DELETED_TASKS,
 ): ReadonlyMap<string, string> {
+  const cap = Math.max(0, maxEntries);
   const nextIds = new Set(next.tasks.map((task) => task.id));
-  const removed = new Map<string, string>();
-  for (const task of from.tasks) {
-    if (!nextIds.has(task.id)) {
-      removed.set(task.id, task.title);
+
+  let hasRestored = false;
+  for (const id of previous.keys()) {
+    if (nextIds.has(id)) {
+      hasRestored = true;
+      break;
     }
   }
-  return removed.size > 0 ? removed : EMPTY_DELETED_TASKS;
+
+  let hasAdded = false;
+  for (const task of from.tasks) {
+    if (!nextIds.has(task.id) && previous.get(task.id) !== task.title) {
+      hasAdded = true;
+      break;
+    }
+  }
+
+  if (!hasRestored && !hasAdded && previous.size <= cap) {
+    return previous;
+  }
+
+  const updated = new Map<string, string>();
+  // Remove restored IDs before applying the cap so valid entries are not evicted needlessly.
+  for (const [id, title] of previous) {
+    if (!nextIds.has(id)) {
+      updated.set(id, title);
+    }
+  }
+  for (const task of from.tasks) {
+    if (!nextIds.has(task.id) && updated.get(task.id) !== task.title) {
+      updated.delete(task.id);
+      updated.set(task.id, task.title);
+    }
+  }
+  while (updated.size > cap) {
+    const oldestKey = updated.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    updated.delete(oldestKey);
+  }
+
+  return updated.size > 0 ? updated : EMPTY_DELETED_TASKS;
 }
 
 function appendMergeNotices(
@@ -293,7 +334,11 @@ function workspaceSyncReducer(
           ...state,
           workspace: createInitialWorkspaceState(action.remote),
           persistedSnapshot: action.remote,
-          remotelyDeletedTasks: diffRemovedTasks(local, action.remote),
+          remotelyDeletedTasks: updateRemotelyDeletedTasks(
+            state.remotelyDeletedTasks,
+            local,
+            action.remote,
+          ),
           failedSave: null,
           remoteEpoch: state.remoteEpoch + 1,
         };
@@ -322,7 +367,11 @@ function workspaceSyncReducer(
                   ? state.workspace
                   : createInitialWorkspaceState(local),
               persistedSnapshot: action.remote,
-              remotelyDeletedTasks: EMPTY_DELETED_TASKS,
+              remotelyDeletedTasks: updateRemotelyDeletedTasks(
+                state.remotelyDeletedTasks,
+                local,
+                local,
+              ),
               mergeNotices: appendMergeNotices(state.mergeNotices, merged.notices),
               failedSave: null,
               saveTick: state.saveTick + 1,
@@ -339,7 +388,11 @@ function workspaceSyncReducer(
           ...state,
           workspace: createInitialWorkspaceState(merged.snapshot),
           persistedSnapshot: action.remote,
-          remotelyDeletedTasks: diffRemovedTasks(local, merged.snapshot),
+          remotelyDeletedTasks: updateRemotelyDeletedTasks(
+            state.remotelyDeletedTasks,
+            local,
+            merged.snapshot,
+          ),
           mergeNotices: appendMergeNotices(state.mergeNotices, merged.notices),
           failedSave: null,
           remoteEpoch: state.remoteEpoch + 1,
@@ -349,7 +402,11 @@ function workspaceSyncReducer(
           ...state,
           workspace: createInitialWorkspaceState(action.remote),
           persistedSnapshot: action.remote,
-          remotelyDeletedTasks: diffRemovedTasks(local, action.remote),
+          remotelyDeletedTasks: updateRemotelyDeletedTasks(
+            state.remotelyDeletedTasks,
+            local,
+            action.remote,
+          ),
           saveWarning: MERGE_FALLBACK_WARNING,
           failedSave: null,
           remoteEpoch: state.remoteEpoch + 1,
@@ -386,7 +443,11 @@ function workspaceSyncReducer(
           ...state,
           workspace: createInitialWorkspaceState(action.saved),
           persistedSnapshot: action.saved,
-          remotelyDeletedTasks: diffRemovedTasks(action.sent, action.saved),
+          remotelyDeletedTasks: updateRemotelyDeletedTasks(
+            state.remotelyDeletedTasks,
+            action.sent,
+            action.saved,
+          ),
           mergeNotices: appendMergeNotices(state.mergeNotices, action.notices),
           failedSave: null,
           saveTick: state.saveTick + 1,
@@ -401,7 +462,11 @@ function workspaceSyncReducer(
           ...state,
           workspace: createInitialWorkspaceState(rebased.snapshot),
           persistedSnapshot: action.saved,
-          remotelyDeletedTasks: diffRemovedTasks(current, rebased.snapshot),
+          remotelyDeletedTasks: updateRemotelyDeletedTasks(
+            state.remotelyDeletedTasks,
+            current,
+            rebased.snapshot,
+          ),
           mergeNotices: appendMergeNotices(state.mergeNotices, [
             ...action.notices,
             ...rebased.notices,
@@ -414,7 +479,11 @@ function workspaceSyncReducer(
           ...state,
           workspace: createInitialWorkspaceState(action.saved),
           persistedSnapshot: action.saved,
-          remotelyDeletedTasks: diffRemovedTasks(current, action.saved),
+          remotelyDeletedTasks: updateRemotelyDeletedTasks(
+            state.remotelyDeletedTasks,
+            current,
+            action.saved,
+          ),
           mergeNotices: appendMergeNotices(state.mergeNotices, action.notices),
           saveWarning: MERGE_FALLBACK_WARNING,
           failedSave: null,
@@ -447,6 +516,7 @@ function workspaceSyncReducer(
     case "SYNC_DISMISS_WARNINGS":
       return {
         ...state,
+        remotelyDeletedTasks: EMPTY_DELETED_TASKS,
         saveWarning: null,
         mergeNotices: [],
         discardedDrafts: EMPTY_DISCARDED_DRAFTS,
