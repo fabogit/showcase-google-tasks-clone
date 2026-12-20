@@ -541,6 +541,114 @@ function workspaceSyncReducer(
   }
 }
 
+interface PersistTarget {
+  readonly snapshot: WorkspaceSnapshotV2;
+  readonly persistedSnapshot: WorkspaceSnapshotV2 | null;
+  readonly persistence: PersistenceStatus;
+  readonly failedSave: FailedSaveKey | null;
+  readonly remoteEpoch: number;
+}
+
+interface ExecutePersistLatestParams {
+  readonly repository: TaskRepository;
+  readonly session: PersistSession;
+  readonly expectedPreSaveRemoteCount: number;
+  readonly getTarget: () => PersistTarget;
+  readonly getPersistence: () => PersistenceStatus;
+  readonly disablePersistence: () => void;
+  readonly dispatchSync: React.Dispatch<WorkspaceSyncAction>;
+}
+
+/**
+ * Runs a single queued save and drains any deferred remote events on exit.
+ * Kept outside `useWorkspace` because React Compiler does not analyze `try`/`finally` without `catch`.
+ */
+async function executePersistLatest({
+  repository,
+  session,
+  expectedPreSaveRemoteCount,
+  getTarget,
+  getPersistence,
+  disablePersistence,
+  dispatchSync,
+}: ExecutePersistLatestParams): Promise<void> {
+  try {
+    const target = getTarget();
+    const sent = target.snapshot;
+    if (session.cancelled) {
+      return;
+    }
+    if (session.preSaveRemoteCount !== expectedPreSaveRemoteCount) {
+      dispatchSync({ type: "SYNC_BUMP_SAVE_TICK" });
+      return;
+    }
+    if (
+      getPersistence() === "disabled" ||
+      target.persistence === "disabled" ||
+      sent === target.persistedSnapshot ||
+      (target.failedSave !== null &&
+        target.failedSave.snapshot === sent &&
+        target.failedSave.persistedSnapshot === target.persistedSnapshot)
+    ) {
+      return;
+    }
+
+    const saveRemoteEpoch = target.remoteEpoch;
+    session.saveStarted = true;
+    try {
+      const result = await repository.save(sent);
+      if (session.cancelled) {
+        return;
+      }
+      session.isSaving = false;
+      session.saveStarted = false;
+      dispatchSync({
+        type: "SYNC_REBASE_SAVED",
+        sent,
+        saved: result.snapshot,
+        notices: result.notices,
+        merged: result.merged ?? false,
+        saveRemoteEpoch,
+      });
+    } catch (error) {
+      if (session.cancelled) {
+        return;
+      }
+      session.isSaving = false;
+      session.saveStarted = false;
+      const shouldDisablePersistence =
+        error instanceof StorageError && error.code === "UNSUPPORTED_SCHEMA";
+      if (shouldDisablePersistence) {
+        disablePersistence();
+      }
+      dispatchSync({
+        type: "SYNC_SAVE_FAILED",
+        sent,
+        warning: formatStorageSaveError(error),
+        disablePersistence: shouldDisablePersistence,
+      });
+    }
+  } finally {
+    session.isSaving = false;
+    session.saveStarted = false;
+    if (session.cancelled) {
+      session.deferredEvents.length = 0;
+    } else if (session.deferredEvents.length > 0) {
+      const pending = session.deferredEvents.splice(0);
+      for (const event of pending) {
+        if (session.cancelled) {
+          break;
+        }
+        dispatchSync({
+          type: "SYNC_MERGE_REMOTE",
+          remote: event.remote,
+          base: event.base,
+        });
+      }
+    }
+  }
+}
+
 /**
  * Coordinates the pure workspace reducer with an asynchronous `TaskRepository`.
  * Hydrates initial data, subscribes to cross-tab updates, and persists local changes.
@@ -666,83 +774,18 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
   }, [activeRepository]);
 
   const persistLatest = useCallback(
-    async (session: PersistSession, expectedPreSaveRemoteCount: number) => {
-      try {
-        const target = latestPersistTargetRef.current;
-        const sent = target.snapshot;
-        if (session.cancelled) {
-          return;
-        }
-        if (session.preSaveRemoteCount !== expectedPreSaveRemoteCount) {
-          dispatchSync({ type: "SYNC_BUMP_SAVE_TICK" });
-          return;
-        }
-        if (
-          persistenceRef.current === "disabled" ||
-          target.persistence === "disabled" ||
-          sent === target.persistedSnapshot ||
-          (target.failedSave !== null &&
-            target.failedSave.snapshot === sent &&
-            target.failedSave.persistedSnapshot === target.persistedSnapshot)
-        ) {
-          return;
-        }
-
-        const saveRemoteEpoch = target.remoteEpoch;
-        session.saveStarted = true;
-        try {
-          const result = await activeRepository.save(sent);
-          if (session.cancelled) {
-            return;
-          }
-          session.isSaving = false;
-          session.saveStarted = false;
-          dispatchSync({
-            type: "SYNC_REBASE_SAVED",
-            sent,
-            saved: result.snapshot,
-            notices: result.notices,
-            merged: result.merged ?? false,
-            saveRemoteEpoch,
-          });
-        } catch (error) {
-          if (session.cancelled) {
-            return;
-          }
-          session.isSaving = false;
-          session.saveStarted = false;
-          const disablePersistence =
-            error instanceof StorageError && error.code === "UNSUPPORTED_SCHEMA";
-          if (disablePersistence) {
-            persistenceRef.current = "disabled";
-          }
-          dispatchSync({
-            type: "SYNC_SAVE_FAILED",
-            sent,
-            warning: formatStorageSaveError(error),
-            disablePersistence,
-          });
-        }
-      } finally {
-        session.isSaving = false;
-        session.saveStarted = false;
-        if (session.cancelled) {
-          session.deferredEvents.length = 0;
-        } else if (session.deferredEvents.length > 0) {
-          const pending = session.deferredEvents.splice(0);
-          for (const event of pending) {
-            if (session.cancelled) {
-              break;
-            }
-            dispatchSync({
-              type: "SYNC_MERGE_REMOTE",
-              remote: event.remote,
-              base: event.base,
-            });
-          }
-        }
-      }
-    },
+    (session: PersistSession, expectedPreSaveRemoteCount: number) =>
+      executePersistLatest({
+        repository: activeRepository,
+        session,
+        expectedPreSaveRemoteCount,
+        getTarget: () => latestPersistTargetRef.current,
+        getPersistence: () => persistenceRef.current,
+        disablePersistence: () => {
+          persistenceRef.current = "disabled";
+        },
+        dispatchSync,
+      }),
     [activeRepository],
   );
 
