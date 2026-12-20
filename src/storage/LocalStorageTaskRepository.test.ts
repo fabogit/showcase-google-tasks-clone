@@ -3,7 +3,6 @@ import { createEmptyWorkspace } from "../domain/schema";
 import type { TaskEntity, WorkspaceSnapshotV2 } from "../domain/types";
 import { createSharedStore, type SimulatedTab } from "../test/sharedStorage";
 import {
-  LEGACY_V1_STORAGE_KEY,
   LocalStorageTaskRepository,
   WORKSPACE_V2_BACKUP_KEY_PREFIX,
   WORKSPACE_V2_STORAGE_KEY,
@@ -47,31 +46,6 @@ describe("LocalStorageTaskRepository", () => {
     expect(result.source).toBe("fresh");
     expect(result.warning).toBeUndefined();
     expect(result.snapshot.lists).toHaveLength(1);
-  });
-
-  it("migrates legacy v1 tasks once and persists v2 snapshot", async () => {
-    const storage = createMemoryStorage({
-      [LEGACY_V1_STORAGE_KEY]: JSON.stringify([
-        { id: "legacy-1", text: "Milk", isCompleted: false },
-      ]),
-    });
-
-    const repo = new LocalStorageTaskRepository({
-      storage,
-      now: () => 200,
-      createId: () => "migrated-list",
-    });
-
-    const firstLoad = await repo.load();
-    expect(firstLoad.source).toBe("migrated-v1");
-    expect(firstLoad.snapshot.tasks).toHaveLength(1);
-    expect(firstLoad.snapshot.tasks[0].title).toBe("Milk");
-    expect(storage.getItem(WORKSPACE_V2_STORAGE_KEY)).not.toBeNull();
-
-    // Subsequent load uses persisted v2 snapshot directly (idempotent)
-    const secondLoad = await repo.load();
-    expect(secondLoad.source).toBe("v2");
-    expect(secondLoad.snapshot.lists[0].id).toBe("migrated-list");
   });
 
   it("recovers safely with warning when JSON in storage is corrupted", async () => {
@@ -182,19 +156,6 @@ describe("LocalStorageTaskRepository", () => {
       expect(storage.length).toBe(1);
     });
 
-    it("does not migrate legacy v1 over a future-version payload", async () => {
-      const future = JSON.stringify({ schemaVersion: 9 });
-      const storage = createMemoryStorage({
-        [WORKSPACE_V2_STORAGE_KEY]: future,
-        [LEGACY_V1_STORAGE_KEY]: JSON.stringify([{ id: "a", text: "Milk", isCompleted: false }]),
-      });
-
-      const result = await createRepo(storage).load();
-
-      expect(result.persistence).toBe("disabled");
-      expect(storage.getItem(WORKSPACE_V2_STORAGE_KEY)).toBe(future);
-    });
-
     it("disables persistence when the backup write fails (quota)", async () => {
       const storage = createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{broken" });
       const originalSetItem = storage.setItem.bind(storage);
@@ -209,25 +170,6 @@ describe("LocalStorageTaskRepository", () => {
 
       expect(result.persistence).toBe("disabled");
       expect(result.warning).toContain("could not be backed up");
-      expect(storage.getItem(WORKSPACE_V2_STORAGE_KEY)).toBe("{broken");
-    });
-
-    it("does not overwrite unreadable data with a legacy migration when the backup fails", async () => {
-      const storage = createMemoryStorage({
-        [WORKSPACE_V2_STORAGE_KEY]: "{broken",
-        [LEGACY_V1_STORAGE_KEY]: JSON.stringify([{ id: "a", text: "Milk", isCompleted: false }]),
-      });
-      const originalSetItem = storage.setItem.bind(storage);
-      storage.setItem = (key, value) => {
-        if (key.startsWith(WORKSPACE_V2_BACKUP_KEY_PREFIX)) {
-          throw new DOMException("Full", "QuotaExceededError");
-        }
-        originalSetItem(key, value);
-      };
-
-      const result = await createRepo(storage).load();
-
-      expect(result.persistence).toBe("disabled");
       expect(storage.getItem(WORKSPACE_V2_STORAGE_KEY)).toBe("{broken");
     });
   });

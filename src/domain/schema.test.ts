@@ -1,15 +1,14 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   createEmptyWorkspace,
-  migrateLegacyV1Tasks,
   normalizeTaskPositions,
-  parseOrMigrateWorkspace,
+  parseOrRecoverWorkspace,
   parseWorkspaceSnapshotV2,
   recoverWorkspace,
 } from "./schema";
 import { WORKSPACE_SCHEMA_VERSION, type TaskEntity } from "./types";
 
-describe("schema validation and migration", () => {
+describe("schema validation and recovery", () => {
   it("creates an empty workspace with a single default list", () => {
     const snapshot = createEmptyWorkspace({
       now: () => 1_000,
@@ -204,61 +203,24 @@ describe("schema validation and migration", () => {
     expect(byId.get("child-1")?.position).toBe(0);
   });
 
-  it("migrates legacy v1 tasks cleanly and skips invalid entries", () => {
-    const legacy = [
-      { id: "t1", text: "  Buy bread  ", isCompleted: false },
-      { id: "t1", text: "Duplicate", isCompleted: true },
-      { id: "t2", text: "   ", isCompleted: false },
-      { id: "t3", text: "Call Alex", isCompleted: true },
-      "corrupt-entry",
-    ];
-
-    const migrated = migrateLegacyV1Tasks(legacy, {
-      now: () => 2_000,
-      createId: () => "migrated-list",
-    });
-
-    expect(migrated).not.toBeNull();
-    expect(migrated?.lists[0].id).toBe("migrated-list");
-    expect(migrated?.tasks).toHaveLength(2);
-    expect(migrated?.tasks[0]).toMatchObject({
-      id: "t1",
-      listId: "migrated-list",
-      title: "Buy bread",
-      isCompleted: false,
-      completedAt: null,
-      position: 0,
-    });
-    expect(migrated?.tasks[1]).toMatchObject({
-      id: "t3",
-      title: "Call Alex",
-      isCompleted: true,
-      completedAt: 2_000,
-      position: 1,
-    });
-  });
-
-  it("resolves workspace with priority v2 > v1 > fresh and emits warnings on recovery", () => {
-    const empty = parseOrMigrateWorkspace({}, { now: () => 1, createId: () => "l" });
+  it("resolves workspace from valid v2, warns on invalid v2, or starts fresh when missing", () => {
+    const empty = parseOrRecoverWorkspace({}, { now: () => 1, createId: () => "l" });
     expect(empty.source).toBe("fresh");
     expect(empty.warning).toBeUndefined();
 
-    const recoveredFromV1 = parseOrMigrateWorkspace(
-      {
-        v2Raw: { schemaVersion: 999 },
-        legacyV1Raw: [{ id: "1", text: "Legacy", isCompleted: false }],
-      },
-      { now: () => 1, createId: () => "l" },
+    const validV2 = createEmptyWorkspace({ now: () => 10, createId: () => "l1" });
+    const loaded = parseOrRecoverWorkspace(
+      { v2Raw: validV2 },
+      { now: () => 20, createId: () => "other" },
     );
-    expect(recoveredFromV1.source).toBe("migrated-v1");
-    expect(recoveredFromV1.warning).toBeTruthy();
+    expect(loaded).toEqual({ snapshot: validV2, source: "v2" });
 
-    const corruptedBoth = parseOrMigrateWorkspace(
-      { v2Raw: "bad", legacyV1Raw: { notAnArray: true } },
+    const invalidV2 = parseOrRecoverWorkspace(
+      { v2Raw: { schemaVersion: 999 } },
       { now: () => 1, createId: () => "l" },
     );
-    expect(corruptedBoth.source).toBe("fresh");
-    expect(corruptedBoth.warning).toBeTruthy();
+    expect(invalidV2.source).toBe("fresh");
+    expect(invalidV2.warning).toMatch(/corrupted/);
   });
 
   describe("recoverWorkspace", () => {
@@ -270,32 +232,11 @@ describe("schema validation and migration", () => {
       expect(result.warning).toBeUndefined();
     });
 
-    it("migrates legacy v1 tasks silently when no v2 payload existed", () => {
-      const result = recoverWorkspace(
-        { hasInvalidV2: false, legacyV1Raw: [{ id: "1", text: "Legacy", isCompleted: false }] },
-        options,
-      );
-      expect(result.source).toBe("migrated-v1");
-      expect(result.warning).toBeUndefined();
-    });
-
-    it("warns when legacy v1 tasks replace an unusable v2 payload", () => {
-      const result = recoverWorkspace(
-        { hasInvalidV2: true, legacyV1Raw: [{ id: "1", text: "Legacy", isCompleted: false }] },
-        options,
-      );
-      expect(result.source).toBe("migrated-v1");
-      expect(result.warning).toMatch(/v2 data was invalid/);
-    });
-
-    it("falls back to a fresh workspace with a warning when nothing is recoverable", () => {
+    it("falls back to a fresh workspace with a warning when v2 data is invalid", () => {
       expect(recoverWorkspace({ hasInvalidV2: true }, options)).toMatchObject({
         source: "fresh",
         warning: expect.stringMatching(/corrupted/),
       });
-      expect(
-        recoverWorkspace({ hasInvalidV2: false, legacyV1Raw: { notAnArray: true } }, options),
-      ).toMatchObject({ source: "fresh", warning: expect.stringMatching(/corrupted/) });
     });
   });
 

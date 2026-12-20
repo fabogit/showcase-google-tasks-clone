@@ -17,7 +17,6 @@ import {
 } from "./TaskRepository";
 
 export const WORKSPACE_V2_STORAGE_KEY = "googleTasksClone.workspace.v2";
-export const LEGACY_V1_STORAGE_KEY = "gugleTascTasks";
 export const WORKSPACE_V2_BACKUP_KEY_PREFIX = `${WORKSPACE_V2_STORAGE_KEY}.backup-`;
 
 const CORRUPT_JSON_SENTINEL = Symbol("corrupt-json");
@@ -146,21 +145,9 @@ export class LocalStorageTaskRepository implements TaskRepository {
       };
     }
 
-    let legacyText: string | null = null;
-    try {
-      legacyText = this.storage.getItem(LEGACY_V1_STORAGE_KEY);
-    } catch {
-      legacyText = null;
-    }
-
-    const legacyV1Raw = legacyText !== null ? safeParseJson(legacyText) : undefined;
-
     // A readable v2 payload already returned above, so any v2 text left here is unusable and
     // there is no point parsing it a second time.
-    const resolved = recoverWorkspace(
-      { hasInvalidV2: v2Text !== null, legacyV1Raw },
-      this.factoryOptions,
-    );
+    const resolved = recoverWorkspace({ hasInvalidV2: v2Text !== null }, this.factoryOptions);
     // The recovered workspace is this tab's starting point even if it is never persisted: a tab
     // that starts empty must adopt another tab's data on its first event, not union with it.
     this.base = resolved.snapshot;
@@ -208,11 +195,9 @@ export class LocalStorageTaskRepository implements TaskRepository {
     options?: { readonly persistFresh: boolean },
   ): Promise<LoadWorkspaceResult> {
     const failureNote =
-      resolved.source === "migrated-v1"
-        ? "Migrated legacy tasks, but failed to persist v2 workspace to local storage."
-        : resolved.source === "fresh" && options?.persistFresh
-          ? "Started a fresh workspace, but failed to persist it to local storage."
-          : null;
+      resolved.source === "fresh" && options?.persistFresh
+        ? "Started a fresh workspace, but failed to persist it to local storage."
+        : null;
 
     if (failureNote !== null) {
       try {

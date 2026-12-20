@@ -4,7 +4,6 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import App from "./App";
 import { WORKSPACE_SCHEMA_VERSION } from "./domain/types";
 import {
-  LEGACY_V1_STORAGE_KEY,
   LocalStorageTaskRepository,
   WORKSPACE_V2_STORAGE_KEY,
 } from "./storage/LocalStorageTaskRepository";
@@ -710,23 +709,6 @@ describe("App Google Tasks core workflows", () => {
     await user.click(screen.getByRole("checkbox", { name: 'Mark task "Sub step" as complete' }));
     await user.click(screen.getByRole("button", { name: "Completed (1)" }));
     expect(screen.getByText(/Subtask of\s+“?Alpha”?/i)).toBeInTheDocument();
-  });
-
-  it("automatically migrates legacy v1 tasks into v2 workspace on load", async () => {
-    localStorage.setItem(
-      LEGACY_V1_STORAGE_KEY,
-      JSON.stringify([
-        { id: "v1-active", text: "Legacy active task", isCompleted: false },
-        { id: "v1-done", text: "Legacy done task", isCompleted: true },
-      ]),
-    );
-
-    const repository = new LocalStorageTaskRepository();
-    render(<App repository={repository} />);
-
-    expect(await screen.findByText("Legacy active task")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Completed (1)" })).toBeInTheDocument();
-    expect(localStorage.getItem(WORKSPACE_V2_STORAGE_KEY)).not.toBeNull();
   });
 
   it("recovers from corrupted storage JSON with a dismissible alert banner", async () => {
