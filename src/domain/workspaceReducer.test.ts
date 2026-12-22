@@ -2105,5 +2105,198 @@ describe("workspaceReducer", () => {
       });
       expect(plural.undoEntry?.label).toBe("Applied 2 changes");
     });
+
+    it("rolls back deleting a parent when a later step updates its cascade-deleted subtask", () => {
+      const base = createSeededState();
+      expect(base.undoEntry).not.toBeNull();
+      const snapshotBefore = structuredClone(base.snapshot);
+      const p1Before = base.snapshot.tasks.find((t) => t.id === "p1");
+      const c1Before = base.snapshot.tasks.find((t) => t.id === "c1");
+      expect(p1Before).toBeDefined();
+      expect(c1Before).toBeDefined();
+
+      const actions: BatchableWorkspaceAction[] = [
+        { type: "DELETE_TASK", taskId: "p1" },
+        { type: "UPDATE_TASK", taskId: "c1", patch: { title: "Updated subtask" } },
+      ];
+
+      const result = applyBatchActions(base.snapshot, actions, 300);
+      if (result.ok) {
+        throw new Error(
+          `Expected batch to fail, succeeded with applied=${result.appliedCount}, skipped=${result.skippedCount}`,
+        );
+      }
+
+      expect(result.ok).toBe(false);
+      expect(result.failedIndex).toBe(1);
+      expect(result.reason.length).toBeGreaterThan(0);
+      expect(result.reason).toContain("c1");
+      expect(base.snapshot).toEqual(snapshotBefore);
+      expect(base.snapshot.tasks.find((t) => t.id === "p1")).toBe(p1Before);
+      expect(base.snapshot.tasks.find((t) => t.id === "c1")).toBe(c1Before);
+
+      const next = workspaceReducer(base, {
+        type: "APPLY_BATCH_ACTIONS",
+        actions,
+        now: 300,
+        undoId: "u-cascade-fail",
+      });
+      expect(next).toBe(base);
+      expect(next.undoEntry).toBe(base.undoEntry);
+    });
+
+    it("chains ADD_TASK, TOGGLE_TASK_COMPLETED, and PRUNE_COMPLETED_TASKS on a newly created root task", () => {
+      const base = createSeededState();
+      const actions: BatchableWorkspaceAction[] = [
+        { type: "ADD_TASK", id: "ephemeral-root", listId: "list-1", title: "Ephemeral root" },
+        { type: "TOGGLE_TASK_COMPLETED", taskId: "ephemeral-root" },
+        { type: "PRUNE_COMPLETED_TASKS", taskIds: ["ephemeral-root"] },
+      ];
+
+      const dryRun = expectBatchOk(applyBatchActions(base.snapshot, actions, 400));
+      expect(dryRun.appliedCount).toBe(3);
+      expect(dryRun.skippedCount).toBe(0);
+      expect(dryRun.snapshot.updatedAt).toBe(400);
+      expect(dryRun.snapshot.tasks.some((t) => t.id === "ephemeral-root")).toBe(false);
+
+      const committed = workspaceReducer(base, {
+        type: "APPLY_BATCH_ACTIONS",
+        actions,
+        now: 400,
+        undoId: "u-ephemeral-prune",
+      });
+      expect(committed.snapshot.tasks.some((t) => t.id === "ephemeral-root")).toBe(false);
+      expect(committed.undoEntry).toEqual({
+        id: "u-ephemeral-prune",
+        label: "Applied 3 changes",
+        previousSnapshot: base.snapshot,
+      });
+
+      const undone = workspaceReducer(committed, { type: "UNDO" });
+      expect(undone.snapshot).toBe(base.snapshot);
+      expect(undone.undoEntry).toBeNull();
+    });
+
+    it("handles subtask REORDER_TASKS in batch mode for both applied and idempotent no-op cases", () => {
+      const base = applyActions(
+        [
+          {
+            type: "ADD_TASK",
+            id: "c2",
+            listId: "list-1",
+            parentId: "p1",
+            title: "Child 2",
+            now: 19,
+          },
+          {
+            type: "ADD_TASK",
+            id: "c3",
+            listId: "list-1",
+            parentId: "p1",
+            title: "Child 3",
+            now: 20,
+          },
+          { type: "TOGGLE_TASK_COMPLETED", taskId: "r2", now: 21, undoId: "u-pending" },
+        ],
+        createSeededState(),
+      );
+      expect(base.undoEntry).not.toBeNull();
+
+      const subtaskOrderOf = (state: WorkspaceState) =>
+        state.snapshot.tasks
+          .filter((t) => t.listId === "list-1" && t.parentId === "p1")
+          .sort((a, b) => a.position - b.position)
+          .map((t) => t.id);
+
+      expect(subtaskOrderOf(base)).toEqual(["c1", "c2", "c3"]);
+
+      // Applied case: swap c2 and c3 while keeping c1 in place.
+      const reorderActions: BatchableWorkspaceAction[] = [
+        {
+          type: "REORDER_TASKS",
+          listId: "list-1",
+          parentId: "p1",
+          orderedTaskIds: ["c1", "c3", "c2"],
+        },
+      ];
+      const appliedDryRun = expectBatchOk(applyBatchActions(base.snapshot, reorderActions, 500));
+      expect(appliedDryRun.appliedCount).toBe(1);
+      expect(appliedDryRun.skippedCount).toBe(0);
+
+      const appliedById = new Map(appliedDryRun.snapshot.tasks.map((t) => [t.id, t]));
+      expect(appliedById.get("c1")?.position).toBe(0);
+      expect(appliedById.get("c3")?.position).toBe(1);
+      expect(appliedById.get("c2")?.position).toBe(2);
+      expect(appliedById.get("c1")?.updatedAt).toBe(12);
+      expect(appliedById.get("p1")?.updatedAt).toBe(11);
+      expect(appliedById.get("c2")?.updatedAt).toBe(500);
+      expect(appliedById.get("c3")?.updatedAt).toBe(500);
+
+      const committed = workspaceReducer(base, {
+        type: "APPLY_BATCH_ACTIONS",
+        actions: reorderActions,
+        now: 500,
+        undoId: "u-sub-reorder",
+      });
+      expect(committed.undoEntry).toEqual({
+        id: "u-sub-reorder",
+        label: "Applied 1 change",
+        previousSnapshot: base.snapshot,
+      });
+      expect(subtaskOrderOf(committed)).toEqual(["c1", "c3", "c2"]);
+
+      const undone = workspaceReducer(committed, { type: "UNDO" });
+      expect(undone.snapshot).toBe(base.snapshot);
+      expect(subtaskOrderOf(undone)).toEqual(["c1", "c2", "c3"]);
+
+      // Idempotent no-op case: requesting the already-current subtask order.
+      const noOpActions: BatchableWorkspaceAction[] = [
+        {
+          type: "REORDER_TASKS",
+          listId: "list-1",
+          parentId: "p1",
+          orderedTaskIds: ["c1", "c2", "c3"],
+        },
+      ];
+      const noOpDryRun = expectBatchOk(applyBatchActions(base.snapshot, noOpActions, 600));
+      expect(noOpDryRun.appliedCount).toBe(0);
+      expect(noOpDryRun.skippedCount).toBe(1);
+      expect(noOpDryRun.snapshot).toBe(base.snapshot);
+      expect(noOpDryRun.snapshot.updatedAt).toBe(base.snapshot.updatedAt);
+
+      const unchanged = workspaceReducer(base, {
+        type: "APPLY_BATCH_ACTIONS",
+        actions: noOpActions,
+        now: 600,
+        undoId: "u-sub-noop",
+      });
+      expect(unchanged).toBe(base);
+      expect(unchanged.undoEntry).toBe(base.undoEntry);
+      const unchangedById = new Map(unchanged.snapshot.tasks.map((t) => [t.id, t]));
+      expect(unchangedById.get("c1")?.updatedAt).toBe(12);
+      expect(unchangedById.get("c2")?.updatedAt).toBe(19);
+      expect(unchangedById.get("c3")?.updatedAt).toBe(20);
+    });
+
+    it("rejects excluded action types and omitted per-step fields at compile time", () => {
+      const snap = createEmptyWorkspace({ now: () => 100, createId: () => "list-1" });
+      const rejected: readonly BatchableWorkspaceAction[] = [
+        // @ts-expect-error HYDRATE is excluded from BatchableWorkspaceAction
+        { type: "HYDRATE", snapshot: snap },
+        // @ts-expect-error UNDO is excluded from BatchableWorkspaceAction
+        { type: "UNDO" },
+        // @ts-expect-error DISMISS_UNDO is excluded from BatchableWorkspaceAction
+        { type: "DISMISS_UNDO" },
+        // @ts-expect-error REPLACE_WORKSPACE is excluded from BatchableWorkspaceAction
+        { type: "REPLACE_WORKSPACE", snapshot: snap, now: 1, undoId: "u" },
+        // @ts-expect-error APPLY_BATCH_ACTIONS is excluded from BatchableWorkspaceAction
+        { type: "APPLY_BATCH_ACTIONS", actions: [], now: 1, undoId: "u" },
+        // @ts-expect-error per-step now is omitted from BatchableWorkspaceAction
+        { type: "ADD_LIST", id: "l", title: "L", now: 1 },
+        // @ts-expect-error per-step undoId is omitted from BatchableWorkspaceAction
+        { type: "DELETE_TASK", taskId: "r1", undoId: "u" },
+      ];
+      expect(rejected).toHaveLength(7);
+    });
   });
 });
