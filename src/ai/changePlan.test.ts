@@ -1,0 +1,357 @@
+import { describe, expect, it } from "vite-plus/test";
+import { calendarDate } from "../domain/calendarDate";
+import {
+  MAX_LIST_TITLE_LENGTH,
+  MAX_TASK_NOTES_LENGTH,
+  MAX_TASK_TITLE_LENGTH,
+  WORKSPACE_SCHEMA_VERSION,
+  type WorkspaceSnapshotV2,
+} from "../domain/types";
+import type { BatchableWorkspaceAction } from "../domain/workspaceReducer";
+import {
+  classifyActionRiskTier,
+  compileProposedChangePlan,
+  MAX_PROPOSED_OPERATIONS,
+  validateChangePlan,
+} from "./changePlan";
+
+function createSnapshot(): WorkspaceSnapshotV2 {
+  return {
+    schemaVersion: WORKSPACE_SCHEMA_VERSION,
+    updatedAt: 500,
+    lists: [
+      { id: "list-1", title: "Work", sortMode: "manual", createdAt: 100, updatedAt: 100 },
+      { id: "list-2", title: "Personal", sortMode: "manual", createdAt: 100, updatedAt: 100 },
+    ],
+    tasks: [
+      {
+        id: "task-1",
+        listId: "list-1",
+        parentId: null,
+        title: "Root task",
+        notes: "",
+        dueDate: null,
+        isCompleted: false,
+        isStarred: false,
+        position: 0,
+        createdAt: 100,
+        updatedAt: 100,
+        completedAt: null,
+      },
+      {
+        id: "sub-1",
+        listId: "list-1",
+        parentId: "task-1",
+        title: "Subtask",
+        notes: "",
+        dueDate: null,
+        isCompleted: false,
+        isStarred: false,
+        position: 0,
+        createdAt: 100,
+        updatedAt: 100,
+        completedAt: null,
+      },
+    ],
+  };
+}
+
+function makeSeqId(): () => string {
+  let next = 1;
+  return () => `gen-${next++}`;
+}
+
+describe("classifyActionRiskTier", () => {
+  it("classifies all 15 batchable domain actions into SAFE, MUTATIVE, or DESTRUCTIVE", () => {
+    const cases: readonly {
+      readonly action: BatchableWorkspaceAction;
+      readonly expected: "SAFE" | "MUTATIVE" | "DESTRUCTIVE";
+    }[] = [
+      { action: { type: "ADD_LIST", id: "l", title: "L" }, expected: "SAFE" },
+      { action: { type: "ADD_TASK", id: "t", listId: "l", title: "T" }, expected: "SAFE" },
+      { action: { type: "TOGGLE_TASK_STARRED", taskId: "t" }, expected: "SAFE" },
+      { action: { type: "SET_LIST_SORT_MODE", listId: "l", sortMode: "title" }, expected: "SAFE" },
+      {
+        action: { type: "REORDER_TASKS", listId: "l", parentId: null, orderedTaskIds: [] },
+        expected: "SAFE",
+      },
+      { action: { type: "RENAME_LIST", listId: "l", title: "X" }, expected: "MUTATIVE" },
+      { action: { type: "UPDATE_TASK", taskId: "t", patch: { title: "X" } }, expected: "MUTATIVE" },
+      { action: { type: "TOGGLE_TASK_COMPLETED", taskId: "t" }, expected: "MUTATIVE" },
+      {
+        action: { type: "MOVE_TASK_TO_LIST", taskId: "t", targetListId: "l2" },
+        expected: "MUTATIVE",
+      },
+      {
+        action: { type: "INDENT_TASK", taskId: "t", targetParentId: "p" },
+        expected: "MUTATIVE",
+      },
+      { action: { type: "OUTDENT_TASK", taskId: "t" }, expected: "MUTATIVE" },
+      { action: { type: "DELETE_LIST", listId: "l" }, expected: "DESTRUCTIVE" },
+      { action: { type: "DELETE_TASK", taskId: "t" }, expected: "DESTRUCTIVE" },
+      { action: { type: "CLEAR_COMPLETED_TASKS", listId: "l" }, expected: "DESTRUCTIVE" },
+      { action: { type: "PRUNE_COMPLETED_TASKS", taskIds: ["t"] }, expected: "DESTRUCTIVE" },
+    ];
+
+    for (const entry of cases) {
+      expect(classifyActionRiskTier(entry.action)).toBe(entry.expected);
+    }
+  });
+});
+
+describe("compileProposedChangePlan", () => {
+  it("resolves intra-batch tempIds deterministically for add_list -> add_task -> subtask", () => {
+    const snapshot = createSnapshot();
+    const compiled = compileProposedChangePlan(
+      {
+        summary: "Create Trip list with itinerary tasks",
+        operations: [
+          { type: "add_list", tempId: "tmp-list", title: "Trip" },
+          {
+            type: "add_task",
+            tempId: "tmp-parent",
+            listId: "tmp-list",
+            title: "Book flights",
+            dueDate: "2026-12-30",
+            isStarred: true,
+          },
+          {
+            type: "add_task",
+            listId: "tmp-list",
+            parentId: "tmp-parent",
+            title: "Compare prices",
+            notes: "Check morning departures",
+          },
+        ],
+      },
+      snapshot,
+      { createId: makeSeqId(), now: () => 2_000 },
+    );
+
+    if (!compiled.ok) {
+      throw new Error(`Expected compilation to succeed, got: ${compiled.error}`);
+    }
+
+    expect(compiled.plan.baseUpdatedAt).toBe(500);
+    expect(compiled.plan.createdAt).toBe(2_000);
+    expect(compiled.plan.riskTier).toBe("SAFE");
+    expect(compiled.plan.items).toHaveLength(3);
+    expect(compiled.plan.items.every((item) => item.selectedByDefault)).toBe(true);
+
+    const [listItem, parentItem, childItem] = compiled.plan.items;
+    if (
+      listItem.action.type !== "ADD_LIST" ||
+      parentItem.action.type !== "ADD_TASK" ||
+      childItem.action.type !== "ADD_TASK"
+    ) {
+      throw new Error("Expected ADD_LIST -> ADD_TASK -> ADD_TASK actions");
+    }
+
+    expect(parentItem.action.listId).toBe(listItem.action.id);
+    expect(childItem.action.listId).toBe(listItem.action.id);
+    expect(childItem.action.parentId).toBe(parentItem.action.id);
+  });
+
+  it("rolls up plan riskTier to the highest severity across items", () => {
+    const snapshot = createSnapshot();
+    const mutative = compileProposedChangePlan(
+      {
+        summary: "Add and rename",
+        operations: [
+          { type: "add_task", listId: "list-1", title: "New task" },
+          { type: "rename_list", listId: "list-1", title: "Work 2" },
+        ],
+      },
+      snapshot,
+      { createId: makeSeqId(), now: () => 1 },
+    );
+    if (!mutative.ok) {
+      throw new Error(`Expected success, got: ${mutative.error}`);
+    }
+    expect(mutative.plan.riskTier).toBe("MUTATIVE");
+
+    const destructive = compileProposedChangePlan(
+      {
+        summary: "Delete task",
+        operations: [
+          { type: "add_task", listId: "list-1", title: "Replacement" },
+          { type: "delete_task", taskId: "sub-1" },
+        ],
+      },
+      snapshot,
+      { createId: makeSeqId(), now: () => 1 },
+    );
+    if (!destructive.ok) {
+      throw new Error(`Expected success, got: ${destructive.error}`);
+    }
+    expect(destructive.plan.riskTier).toBe("DESTRUCTIVE");
+  });
+
+  it("rejects invalid calendar dates, length overflows, bad sortMode, depth > 1, unknown refs, and oversized batches", () => {
+    const snapshot = createSnapshot();
+
+    const invalidDate = compileProposedChangePlan(
+      {
+        summary: "Bad date",
+        operations: [{ type: "add_task", listId: "list-1", title: "Bad", dueDate: "2026-02-30" }],
+      },
+      snapshot,
+    );
+    expect(invalidDate.ok).toBe(false);
+
+    const longListTitle = compileProposedChangePlan(
+      {
+        summary: "Long list",
+        operations: [{ type: "add_list", title: "a".repeat(MAX_LIST_TITLE_LENGTH + 1) }],
+      },
+      snapshot,
+    );
+    expect(longListTitle.ok).toBe(false);
+
+    const longTaskTitle = compileProposedChangePlan(
+      {
+        summary: "Long task",
+        operations: [
+          { type: "add_task", listId: "list-1", title: "b".repeat(MAX_TASK_TITLE_LENGTH + 1) },
+        ],
+      },
+      snapshot,
+    );
+    expect(longTaskTitle.ok).toBe(false);
+
+    const longNotes = compileProposedChangePlan(
+      {
+        summary: "Long notes",
+        operations: [
+          {
+            type: "add_task",
+            listId: "list-1",
+            title: "Ok",
+            notes: "c".repeat(MAX_TASK_NOTES_LENGTH + 1),
+          },
+        ],
+      },
+      snapshot,
+    );
+    expect(longNotes.ok).toBe(false);
+
+    const badSort = compileProposedChangePlan(
+      {
+        summary: "Bad sort",
+        operations: [{ type: "set_list_sort_mode", listId: "list-1", sortMode: "priority" }],
+      },
+      snapshot,
+    );
+    expect(badSort.ok).toBe(false);
+
+    const tooDeep = compileProposedChangePlan(
+      {
+        summary: "Nested subtask",
+        operations: [
+          { type: "add_task", listId: "list-1", parentId: "sub-1", title: "Grandchild" },
+        ],
+      },
+      snapshot,
+    );
+    expect(tooDeep.ok).toBe(false);
+
+    const unknownRef = compileProposedChangePlan(
+      {
+        summary: "Missing list",
+        operations: [{ type: "add_task", listId: "missing-list", title: "Orphan" }],
+      },
+      snapshot,
+    );
+    expect(unknownRef.ok).toBe(false);
+
+    const crossKindTempId = compileProposedChangePlan(
+      {
+        summary: "Wrong tempId kind",
+        operations: [
+          { type: "add_list", tempId: "my-list", title: "New List" },
+          { type: "delete_task", taskId: "my-list" },
+        ],
+      },
+      snapshot,
+    );
+    expect(crossKindTempId.ok).toBe(false);
+
+    const duplicateTempId = compileProposedChangePlan(
+      {
+        summary: "Dup tempId",
+        operations: [
+          { type: "add_list", tempId: "dup", title: "One" },
+          { type: "add_list", tempId: "dup", title: "Two" },
+        ],
+      },
+      snapshot,
+    );
+    expect(duplicateTempId.ok).toBe(false);
+
+    const oversized = compileProposedChangePlan(
+      {
+        summary: "Too many ops",
+        operations: Array.from({ length: MAX_PROPOSED_OPERATIONS + 1 }, (_, i) => ({
+          type: "add_task",
+          listId: "list-1",
+          title: `Task ${i}`,
+        })),
+      },
+      snapshot,
+    );
+    expect(oversized.ok).toBe(false);
+  });
+});
+
+describe("validateChangePlan", () => {
+  it("detects staleness, supports partial selection, and maps dry-run failures to failedItemId and failedIndex", () => {
+    const baseSnapshot = createSnapshot();
+    const compiled = compileProposedChangePlan(
+      {
+        summary: "Create list and task inside it",
+        operations: [
+          { type: "add_list", tempId: "new-list", title: "Groceries" },
+          { type: "add_task", listId: "new-list", title: "Buy apples" },
+        ],
+      },
+      baseSnapshot,
+      { createId: makeSeqId(), now: () => 1_000 },
+    );
+    if (!compiled.ok) {
+      throw new Error(`Expected compilation to succeed, got: ${compiled.error}`);
+    }
+
+    // Fresh snapshot passes
+    const freshCheck = validateChangePlan(compiled.plan, baseSnapshot);
+    if (!freshCheck.ok) {
+      throw new Error(`Expected validation to succeed, got: ${freshCheck.reason}`);
+    }
+    expect(freshCheck.isStale).toBe(false);
+    expect(freshCheck.appliedCount).toBe(2);
+
+    // Concurrent edit makes plan stale
+    const staleSnapshot: WorkspaceSnapshotV2 = {
+      ...baseSnapshot,
+      updatedAt: 999,
+      tasks: baseSnapshot.tasks.map((t) =>
+        t.id === "task-1" ? { ...t, dueDate: calendarDate("2026-12-24") } : t,
+      ),
+    };
+    const staleCheck = validateChangePlan(compiled.plan, staleSnapshot);
+    if (!staleCheck.ok) {
+      throw new Error(`Expected stale validation to still pass dry-run, got: ${staleCheck.reason}`);
+    }
+    expect(staleCheck.isStale).toBe(true);
+
+    // Unchecking the parent add_list causes item 1 (add_task) to fail at failedIndex 0
+    const partialCheck = validateChangePlan(compiled.plan, baseSnapshot, [
+      compiled.plan.items[1].id,
+    ]);
+    if (partialCheck.ok) {
+      throw new Error("Expected partial selection without parent list to fail dry-run");
+    }
+    expect(partialCheck.failedIndex).toBe(0);
+    expect(partialCheck.failedItemId).toBe(compiled.plan.items[1].id);
+    expect(partialCheck.reason).toContain("does not exist");
+  });
+});
