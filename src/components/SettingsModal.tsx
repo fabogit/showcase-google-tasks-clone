@@ -349,7 +349,14 @@ export function SettingsModal({
     if (shouldRecoverFocusRef.current) {
       shouldRecoverFocusRef.current = false;
       const dialog = dialogRef.current;
-      if (dialog && !dialog.contains(document.activeElement)) {
+      const active = document.activeElement;
+      const isDisabledControl =
+        (active instanceof HTMLButtonElement ||
+          active instanceof HTMLInputElement ||
+          active instanceof HTMLSelectElement ||
+          active instanceof HTMLTextAreaElement) &&
+        active.disabled;
+      if (dialog && (!dialog.contains(active) || isDisabledControl)) {
         closeButtonRef.current?.focus();
       }
     }
@@ -572,6 +579,9 @@ export function SettingsModal({
       return;
     }
     setActionError(null);
+    // Move focus proactively before the button becomes disabled so neither browsers nor jsdom
+    // focusFixup can drop focus to document.body asynchronously.
+    closeButtonRef.current?.focus();
     shouldRecoverFocusRef.current = true;
     deleteAllBackups(storage);
     usageStore.refresh();

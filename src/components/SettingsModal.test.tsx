@@ -717,12 +717,22 @@ describe("SettingsModal", () => {
     await user.click(deleteButtons[0]);
 
     const dialog = screen.getByRole("dialog", { name: "Settings" });
+    const closeButton = screen.getByRole("button", { name: "Close settings" });
+    expect(closeButton).toHaveFocus();
     expect(dialog.contains(document.activeElement)).toBe(true);
     expect(storage.length).toBe(1);
 
-    await user.click(screen.getByRole("button", { name: "Delete all backups" }));
+    const deleteAllButton = screen.getByRole("button", { name: "Delete all backups" });
+    await user.click(deleteAllButton);
+    expect(deleteAllButton).toBeDisabled();
+    expect(closeButton).toHaveFocus();
     expect(dialog.contains(document.activeElement)).toBe(true);
     expect(screen.getByText("No recovery backups stored.")).toBeInTheDocument();
+
+    // Wait past jsdom's ~16.67 ms focusFixup interval to ensure focus never drops to document.body.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(closeButton).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
   });
 
   it("shows an inline alert and preserves backups when reset returns false or rejects", async () => {
