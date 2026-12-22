@@ -191,13 +191,33 @@ export async function runAgentTurn(request: RunAgentTurnRequest): Promise<RunAge
 
     usage = mergeUsage(usage, response.usage);
 
+    if (response.outputText.length > 0) {
+      finalOutputText = response.outputText;
+    }
+
+    if (response.functionCalls.length > 0 && toolRoundsUsed >= maxToolRounds) {
+      // Do not append unexecuted function_call (or accompanying thought) steps so
+      // result.history never ends with an unpaired tool call before the next user_input.
+      for (const step of response.steps) {
+        if (step.type === "model_text") {
+          workingSteps.push(step);
+          turnSteps.push(step);
+        }
+      }
+      return {
+        outputText: finalOutputText,
+        proposedPlan,
+        history: workingSteps,
+        turnSteps,
+        toolRoundsUsed,
+        hitMaxToolRounds: true,
+        ...(usage !== undefined ? { usage } : {}),
+      };
+    }
+
     for (const step of response.steps) {
       workingSteps.push(step);
       turnSteps.push(step);
-    }
-
-    if (response.outputText.length > 0) {
-      finalOutputText = response.outputText;
     }
 
     if (response.functionCalls.length === 0) {
@@ -208,18 +228,6 @@ export async function runAgentTurn(request: RunAgentTurnRequest): Promise<RunAge
         turnSteps,
         toolRoundsUsed,
         hitMaxToolRounds: false,
-        ...(usage !== undefined ? { usage } : {}),
-      };
-    }
-
-    if (toolRoundsUsed >= maxToolRounds) {
-      return {
-        outputText: finalOutputText,
-        proposedPlan,
-        history: workingSteps,
-        turnSteps,
-        toolRoundsUsed,
-        hitMaxToolRounds: true,
         ...(usage !== undefined ? { usage } : {}),
       };
     }

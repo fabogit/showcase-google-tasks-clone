@@ -300,7 +300,11 @@ function isErrorEvent(event: GeminiStreamEvent): event is SdkErrorEvent {
   return event.event_type === "error";
 }
 
-function applyStepStart(builders: Map<number, StepBuilder>, event: SdkStepStartEvent): void {
+function applyStepStart(
+  builders: Map<number, StepBuilder>,
+  event: SdkStepStartEvent,
+  onTextDelta?: (delta: string) => void,
+): void {
   const rawStep = event.step;
   if (!isRecord(rawStep)) {
     throw new AgentTransportError("INVALID_RESPONSE", "Stream step.start payload is invalid.", {
@@ -326,6 +330,7 @@ function applyStepStart(builders: Map<number, StepBuilder>, event: SdkStepStartE
     const initialText = extractTextContentArray(rawStep.content);
     if (initialText.length > 0) {
       builder.text += initialText;
+      onTextDelta?.(initialText);
     }
     return;
   }
@@ -575,7 +580,7 @@ export function createGeminiTransport(options: GeminiTransportOptions = {}): Age
 
     const timeoutMs = request.timeoutMs ?? defaultTimeoutMs;
     const timeoutHandle =
-      timeoutMs > 0
+      Number.isFinite(timeoutMs) && timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
             controller.abort();
@@ -616,16 +621,22 @@ export function createGeminiTransport(options: GeminiTransportOptions = {}): Age
         }
 
         if (isErrorEvent(event)) {
-          throw classifyTransportError(event.error ?? event, {
+          const classified = classifyTransportError(event.error ?? event, {
             userAborted,
             timedOut,
             isOnline: isOnline(),
             apiKey: trimmedKey,
           });
+          if (!userAborted && !timedOut && classified.code === "NETWORK_ERROR") {
+            throw new AgentTransportError("SERVER_ERROR", classified.message, {
+              retryable: true,
+            });
+          }
+          throw classified;
         }
 
         if (isStepStartEvent(event)) {
-          applyStepStart(builders, event);
+          applyStepStart(builders, event, request.onTextDelta);
           continue;
         }
 

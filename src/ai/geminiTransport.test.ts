@@ -473,5 +473,97 @@ describe("classifyTransportError", () => {
     });
     expect(network.code).toBe("NETWORK_ERROR");
     expect(network.retryable).toBe(true);
+
+    const sdkTimeout = classifyTransportError(
+      Object.assign(new Error("timed out"), { name: "RequestTimeoutError" }),
+      { userAborted: false, timedOut: false, isOnline: true },
+    );
+    expect(sdkTimeout.code).toBe("TIMEOUT");
+    expect(sdkTimeout.retryable).toBe(true);
+
+    const sdkAbort = classifyTransportError(
+      Object.assign(new Error("aborted"), { name: "RequestAbortedError" }),
+      { userAborted: false, timedOut: false, isOnline: true },
+    );
+    expect(sdkAbort.code).toBe("ABORTED");
+    expect(sdkAbort.retryable).toBe(false);
+  });
+});
+
+describe("createGeminiTransport audit regressions", () => {
+  it("emits onTextDelta for initial model_output text in step.start", async () => {
+    const deltas: string[] = [];
+    const { module } = createFakeSdk(async () =>
+      toAsyncIterable([
+        {
+          event_type: "step.start",
+          index: 0,
+          step: { type: "model_output", content: [{ type: "text", text: "Hello " }] },
+        },
+        { event_type: "step.delta", index: 0, delta: { type: "text", text: "world" } },
+        { event_type: "step.stop", index: 0 },
+      ]),
+    );
+
+    const transport = createGeminiTransport({ sdkLoader: async () => module });
+    const response = await transport.createTurn({
+      apiKey: "valid-key",
+      model: "gemini-helium",
+      systemInstruction: "sys",
+      steps: [],
+      tools: [],
+      onTextDelta: (chunk) => deltas.push(chunk),
+    });
+
+    expect(deltas).toEqual(["Hello ", "world"]);
+    expect(response.outputText).toBe("Hello world");
+  });
+
+  it("classifies unrecognized SSE error events as SERVER_ERROR", async () => {
+    const { module } = createFakeSdk(async () =>
+      toAsyncIterable([
+        {
+          event_type: "error",
+          error: { code: "urn:example:unexpected_backend_error", message: "Backend failed" },
+        },
+      ]),
+    );
+
+    const transport = createGeminiTransport({ sdkLoader: async () => module });
+    await expect(
+      transport.createTurn({
+        apiKey: "valid-key",
+        model: "gemini-helium",
+        systemInstruction: "sys",
+        steps: [],
+        tools: [],
+      }),
+    ).rejects.toMatchObject({ code: "SERVER_ERROR", retryable: true });
+  });
+
+  it("does not schedule a timer when timeoutMs is non-finite", async () => {
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    setTimeoutSpy.mockClear();
+    const { module } = createFakeSdk(async () =>
+      toAsyncIterable([
+        { event_type: "step.start", index: 0, step: { type: "model_output" } },
+        { event_type: "step.delta", index: 0, delta: { type: "text", text: "ok" } },
+        { event_type: "step.stop", index: 0 },
+      ]),
+    );
+
+    const transport = createGeminiTransport({ sdkLoader: async () => module });
+    const response = await transport.createTurn({
+      apiKey: "valid-key",
+      model: "gemini-helium",
+      systemInstruction: "sys",
+      steps: [],
+      tools: [],
+      timeoutMs: Number.POSITIVE_INFINITY,
+    });
+
+    expect(response.outputText).toBe("ok");
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+    setTimeoutSpy.mockRestore();
   });
 });

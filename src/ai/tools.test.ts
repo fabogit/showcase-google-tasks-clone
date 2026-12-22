@@ -230,6 +230,44 @@ describe("executeAgentTool (read-only)", () => {
     };
     expect(wideData.daysAhead).toBe(90);
     expect(wideData.upcoming.map((t) => t.id)).toEqual(["t-upcoming", "t-far"]);
+
+    const capped = executeAgentTool(
+      "get_overdue_and_upcoming",
+      { daysAhead: 90, limit: 2 },
+      { snapshot, today },
+    );
+    if (capped.kind !== "read_result") {
+      throw new Error(`Expected read_result, got ${capped.kind}`);
+    }
+    const cappedData = JSON.parse(capped.result) as {
+      overdue: Array<{ id: string }>;
+      dueToday: Array<{ id: string }>;
+      upcoming: Array<{ id: string }>;
+      returnedCount: number;
+      totalMatching: number;
+      truncated: boolean;
+    };
+    expect(cappedData.totalMatching).toBe(4);
+    expect(cappedData.returnedCount).toBe(2);
+    expect(cappedData.truncated).toBe(true);
+    expect(cappedData.overdue.map((t) => t.id)).toEqual(["t-overdue"]);
+    expect(cappedData.dueToday.map((t) => t.id)).toEqual(["t-today"]);
+    expect(cappedData.upcoming).toEqual([]);
+
+    const clampedMin = executeAgentTool(
+      "get_overdue_and_upcoming",
+      { daysAhead: 90, limit: 0 },
+      { snapshot, today },
+    );
+    if (clampedMin.kind !== "read_result") {
+      throw new Error(`Expected read_result, got ${clampedMin.kind}`);
+    }
+    const clampedMinData = JSON.parse(clampedMin.result) as {
+      returnedCount: number;
+      truncated: boolean;
+    };
+    expect(clampedMinData.returnedCount).toBe(1);
+    expect(clampedMinData.truncated).toBe(true);
   });
 
   it("returns an error outcome for unknown tool names", () => {

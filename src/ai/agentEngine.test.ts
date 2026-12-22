@@ -293,6 +293,85 @@ describe("runAgentTurn", () => {
     expect(result.proposedPlan).toBeNull();
     // 5 tool execution rounds + 1 final model call that still asks for a tool = 6 transport calls.
     expect(transport.requests).toHaveLength(MAX_TOOL_ROUNDS + 1);
+
+    // Every function_call in history and turnSteps must have a matching function_result.
+    const assertPaired = (steps: readonly AgentStep[]): void => {
+      const calls = steps.filter((step) => step.type === "function_call").map((step) => step.id);
+      const results = steps
+        .filter((step) => step.type === "function_result")
+        .map((step) => step.callId);
+      expect(calls).toHaveLength(MAX_TOOL_ROUNDS);
+      expect(results).toEqual(calls);
+    };
+    assertPaired(result.history);
+    assertPaired(result.turnSteps);
+
+    // Feeding result.history into a subsequent turn keeps valid tool pairing before user_input.
+    const followUpTransport = new FakeTransport([
+      {
+        steps: [{ type: "model_text", text: "Resumed cleanly." }],
+        outputText: "Resumed cleanly.",
+        functionCalls: [],
+      },
+    ]);
+    const followUp = await runAgentTurn({
+      transport: followUpTransport,
+      apiKey: "fake-key",
+      model: "gemini-helium",
+      snapshot: createSnapshot(),
+      history: result.history,
+      userMessage: "Continue please",
+      today,
+    });
+    expect(followUp.outputText).toBe("Resumed cleanly.");
+    const priorEndStep =
+      followUpTransport.requests[0].steps[followUpTransport.requests[0].steps.length - 2];
+    expect(priorEndStep.type).toBe("function_result");
+  });
+
+  it("retains model_text when MAX_TOOL_ROUNDS is hit without leaking unexecuted function_call or thought steps", async () => {
+    const transport = new FakeTransport([
+      {
+        steps: [
+          { type: "thought", signature: "sig-exec" },
+          { type: "function_call", id: "c-exec", name: "list_lists", arguments: {} },
+        ],
+        outputText: "",
+        functionCalls: [{ id: "c-exec", name: "list_lists", arguments: {} }],
+      },
+      {
+        steps: [
+          { type: "thought", signature: "sig-drop" },
+          { type: "model_text", text: "Limit reached." },
+          { type: "function_call", id: "c-drop", name: "list_lists", arguments: {} },
+        ],
+        outputText: "Limit reached.",
+        functionCalls: [{ id: "c-drop", name: "list_lists", arguments: {} }],
+      },
+    ]);
+
+    const result = await runAgentTurn({
+      transport,
+      apiKey: "fake-key",
+      model: "gemini-helium",
+      snapshot: createSnapshot(),
+      maxToolRounds: 1,
+      userMessage: "Loop",
+      today,
+    });
+
+    expect(result.hitMaxToolRounds).toBe(true);
+    expect(result.outputText).toBe("Limit reached.");
+    expect(result.history).toContainEqual({ type: "model_text", text: "Limit reached." });
+    expect(
+      result.history.some((step) => step.type === "function_call" && step.id === "c-drop"),
+    ).toBe(false);
+    expect(
+      result.history.some((step) => step.type === "thought" && step.signature === "sig-drop"),
+    ).toBe(false);
+    expect(
+      result.history.some((step) => step.type === "function_result" && step.callId === "c-exec"),
+    ).toBe(true);
   });
 
   it("propagates AbortSignal mid-loop cleanly", async () => {

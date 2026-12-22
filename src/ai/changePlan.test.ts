@@ -300,6 +300,63 @@ describe("compileProposedChangePlan", () => {
       snapshot,
     );
     expect(oversized.ok).toBe(false);
+
+    const emptyUpdate = compileProposedChangePlan(
+      {
+        summary: "Empty update",
+        operations: [{ type: "update_task", taskId: "task-1" }],
+      },
+      snapshot,
+    );
+    expect(emptyUpdate.ok).toBe(false);
+
+    const emptyPrune = compileProposedChangePlan(
+      {
+        summary: "Empty prune",
+        operations: [{ type: "prune_completed_tasks", taskIds: [] }],
+      },
+      snapshot,
+    );
+    expect(emptyPrune.ok).toBe(false);
+
+    const allNoop = compileProposedChangePlan(
+      {
+        summary: "No-op rename",
+        operations: [{ type: "rename_list", listId: "list-1", title: "Work" }],
+      },
+      snapshot,
+    );
+    expect(allNoop.ok).toBe(false);
+  });
+
+  it("resolves human-readable list and task titles in fallback descriptions", () => {
+    const snapshot = createSnapshot();
+    const compiled = compileProposedChangePlan(
+      {
+        summary: "Tidy workspace",
+        operations: [
+          { type: "add_list", tempId: "tmp-list", title: "Errands" },
+          { type: "add_task", tempId: "tmp-task", listId: "tmp-list", title: "Buy milk" },
+          { type: "update_task", taskId: "tmp-task", title: "Buy oat milk" },
+          { type: "move_task_to_list", taskId: "tmp-task", targetListId: "list-2" },
+          { type: "rename_list", listId: "list-1", title: "Engineering" },
+          { type: "delete_task", taskId: "sub-1" },
+        ],
+      },
+      snapshot,
+      { createId: makeSeqId(), now: () => 10 },
+    );
+    if (!compiled.ok) {
+      throw new Error(`Expected compilation to succeed, got: ${compiled.error}`);
+    }
+    expect(compiled.plan.items.map((item) => item.description)).toEqual([
+      'Create list "Errands"',
+      'Create task "Buy milk" in "Errands"',
+      'Update task "Buy milk"',
+      'Move task "Buy oat milk" to list "Personal"',
+      'Rename list "Work" to "Engineering"',
+      'Delete task "Subtask"',
+    ]);
   });
 });
 

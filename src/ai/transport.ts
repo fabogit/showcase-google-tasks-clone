@@ -390,12 +390,12 @@ export function classifyTransportError(
   }
 
   const name = extractErrorName(error);
-  if (name === "TimeoutError") {
+  if (name === "TimeoutError" || name === "RequestTimeoutError") {
     return new AgentTransportError("TIMEOUT", message, {
       retryable: true,
     });
   }
-  if (name === "AbortError") {
+  if (name === "AbortError" || name === "RequestAbortedError") {
     return new AgentTransportError("ABORTED", "Request was aborted.", {
       retryable: false,
     });

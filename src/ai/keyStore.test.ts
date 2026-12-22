@@ -248,4 +248,48 @@ describe("createKeyStore", () => {
     expect(() => throwingStore.clearKey()).not.toThrow();
     expect(throwingStore.getKey()).toBeNull();
   });
+
+  it("wipes stale persisted keys when overwriting fails with QuotaExceededError", () => {
+    for (const mode of ["session", "local"] as const) {
+      const keyName =
+        mode === "session" ? AI_API_KEY_SESSION_STORAGE_KEY : AI_API_KEY_LOCAL_STORAGE_KEY;
+      const backing = new MemoryStorage();
+      let failWrites = false;
+      const flakyStorage: Storage = {
+        get length(): number {
+          return backing.length;
+        },
+        clear: () => backing.clear(),
+        getItem: (key) => backing.getItem(key),
+        key: (index) => backing.key(index),
+        removeItem: (key) => backing.removeItem(key),
+        setItem: (key, value) => {
+          if (failWrites) {
+            throw new DOMException("Quota exceeded", "QuotaExceededError");
+          }
+          backing.setItem(key, value);
+        },
+      };
+
+      const store = createKeyStore({
+        sessionStorage: mode === "session" ? flakyStorage : new MemoryStorage(),
+        localStorage: mode === "local" ? flakyStorage : new MemoryStorage(),
+      });
+
+      const first = store.saveKey("old-key", { mode });
+      if (!first.ok) {
+        throw new Error(`Expected initial save to succeed, got: ${first.reason}`);
+      }
+      expect(backing.getItem(keyName)).not.toBeNull();
+
+      failWrites = true;
+      const second = store.saveKey("new-ram-key", { mode });
+      if (!second.ok) {
+        throw new Error(`Expected fallback RAM save to succeed, got: ${second.reason}`);
+      }
+      expect(second.persisted).toBe(false);
+      expect(backing.getItem(keyName)).toBeNull();
+      expect(store.getKey()).toBe("new-ram-key");
+    }
+  });
 });

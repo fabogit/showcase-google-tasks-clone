@@ -327,36 +327,58 @@ function resolveTaskRef(registry: TempIdRegistry, rawId: string): ParseResult<st
   return { ok: true, value: rawId };
 }
 
-function describeAction(action: BatchableWorkspaceAction): string {
+interface TitleLookup {
+  readonly listTitles: Map<string, string>;
+  readonly taskTitles: Map<string, string>;
+}
+
+function createTitleLookup(snapshot: WorkspaceSnapshotV2): TitleLookup {
+  const listTitles = new Map<string, string>();
+  const taskTitles = new Map<string, string>();
+  for (const list of snapshot.lists) {
+    listTitles.set(list.id, list.title);
+  }
+  for (const task of snapshot.tasks) {
+    taskTitles.set(task.id, task.title);
+  }
+  return { listTitles, taskTitles };
+}
+
+function describeAction(action: BatchableWorkspaceAction, titles: TitleLookup): string {
+  const listLabel = (id: string): string => titles.listTitles.get(id) ?? id;
+  const taskLabel = (id: string): string => titles.taskTitles.get(id) ?? id;
+
   switch (action.type) {
     case "ADD_LIST":
       return `Create list "${action.title}"`;
     case "RENAME_LIST":
-      return `Rename list to "${action.title}"`;
+      return `Rename list "${listLabel(action.listId)}" to "${action.title}"`;
     case "DELETE_LIST":
-      return `Delete list "${action.listId}"`;
+      return `Delete list "${listLabel(action.listId)}"`;
     case "SET_LIST_SORT_MODE":
-      return `Set list sort mode to "${action.sortMode}"`;
+      return `Set sort mode of list "${listLabel(action.listId)}" to "${action.sortMode}"`;
     case "ADD_TASK":
-      return action.parentId ? `Create subtask "${action.title}"` : `Create task "${action.title}"`;
+      return action.parentId
+        ? `Create subtask "${action.title}" under "${taskLabel(action.parentId)}"`
+        : `Create task "${action.title}" in "${listLabel(action.listId)}"`;
     case "UPDATE_TASK":
-      return `Update task "${action.taskId}"`;
+      return `Update task "${taskLabel(action.taskId)}"`;
     case "TOGGLE_TASK_COMPLETED":
-      return `Toggle completion on task "${action.taskId}"`;
+      return `Toggle completion on task "${taskLabel(action.taskId)}"`;
     case "TOGGLE_TASK_STARRED":
-      return `Toggle star on task "${action.taskId}"`;
+      return `Toggle star on task "${taskLabel(action.taskId)}"`;
     case "DELETE_TASK":
-      return `Delete task "${action.taskId}"`;
+      return `Delete task "${taskLabel(action.taskId)}"`;
     case "CLEAR_COMPLETED_TASKS":
-      return `Clear completed tasks in list "${action.listId}"`;
+      return `Clear completed tasks in list "${listLabel(action.listId)}"`;
     case "MOVE_TASK_TO_LIST":
-      return `Move task "${action.taskId}" to list "${action.targetListId}"`;
+      return `Move task "${taskLabel(action.taskId)}" to list "${listLabel(action.targetListId)}"`;
     case "INDENT_TASK":
-      return `Indent task "${action.taskId}" under "${action.targetParentId}"`;
+      return `Indent task "${taskLabel(action.taskId)}" under "${taskLabel(action.targetParentId)}"`;
     case "OUTDENT_TASK":
-      return `Outdent task "${action.taskId}" to top level`;
+      return `Outdent task "${taskLabel(action.taskId)}" to top level`;
     case "REORDER_TASKS":
-      return `Reorder tasks in list "${action.listId}"`;
+      return `Reorder tasks in list "${listLabel(action.listId)}"`;
     case "PRUNE_COMPLETED_TASKS":
       return `Prune ${action.taskIds.length} completed task${action.taskIds.length === 1 ? "" : "s"}`;
   }
@@ -365,6 +387,7 @@ function describeAction(action: BatchableWorkspaceAction): string {
 function parseOperation(
   rawOp: unknown,
   registry: TempIdRegistry,
+  titles: TitleLookup,
 ): ParseResult<{ readonly action: BatchableWorkspaceAction; readonly description: string }> {
   if (!isRecord(rawOp)) {
     return { ok: false, reason: "Each operation must be a JSON object." };
@@ -386,7 +409,7 @@ function parseOperation(
     ok: true,
     value: {
       action,
-      description: descResult.value ?? describeAction(action),
+      description: descResult.value ?? describeAction(action, titles),
     },
   });
 
@@ -396,7 +419,9 @@ function parseOperation(
       if (!title.ok) return title;
       const id = registerTempId(registry, "list", rawOp.tempId);
       if (!id.ok) return id;
-      return finish({ type: "ADD_LIST", id: id.value, title: title.value });
+      const outcome = finish({ type: "ADD_LIST", id: id.value, title: title.value });
+      titles.listTitles.set(id.value, title.value);
+      return outcome;
     }
 
     case "rename_list": {
@@ -406,7 +431,9 @@ function parseOperation(
       if (!listId.ok) return listId;
       const title = readTitle(rawOp.title, "title", MAX_LIST_TITLE_LENGTH);
       if (!title.ok) return title;
-      return finish({ type: "RENAME_LIST", listId: listId.value, title: title.value });
+      const outcome = finish({ type: "RENAME_LIST", listId: listId.value, title: title.value });
+      titles.listTitles.set(listId.value, title.value);
+      return outcome;
     }
 
     case "delete_list": {
@@ -476,7 +503,7 @@ function parseOperation(
       const id = registerTempId(registry, "task", rawOp.tempId);
       if (!id.ok) return id;
 
-      return finish({
+      const outcome = finish({
         type: "ADD_TASK",
         id: id.value,
         listId: listId.value,
@@ -486,6 +513,8 @@ function parseOperation(
         ...(dueDate !== undefined ? { dueDate } : {}),
         ...(isStarred !== undefined ? { isStarred } : {}),
       });
+      titles.taskTitles.set(id.value, title.value);
+      return outcome;
     }
 
     case "update_task": {
@@ -518,7 +547,18 @@ function parseOperation(
         patch.dueDate = dueDate.value;
       }
 
-      return finish({ type: "UPDATE_TASK", taskId: taskId.value, patch });
+      if (patch.title === undefined && patch.notes === undefined && patch.dueDate === undefined) {
+        return {
+          ok: false,
+          reason: "update_task requires at least one of title, notes, or dueDate.",
+        };
+      }
+
+      const outcome = finish({ type: "UPDATE_TASK", taskId: taskId.value, patch });
+      if (patch.title !== undefined) {
+        titles.taskTitles.set(taskId.value, patch.title);
+      }
+      return outcome;
     }
 
     case "toggle_task_completed": {
@@ -628,6 +668,12 @@ function parseOperation(
     case "prune_completed_tasks": {
       const rawTaskIds = readStringArray(rawOp.taskIds, "taskIds");
       if (!rawTaskIds.ok) return rawTaskIds;
+      if (rawTaskIds.value.length === 0) {
+        return {
+          ok: false,
+          reason: "prune_completed_tasks requires at least one taskId.",
+        };
+      }
       const taskIds: string[] = [];
       for (const rawId of rawTaskIds.value) {
         const resolved = resolveTaskRef(registry, rawId);
@@ -676,10 +722,11 @@ export function compileProposedChangePlan(
   }
 
   const registry = createTempIdRegistry(snapshot, createId);
+  const titles = createTitleLookup(snapshot);
   const items: ChangePlanItem[] = [];
 
   for (let index = 0; index < rawArgs.operations.length; index += 1) {
-    const parsed = parseOperation(rawArgs.operations[index], registry);
+    const parsed = parseOperation(rawArgs.operations[index], registry, titles);
     if (!parsed.ok) {
       return {
         ok: false,
@@ -712,6 +759,13 @@ export function compileProposedChangePlan(
       ok: false,
       error: `Dry-run validation failed at operation index ${validation.failedIndex}: ${validation.reason}`,
       failedIndex: validation.failedIndex,
+    };
+  }
+
+  if (validation.appliedCount === 0) {
+    return {
+      ok: false,
+      error: "Proposed plan results in no effective workspace changes.",
     };
   }
 

@@ -109,6 +109,10 @@ export const READ_ONLY_TOOL_DECLARATIONS: readonly AgentToolDeclaration[] = [
           type: "string",
           description: "Optional list ID to filter tasks.",
         },
+        limit: {
+          type: "integer",
+          description: `Maximum total number of tasks to return across buckets (1..${MAX_TASK_QUERY_LIMIT}). Defaults to ${DEFAULT_TASK_QUERY_LIMIT}.`,
+        },
       },
     },
   },
@@ -419,15 +423,29 @@ function executeGetOverdueAndUpcoming(
   dueToday.sort((a, b) => a.position - b.position);
   upcoming.sort(sortByDueDate);
 
+  const limit = clampInteger(args.limit, DEFAULT_TASK_QUERY_LIMIT, 1, MAX_TASK_QUERY_LIMIT);
+  const totalMatching = overdue.length + dueToday.length + upcoming.length;
+
+  let remaining = limit;
+  const limitedOverdue = overdue.slice(0, remaining);
+  remaining -= limitedOverdue.length;
+  const limitedDueToday = dueToday.slice(0, remaining);
+  remaining -= limitedDueToday.length;
+  const limitedUpcoming = upcoming.slice(0, remaining);
+  const returnedCount = limitedOverdue.length + limitedDueToday.length + limitedUpcoming.length;
+
   return {
     kind: "read_result",
     result: JSON.stringify({
       today,
       daysAhead,
       horizonDate,
-      overdue: overdue.map((task) => serializeTaskSummary(task, listTitleById)),
-      dueToday: dueToday.map((task) => serializeTaskSummary(task, listTitleById)),
-      upcoming: upcoming.map((task) => serializeTaskSummary(task, listTitleById)),
+      overdue: limitedOverdue.map((task) => serializeTaskSummary(task, listTitleById)),
+      dueToday: limitedDueToday.map((task) => serializeTaskSummary(task, listTitleById)),
+      upcoming: limitedUpcoming.map((task) => serializeTaskSummary(task, listTitleById)),
+      returnedCount,
+      totalMatching,
+      truncated: totalMatching > returnedCount,
     }),
   };
 }

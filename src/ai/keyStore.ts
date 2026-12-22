@@ -399,12 +399,19 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
       memoryExpiresAt = null;
       wipeLocal();
       const persisted = writeSessionRecord(trimmed);
+      if (!persisted) {
+        // Prevent a stale persisted key from shadowing the new RAM key on the next read.
+        wipeSession();
+      }
       persistedInActiveTier = persisted;
       return { ok: true, mode: nextMode, expiresAt: null, persisted };
     }
 
     wipeSession();
     const { expiresAt, persisted } = writeLocalRecord(trimmed, nextTtl);
+    if (!persisted) {
+      wipeLocal();
+    }
     memoryExpiresAt = expiresAt;
     persistedInActiveTier = persisted;
     return { ok: true, mode: nextMode, expiresAt, persisted };
@@ -429,7 +436,11 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
       memoryExpiresAt = null;
       wipeLocal();
       if (currentKey !== null) {
-        persistedInActiveTier = writeSessionRecord(currentKey);
+        const persisted = writeSessionRecord(currentKey);
+        if (!persisted) {
+          wipeSession();
+        }
+        persistedInActiveTier = persisted;
       } else {
         persistedInActiveTier = false;
         wipeSession();
@@ -440,6 +451,9 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
     wipeSession();
     if (currentKey !== null) {
       const { expiresAt, persisted } = writeLocalRecord(currentKey, nextTtl);
+      if (!persisted) {
+        wipeLocal();
+      }
       memoryExpiresAt = expiresAt;
       persistedInActiveTier = persisted;
     } else {
