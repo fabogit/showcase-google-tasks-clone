@@ -33,6 +33,8 @@ export interface UseWorkspaceResult {
   readonly storageWarning: string | null;
   /** `disabled`: changes live only in this session and `save()` is never called. */
   readonly persistence: PersistenceStatus;
+  /** Monotonic counter incremented whenever a load, merge, save rebase, or reset settles. */
+  readonly persistVersion: number;
   /** Text of the editor draft discarded by a remote deletion, offered for copying. */
   readonly recoverableDraft: string | null;
   readonly dismissStorageWarning: () => void;
@@ -145,6 +147,8 @@ interface WorkspaceSyncState {
   readonly saveTick: number;
   /** Monotonically incremented whenever external state advances `persistedSnapshot` or reloads. */
   readonly remoteEpoch: number;
+  /** Monotonically incremented whenever load, merge, save rebase, or reset settles. */
+  readonly persistVersion: number;
 }
 
 type WorkspaceSyncAction =
@@ -222,6 +226,7 @@ function createInitialWorkspaceSyncState(): WorkspaceSyncState {
     failedSave: null,
     saveTick: 0,
     remoteEpoch: 0,
+    persistVersion: 0,
   };
 }
 
@@ -326,6 +331,7 @@ function workspaceSyncReducer(
         discardedDrafts: EMPTY_DISCARDED_DRAFTS,
         failedSave: null,
         remoteEpoch: state.remoteEpoch + 1,
+        persistVersion: state.persistVersion + 1,
       };
 
     case "SYNC_LOAD_FAILED":
@@ -340,6 +346,7 @@ function workspaceSyncReducer(
         discardedDrafts: EMPTY_DISCARDED_DRAFTS,
         failedSave: null,
         remoteEpoch: state.remoteEpoch + 1,
+        persistVersion: state.persistVersion + 1,
       };
 
     case "SYNC_MERGE_REMOTE": {
@@ -357,6 +364,7 @@ function workspaceSyncReducer(
           ),
           failedSave: null,
           remoteEpoch: state.remoteEpoch + 1,
+          persistVersion: state.persistVersion + 1,
         };
       }
 
@@ -392,6 +400,7 @@ function workspaceSyncReducer(
               failedSave: null,
               saveTick: state.saveTick + 1,
               remoteEpoch: state.remoteEpoch + 1,
+              persistVersion: state.persistVersion + 1,
             };
           }
           return state;
@@ -412,6 +421,7 @@ function workspaceSyncReducer(
           mergeNotices: appendMergeNotices(state.mergeNotices, merged.notices),
           failedSave: null,
           remoteEpoch: state.remoteEpoch + 1,
+          persistVersion: state.persistVersion + 1,
         };
       } catch {
         return {
@@ -426,6 +436,7 @@ function workspaceSyncReducer(
           saveWarning: MERGE_FALLBACK_WARNING,
           failedSave: null,
           remoteEpoch: state.remoteEpoch + 1,
+          persistVersion: state.persistVersion + 1,
         };
       }
     }
@@ -450,6 +461,7 @@ function workspaceSyncReducer(
           mergeNotices: appendMergeNotices(state.mergeNotices, action.notices),
           failedSave: null,
           saveTick: state.saveTick + 1,
+          persistVersion: state.persistVersion + 1,
         };
       }
 
@@ -467,6 +479,7 @@ function workspaceSyncReducer(
           mergeNotices: appendMergeNotices(state.mergeNotices, action.notices),
           failedSave: null,
           saveTick: state.saveTick + 1,
+          persistVersion: state.persistVersion + 1,
         };
       }
 
@@ -489,6 +502,7 @@ function workspaceSyncReducer(
           ]),
           failedSave: null,
           saveTick: state.saveTick + 1,
+          persistVersion: state.persistVersion + 1,
         };
       } catch {
         return {
@@ -504,6 +518,7 @@ function workspaceSyncReducer(
           saveWarning: MERGE_FALLBACK_WARNING,
           failedSave: null,
           saveTick: state.saveTick + 1,
+          persistVersion: state.persistVersion + 1,
         };
       }
     }
@@ -520,6 +535,7 @@ function workspaceSyncReducer(
         failedSave: null,
         saveTick: state.saveTick + 1,
         remoteEpoch: state.remoteEpoch + 1,
+        persistVersion: state.persistVersion + 1,
       };
 
     case "SYNC_BUMP_SAVE_TICK":
@@ -551,6 +567,20 @@ function workspaceSyncReducer(
         mergeNotices: [],
         discardedDrafts: EMPTY_DISCARDED_DRAFTS,
       };
+
+    case "REPLACE_WORKSPACE": {
+      const nextWorkspace = workspaceReducer(state.workspace, action);
+      if (nextWorkspace === state.workspace) {
+        return state;
+      }
+      // Clear remotelyDeletedTasks so tasks restored by an imported backup are editable
+      // instead of being falsely rejected as deleted in another tab.
+      return {
+        ...state,
+        workspace: nextWorkspace,
+        remotelyDeletedTasks: EMPTY_DELETED_TASKS,
+      };
+    }
 
     case "UPDATE_TASK": {
       const deletedTitle = state.remotelyDeletedTasks.get(action.taskId);
@@ -1038,6 +1068,7 @@ export function useWorkspace(repository?: TaskRepository): UseWorkspaceResult {
     isHydrating,
     storageWarning,
     persistence,
+    persistVersion: syncState.persistVersion,
     recoverableDraft,
     dismissStorageWarning,
     resetWorkspace,

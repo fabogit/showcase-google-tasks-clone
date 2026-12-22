@@ -2,8 +2,11 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
 import App from "./App";
+import { exportWorkspaceBackup } from "./domain/portability";
+import { MS_PER_DAY } from "./domain/pruning";
 import { WORKSPACE_SCHEMA_VERSION } from "./domain/types";
 import { THEME_STORAGE_KEY } from "./hooks/useTheme";
+import { PRUNING_POLICY_STORAGE_KEY } from "./storage/storageKeys";
 import {
   LocalStorageTaskRepository,
   WORKSPACE_V2_BACKUP_KEY_PREFIX,
@@ -970,6 +973,233 @@ describe("App Google Tasks core workflows", () => {
       expect(screen.queryByText("Old tab task")).not.toBeInTheDocument();
       expect(document.querySelector<HTMLSelectElement>("#theme-select")?.value).toBe("system");
       expect(localStorage.getItem(THEME_STORAGE_KEY)).toBeNull();
+    });
+
+    it("imports a v2 JSON backup via SettingsModal with one-click Undo", async () => {
+      const user = userEvent.setup();
+      const repository = new LocalStorageTaskRepository();
+      render(<App repository={repository} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      await user.type(screen.getByLabelText("New task text"), "Original task");
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+      expect(screen.getByText("Original task")).toBeInTheDocument();
+
+      const backupJson = exportWorkspaceBackup(
+        {
+          schemaVersion: WORKSPACE_SCHEMA_VERSION,
+          updatedAt: 100,
+          lists: [
+            {
+              id: "imported-list",
+              title: "Imported Work",
+              sortMode: "manual",
+              createdAt: 10,
+              updatedAt: 100,
+            },
+          ],
+          tasks: [
+            {
+              id: "imported-task",
+              listId: "imported-list",
+              parentId: null,
+              title: "Imported task",
+              notes: "",
+              dueDate: null,
+              isCompleted: false,
+              isStarred: false,
+              position: 0,
+              createdAt: 10,
+              updatedAt: 100,
+              completedAt: null,
+            },
+          ],
+        },
+        Date.UTC(2026, 11, 20, 12, 0, 0),
+      );
+
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
+      if (!fileInput) throw new Error("Missing file input");
+      const file = new File([backupJson], "backup.json", { type: "application/json" });
+      fireEvent.change(fileInput, { target: { files: [file] } });
+
+      const preview = await screen.findByRole("region", { name: "Import backup preview" });
+      await user.click(within(preview).getByRole("button", { name: "Confirm import" }));
+      await user.keyboard("{Escape}");
+
+      expect(screen.getByText("Imported task")).toBeInTheDocument();
+      expect(screen.queryByText("Original task")).not.toBeInTheDocument();
+
+      // One-click Undo restores previous workspace.
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent(
+        "Restored workspace from backup",
+      );
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText("Original task")).toBeInTheDocument();
+      expect(screen.queryByText("Imported task")).not.toBeInTheDocument();
+    });
+
+    it("prunes eligible completed groups via Cleanup while protecting active-parent subtasks and supports one-click Undo", async () => {
+      const user = userEvent.setup();
+      const oldTs = Date.now() - 120 * MS_PER_DAY;
+      localStorage.setItem(
+        WORKSPACE_V2_STORAGE_KEY,
+        JSON.stringify({
+          schemaVersion: WORKSPACE_SCHEMA_VERSION,
+          updatedAt: oldTs,
+          lists: [
+            {
+              id: "l1",
+              title: "My Tasks",
+              sortMode: "manual",
+              createdAt: oldTs,
+              updatedAt: oldTs,
+            },
+          ],
+          tasks: [
+            {
+              id: "active-parent",
+              listId: "l1",
+              parentId: null,
+              title: "Open project",
+              notes: "",
+              dueDate: null,
+              isCompleted: false,
+              isStarred: false,
+              position: 0,
+              createdAt: oldTs,
+              updatedAt: oldTs,
+              completedAt: null,
+            },
+            {
+              id: "protected-sub",
+              listId: "l1",
+              parentId: "active-parent",
+              title: "Protected sub",
+              notes: "",
+              dueDate: null,
+              isCompleted: true,
+              isStarred: false,
+              position: 0,
+              createdAt: oldTs,
+              updatedAt: oldTs,
+              completedAt: oldTs,
+            },
+            {
+              id: "old-done",
+              listId: "l1",
+              parentId: null,
+              title: "Ancient done",
+              notes: "",
+              dueDate: null,
+              isCompleted: true,
+              isStarred: false,
+              position: 1,
+              createdAt: oldTs,
+              updatedAt: oldTs,
+              completedAt: oldTs,
+            },
+          ],
+        }),
+      );
+
+      render(<App repository={new LocalStorageTaskRepository()} />);
+      expect(await screen.findByText("Open project")).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      await user.selectOptions(screen.getByLabelText("Pruning rule"), "olderThanDays");
+      expect(screen.getByText(/1 completed subtask under active parents/i)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Prune now" }));
+      await user.keyboard("{Escape}");
+
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Pruned 1 completed task");
+      await user.click(screen.getByRole("button", { name: /Completed \(1\)/ }));
+      expect(screen.getByText("Protected sub")).toBeInTheDocument();
+      expect(screen.queryByText("Ancient done")).not.toBeInTheDocument();
+
+      // One-click Undo restores pruned task.
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByRole("button", { name: /Completed \(2\)/ })).toBeInTheDocument();
+    });
+
+    it("clears pruning policy on confirmed Reset all data and preserves it when reset fails", async () => {
+      const user = userEvent.setup();
+      localStorage.setItem(
+        PRUNING_POLICY_STORAGE_KEY,
+        JSON.stringify({ mode: "olderThanDays", days: 90 }),
+      );
+      const repository = new LocalStorageTaskRepository();
+      render(<App repository={repository} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      vi.spyOn(repository, "save").mockRejectedValueOnce(
+        new StorageError("QUOTA_EXCEEDED", "Quota full"),
+      );
+
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      await user.click(within(dialog).getByRole("button", { name: "Reset all data" }));
+      await user.click(within(dialog).getByRole("button", { name: "Confirm reset" }));
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent(/Reset failed/i);
+      expect(localStorage.getItem(PRUNING_POLICY_STORAGE_KEY)).toBe(
+        JSON.stringify({ mode: "olderThanDays", days: 90 }),
+      );
+
+      // Retry succeeding reset clears pruning policy and reverts select to Off.
+      await user.click(within(dialog).getByRole("button", { name: "Confirm reset" }));
+      await waitFor(() => expect(localStorage.getItem(PRUNING_POLICY_STORAGE_KEY)).toBeNull());
+      expect(within(dialog).getByLabelText<HTMLSelectElement>("Pruning rule").value).toBe("off");
+    });
+
+    it("converges another open tab after REPLACE_WORKSPACE even when backup had older original timestamps", async () => {
+      const repository = new LocalStorageTaskRepository();
+      render(<App repository={repository} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText("New task text"), "Tab B task");
+      await user.click(screen.getByRole("button", { name: "Add Task" }));
+      await waitFor(() =>
+        expect(localStorage.getItem(WORKSPACE_V2_STORAGE_KEY)).toContain("Tab B task"),
+      );
+
+      const previous = JSON.parse(localStorage.getItem(WORKSPACE_V2_STORAGE_KEY) ?? "{}");
+      // Simulate Tab A having executed REPLACE_WORKSPACE, which stamped updatedAt strictly above previous.
+      const stampedAt = (previous.updatedAt as number) + 1;
+      const importedFromTabA = {
+        schemaVersion: WORKSPACE_SCHEMA_VERSION,
+        updatedAt: stampedAt,
+        lists: [
+          {
+            id: "imp-list-a",
+            title: "Imported from A",
+            sortMode: "manual" as const,
+            createdAt: 100,
+            updatedAt: stampedAt,
+          },
+        ],
+        tasks: [
+          {
+            id: "imp-task-a",
+            listId: "imp-list-a",
+            parentId: null,
+            title: "Task from backup A",
+            notes: "",
+            dueDate: null,
+            isCompleted: false,
+            isStarred: false,
+            position: 0,
+            createdAt: 100,
+            updatedAt: stampedAt,
+            completedAt: null,
+          },
+        ],
+      };
+
+      receiveRemoteWrite(JSON.stringify(importedFromTabA));
+      expect(await screen.findByText("Task from backup A")).toBeInTheDocument();
+      expect(screen.queryByText("Tab B task")).not.toBeInTheDocument();
     });
   });
 });

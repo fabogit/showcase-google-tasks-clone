@@ -8,7 +8,7 @@
 
 ## 📌 Architecture & Overview
 
-`google-tasks-clone` is a client-side Single Page Application (SPA) reproducing the core Google Tasks workflow without heavy UI component frameworks. Domain logic, runtime schema validation, and persistence contracts are strictly decoupled from React components so the storage backend can be swapped (e.g., from `localStorage` to IndexedDB + `BroadcastChannel` + JSON Import/Export) without rewriting state transitions or UI code.
+`google-tasks-clone` is a client-side Single Page Application (SPA) reproducing the core Google Tasks workflow without heavy UI component frameworks. Domain logic, runtime schema validation, and persistence contracts are strictly decoupled from React components so the storage backend can be swapped (e.g., from `localStorage` to IndexedDB + `BroadcastChannel`) without rewriting state transitions or UI code.
 
 - **Key Patterns:**
   - **Pure Domain & Reducer Core (`src/domain/`):** `workspaceReducer` enforces list/task invariants (last-list deletion guard, 1-level subtask depth, cascading completion/reopen rules, atomic parent+subtask deletion and cross-list moves, single-step undo snapshots).
@@ -25,6 +25,7 @@
 ┌──────────────────────────────────────────────────────────────────────┐
 │                               App.tsx                                │
 │  - useTheme()        (light / dark / system + cross-tab sync)        │
+│  - usePruningPolicy()(assist-only cleanup policy + cross-tab sync)   │
 │  - useWorkspace()    (workspaceReducer + async TaskRepository)       │
 │  - View & Search     (active list, Starred view, global search)      │
 └───────┬──────────────────────────┬───────────────────────┬───────────┘
@@ -51,10 +52,11 @@
 ┌────────────────┐                 ▼
 │SettingsModal   │      ┌──────────────────────────────────────┐
 │- Appearance    │      │   TaskRepository (async contract)    │
-│- Storage &     │─────▶│   └─ LocalStorageTaskRepository      │
-│  Maintenance   │      │      (read-merge-write, collision-   │
-│  (storageMaint)│      │       safe backup, retention N = 3)  │
-└────────────────┘      └──────────────────────────────────────┘
+│- Data & Backup │─────▶│   └─ LocalStorageTaskRepository      │
+│- Cleanup       │      │      (read-merge-write, collision-   │
+│- Storage &     │      │       safe backup, retention N = 3)  │
+│  Maintenance   │      └──────────────────────────────────────┘
+└────────────────┘
 ```
 
 ---
@@ -81,21 +83,24 @@
 - **1-Level Subtasks & Hierarchy Controls:** Inline subtask creation under root tasks, indent and outdent actions with depth guards (a task that has subtasks, even completed or search-hidden ones, cannot be indented), and cascading completion/reopening between parent and subtasks. Reopening a parent reopens only the subtasks closed by its own completion cascade (same `completedAt`); subtasks completed earlier on their own stay completed.
 - **Sorting & Accessible Reordering:** Per-list sorting (`My order`, `Date`, `Title`) plus pointer and keyboard drag-and-drop reordering (`@dnd-kit`) for both root tasks and subtasks.
 - **Global Search:** Live case-insensitive search across all lists matching task titles and notes, preserving subtask and list context badges.
-- **Completed Section & Undo Snackbar:** Collapsible `Completed (N)` section preserving parent/subtask hierarchy (plus parent context badges for completed subtasks of open parents), single-click cascading restore, and `Delete all completed`, paired with an accessible `<output>` Undo Snackbar. Undo is single-step and covers task and list deletion, completion, `Delete all completed`, move to another list, indent, outdent, and a drag reorder that implicitly switches a list from `Date`/`Title` to `My order`. The auto-hide timer (5 s) does not run while the pointer is over the snackbar or keyboard focus is inside it.
-- **Settings & Storage Maintenance:** Accessible `SettingsModal` opened from the Header gear icon (`Appearance` + `Storage & Maintenance`, built over `src/storage/storageMaintenance.ts`). Shows approximate UTF-8 `localStorage` usage per key category (excluding browser HTTP cache), lists recovery backups newest-first with **Download** (sanitized `.json` filename) and **Delete** actions plus **Delete all backups**, enforces read-only safety when persistence is disabled (keeping **Download** enabled), and provides a cross-tab-safe **Reset all data** flow with an in-app confirmation panel.
-- **Extensibility Roadmap:** Concurrent edits from several tabs are already merged on `localStorage` (schema stays v2, no tombstones; see [Cross-tab merge](#cross-tab-merge-rules)). The async `TaskRepository` interface and `parseWorkspaceSnapshotV2` runtime validator allow drop-in future support for an `IndexedDbTaskRepository`, `BroadcastChannel` and Web Locks (tracked in [#14](https://github.com/fabogit/showcase-google-tasks-clone/issues/14), only if the measured size or save cost demands it), validated JSON Import/Export, and optional offline PWA caching.
+- **Completed Section & Undo Snackbar:** Collapsible `Completed (N)` section preserving parent/subtask hierarchy (plus parent context badges for completed subtasks of open parents), single-click cascading restore, and `Delete all completed`, paired with an accessible `<output>` Undo Snackbar. Undo is single-step and covers task and list deletion, completion, `Delete all completed`, move to another list, indent, outdent, a drag reorder that implicitly switches a list from `Date`/`Title` to `My order`, JSON backup import (`REPLACE_WORKSPACE`), and assisted completed-task pruning (`PRUNE_COMPLETED_TASKS`). The auto-hide timer (5 s) does not run while the pointer is over the snackbar or keyboard focus is inside it.
+- **Settings, Portability, Pruning & Storage Maintenance:** Accessible `SettingsModal` opened from the Header gear icon (`Appearance`, `Data & Backup`, `Cleanup`, and `Storage & Maintenance`, built over `src/domain/portability.ts`, `src/domain/pruning.ts`, and `src/storage/storageMaintenance.ts`).
+  - **Data & Backup:** Exports the current workspace as a versioned schema v2 JSON envelope (`google-tasks-clone-backup-YYYY-MM-DD.json`, using local calendar date). Imports either a versioned v2 envelope or a raw `WorkspaceSnapshotV2` up to 10 MB (checked before UTF-8 encoding and again on encoded bytes); legacy v1 arrays, unknown formats, and newer schema versions are rejected. Every dropped, duplicated, promoted, reopened, or length-clamped entry is reported as an explicit warning in an inline pre-apply confirmation panel (no `window.confirm`). Importing stamps monotonic `updatedAt` timestamps so imported records converge cleanly across open tabs, resets `remotelyDeletedTasks`, and supports one-click Undo. Export remains available in read-only mode.
+  - **Cleanup (Assisted Pruning):** Assist-only pruning for completed root task groups (`Off`, `Older than N days`, or `Keep latest N completed groups`, persisted under `googleTasksClone.pruningPolicy.v1`). Tasks are never removed automatically. Completed subtasks under active, missing, or protected parents are never eligible and are reported in the preview. `olderThanDays` evaluates each group atomically (`max(completedAt ?? updatedAt)`) using a strict `<` cutoff (`now - days * 86_400_000`). `keepLatest` is workspace-wide with deterministic tie-breaking. Pruning enforces all hierarchy invariants inside the reducer (rejecting partial child pruning and cascading defensively) and supports one-click Undo.
+  - **Storage & Maintenance:** Shows approximate UTF-8 `localStorage` usage per key category (excluding browser HTTP cache), lists recovery backups newest-first with **Download** (sanitized `.json` filename) and **Delete** actions plus **Delete all backups**, enforces read-only safety when persistence is disabled (keeping **Export JSON** and **Download** enabled), and provides a cross-tab-safe **Reset all data** flow with an in-app confirmation panel.
+- **Extensibility Roadmap:** Concurrent edits from several tabs are already merged on `localStorage` (schema stays v2, no tombstones; see [Cross-tab merge](#cross-tab-merge-rules)). The async `TaskRepository` interface and `parseWorkspaceSnapshotV2` runtime validator allow drop-in future support for an `IndexedDbTaskRepository`, `BroadcastChannel` and Web Locks (tracked in [#14](https://github.com/fabogit/showcase-google-tasks-clone/issues/14), only if the measured size or save cost demands it), and optional offline PWA caching.
 
 ### ⌨️ Keyboard Shortcuts
 
-| Context                       | Shortcut                            | Action                                                                                                                                                                         |
-| ----------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Active root task row          | `Ctrl + ]` / `Cmd + ]`              | Indent task into a subtask under the previous root task. Not available (and the Indent button is hidden) for the first root task, completed tasks and tasks that have subtasks |
-| Active subtask row            | `Ctrl + [` / `Cmd + [`              | Promote subtask back to top-level task                                                                                                                                         |
-| Task details editor           | `Escape` / `Enter` (title field)    | Close the editor **and save** the changes (autosave, the only button is `Done`)                                                                                                |
-| List and subtask inline forms | `Enter` / `Escape`                  | Create or rename / cancel without saving                                                                                                                                       |
-| Sidebar drawer (mobile)       | `Escape`                            | Close the drawer and return focus to the menu button                                                                                                                           |
-| Settings modal                | `Escape` / `Tab` / `Shift + Tab`    | Close reset confirmation first (refocusing `Reset all data`), then close the dialog (returning focus to Settings); `Tab` cycles inside the dialog trap                         |
-| Reorder drag handle           | `Space` then `↑` / `↓` then `Space` | Pick up, move, and drop task or subtask                                                                                                                                        |
+| Context                       | Shortcut                            | Action                                                                                                                                                                                                                             |
+| ----------------------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Active root task row          | `Ctrl + ]` / `Cmd + ]`              | Indent task into a subtask under the previous root task. Not available (and the Indent button is hidden) for the first root task, completed tasks and tasks that have subtasks                                                     |
+| Active subtask row            | `Ctrl + [` / `Cmd + [`              | Promote subtask back to top-level task                                                                                                                                                                                             |
+| Task details editor           | `Escape` / `Enter` (title field)    | Close the editor **and save** the changes (autosave, the only button is `Done`)                                                                                                                                                    |
+| List and subtask inline forms | `Enter` / `Escape`                  | Create or rename / cancel without saving                                                                                                                                                                                           |
+| Sidebar drawer (mobile)       | `Escape`                            | Close the drawer and return focus to the menu button                                                                                                                                                                               |
+| Settings modal                | `Escape` / `Tab` / `Shift + Tab`    | Priority on `Escape`: close reset confirmation first (refocusing `Reset all data`), then close import preview (refocusing `Import JSON`), then close the dialog (returning focus to Settings); `Tab` cycles inside the dialog trap |
+| Reorder drag handle           | `Space` then `↑` / `↓` then `Space` | Pick up, move, and drop task or subtask                                                                                                                                                                                            |
 
 The indent and outdent shortcuts are ignored while the focus is in a text field.
 
@@ -145,6 +150,7 @@ export interface WorkspaceSnapshotV2 {
 | -------------------------------------------------------------- | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `googleTasksClone.workspace.v2`                                | `WorkspaceSnapshotV2` (JSON)           | Validated v2 lists and tasks workspace.                                                                                                                                                                        |
 | `themePreference`                                              | `"light"` \| `"dark"` \| `"system"`    | User theme preference synced across tabs and OS preferences (removed on reset, falling back to `"system"`).                                                                                                    |
+| `googleTasksClone.pruningPolicy.v1`                            | `PruningPolicy` (JSON)                 | Assist-only completed-task pruning rule (`off` \| `olderThanDays` \| `keepLatest`), synced across tabs (removed on reset, falling back to `"off"`).                                                            |
 | `googleTasksClone.workspace.v2.backup-<timestamp>[-<counter>]` | Raw string (the unreadable v2 payload) | Copy of a v2 payload that failed validation, written before it is replaced by a fresh workspace. Collision-safe numeric `-<counter>` suffix for same-millisecond writes; automatically pruned to keep `N = 3`. |
 
 #### Load Safety (`src/storage/LocalStorageTaskRepository.ts`, `src/hooks/useWorkspace.ts`)
@@ -181,7 +187,7 @@ Limits to know about:
 - **Clock skew:** timestamps are used only when the same field is edited in both tabs, so a wrong clock cannot undo edits to other fields. But on such a conflict the tab whose clock is ahead always wins.
 - **A completed parent can be reopened:** if one tab completes a task while another adds a subtask to it, the parent comes back open and the completion is lost.
 - **Concurrent reorders are best effort:** the merged order may differ from both tabs' orders. Nothing is lost or duplicated.
-- **If the stored data is wiped externally** (another tab, or "clear site data"), this tab writes its own copy again on the next change instead of treating the wipe as a deletion of everything. In-app **Reset all data** avoids this by writing a fresh v2 snapshot (with strictly newer `updatedAt`) through the serialized save queue before clearing backups and `themePreference`, so other open tabs converge cleanly to the empty workspace and `"system"` theme.
+- **If the stored data is wiped externally** (another tab, or "clear site data"), this tab writes its own copy again on the next change instead of treating the wipe as a deletion of everything. In-app **Reset all data** avoids this by writing a fresh v2 snapshot (with strictly newer `updatedAt`) through the serialized save queue before clearing backups, `themePreference`, and `googleTasksClone.pruningPolicy.v1`, so other open tabs converge cleanly to the empty workspace, `"system"` theme, and `"off"` pruning policy.
 
 ---
 

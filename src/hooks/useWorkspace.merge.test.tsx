@@ -1351,6 +1351,41 @@ describe("two tabs sharing one storage", () => {
     expect(one.snapshot.lists).toHaveLength(1);
   });
 
+  it("converges both tabs to the imported task on a concurrent same-ID conflict", async () => {
+    const base: WorkspaceSnapshotV2 = {
+      ...createEmptyWorkspace({ now: () => 100, createId: () => LIST }),
+      updatedAt: 100,
+      tasks: [task("a", { title: "Original A", updatedAt: 100 })],
+    };
+    const oldBackup: WorkspaceSnapshotV2 = {
+      ...createEmptyWorkspace({ now: () => 50, createId: () => LIST }),
+      updatedAt: 50,
+      tasks: [task("a", { title: "Imported title", updatedAt: 50 })],
+    };
+    const { shared, one, two } = await openTwoTabs(base);
+
+    // "Imported title" < "Tab B title" so resolveByRecency only picks the import via effectiveNow.
+    await two.dispatch(rename("a", "Tab B title", 120));
+    await one.dispatch({
+      type: "REPLACE_WORKSPACE",
+      snapshot: oldBackup,
+      now: 150,
+      undoId: "u-import",
+    });
+    await settle(shared, one.tab, two.tab);
+
+    expect(one.snapshot).toEqual(two.snapshot);
+    expect(JSON.parse(shared.read(KEY) ?? "null")).toEqual(one.snapshot);
+    expect(one.snapshot.tasks.find((item) => item.id === "a")).toMatchObject({
+      title: "Imported title",
+      updatedAt: 150,
+    });
+    expect(two.snapshot.tasks.find((item) => item.id === "a")).toMatchObject({
+      title: "Imported title",
+      updatedAt: 150,
+    });
+  });
+
   it("skips queued reset if an in-flight save fails with UNSUPPORTED_SCHEMA", async () => {
     let rejectFirstSave: ((reason?: unknown) => void) | undefined;
     const { result, dispatch, save } = await setup(
@@ -1500,5 +1535,68 @@ describe("two tabs sharing one storage", () => {
     });
 
     expect(result.current.state.snapshot.tasks.map((t) => t.title)).toEqual(["After reset"]);
+  });
+
+  it("clears remotelyDeletedTasks when REPLACE_WORKSPACE restores a previously deleted task id", async () => {
+    const { result, emit, dispatch, save } = await setup(kept);
+
+    // Tab B deletes task "a".
+    const deletedA = workspace([task("b", { position: 0 })], 10);
+    emit(deletedA, start);
+
+    // Confirm "a" is tracked as remotely deleted.
+    let rejectedBefore = false;
+    act(() => {
+      rejectedBefore = result.current.rejectEditOfRemotelyDeletedTask("a", { title: "Lost draft" });
+    });
+    expect(rejectedBefore).toBe(true);
+
+    // User imports a backup containing task "a" via REPLACE_WORKSPACE.
+    const backupWithA = workspace([task("a", { title: "Restored A", updatedAt: 1 })], 1);
+    dispatch({
+      type: "REPLACE_WORKSPACE",
+      snapshot: backupWithA,
+      now: 20,
+      undoId: "undo-import",
+    });
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+    // Subsequent edit on "a" must succeed (no stale remotelyDeletedTasks poisoning).
+    let rejectedAfter = true;
+    act(() => {
+      rejectedAfter = result.current.rejectEditOfRemotelyDeletedTask("a", { title: "New title" });
+    });
+    expect(rejectedAfter).toBe(false);
+
+    dispatch({
+      type: "UPDATE_TASK",
+      taskId: "a",
+      patch: { title: "Edited restored A" },
+      now: 25,
+    });
+    expect(result.current.state.snapshot.tasks.find((item) => item.id === "a")?.title).toBe(
+      "Edited restored A",
+    );
+  });
+
+  it("increments persistVersion when loads, saves, and merges settle", async () => {
+    const { result, emit, dispatch, save } = await setup(kept);
+    const versionAfterLoad = result.current.persistVersion;
+    expect(versionAfterLoad).toBeGreaterThan(0);
+
+    dispatch(rename("a", "Local rename", 5));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(result.current.persistVersion).toBeGreaterThan(versionAfterLoad));
+
+    const versionAfterSave = result.current.persistVersion;
+    const remote = workspace(
+      [
+        task("a", { title: "Local rename", updatedAt: 5 }),
+        task("b", { title: "Remote B", updatedAt: 8 }),
+      ],
+      8,
+    );
+    emit(remote, result.current.state.snapshot);
+    expect(result.current.persistVersion).toBeGreaterThan(versionAfterSave);
   });
 });

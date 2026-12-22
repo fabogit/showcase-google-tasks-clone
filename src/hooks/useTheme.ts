@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
+import { THEME_STORAGE_KEY } from "../storage/storageKeys";
+import { clearThemePreference } from "../storage/storageMaintenance";
 
-export const THEME_STORAGE_KEY = "themePreference";
+export { THEME_STORAGE_KEY } from "../storage/storageKeys";
 
 export type ThemePreference = "light" | "dark" | "system";
 
@@ -38,14 +40,6 @@ function writeStoredThemePreference(preference: ThemePreference): void {
   }
 }
 
-function removeStoredThemePreference(): void {
-  try {
-    localStorage.removeItem(THEME_STORAGE_KEY);
-  } catch {
-    // Ignore storage removal errors in restricted browsing contexts.
-  }
-}
-
 /**
  * Manages the application's tri-state theme (`light` | `dark` | `system`),
  * safely persisting preferences and syncing across OS changes and browser tabs.
@@ -60,7 +54,7 @@ export const useTheme = (): [ThemePreference, (theme: ThemePreference) => void, 
   }, []);
 
   const resetThemePreference = useCallback(() => {
-    removeStoredThemePreference();
+    clearThemePreference();
     setThemePreferenceState("system");
   }, []);
 
