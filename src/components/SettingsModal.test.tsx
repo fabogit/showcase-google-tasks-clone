@@ -415,17 +415,130 @@ describe("SettingsModal", () => {
     expect(screen.getByRole("button", { name: "Import JSON" })).toHaveFocus();
   });
 
-  it("disables Confirm import in read-only mode while allowing Export JSON", async () => {
-    render(<ModalHarness storage={createMemoryStorage()} persistence="disabled" />);
+  it("keeps Import JSON enabled for preview with clear non-contradictory notices in read-only and hydrating modes", async () => {
+    const storage = createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" });
+    const { rerender } = render(<ModalHarness storage={storage} persistence="disabled" />);
     const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
     if (!fileInput) throw new Error("Missing file input");
+
+    expect(screen.getByRole("button", { name: "Import JSON" })).not.toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /export or inspect JSON backups.*applying imports, pruning, deleting backups, and resetting data are disabled/i,
+    );
 
     const file = new File([exportWorkspaceBackup(defaultSnapshot, FIXED_NOW)], "backup.json", {
       type: "application/json",
     });
     fireEvent.change(fileInput, { target: { files: [file] } });
     const preview = await screen.findByRole("region", { name: "Import backup preview" });
-    expect(within(preview).getByRole("button", { name: "Confirm import" })).toBeDisabled();
+    expect(within(preview).getByText(/Backup preview for/i)).toBeInTheDocument();
+    expect(within(preview).queryByText(/Ready to import/i)).not.toBeInTheDocument();
+    expect(screen.getAllByRole("status")).toHaveLength(1);
+    const readOnlyNote = document.getElementById("settings-import-disabled-note");
+    expect(readOnlyNote).toHaveTextContent(/read-only storage mode/i);
+    const confirmReadOnly = within(preview).getByRole("button", { name: "Confirm import" });
+    expect(confirmReadOnly).toBeDisabled();
+    expect(confirmReadOnly).toHaveAttribute("aria-describedby", "settings-import-disabled-note");
+
+    // Hydrating mode: Import JSON stays enabled, preview shows loading reason.
+    rerender(<ModalHarness storage={storage} persistence="enabled" isHydrating={true} />);
+    expect(screen.getByRole("button", { name: "Import JSON" })).not.toBeDisabled();
+    expect(within(preview).getByText(/Backup preview for/i)).toBeInTheDocument();
+    expect(document.getElementById("settings-import-disabled-note")).toHaveTextContent(/loading/i);
+    const confirmHydrating = within(preview).getByRole("button", { name: "Confirm import" });
+    expect(confirmHydrating).toBeDisabled();
+    expect(confirmHydrating).toHaveAttribute("aria-describedby", "settings-import-disabled-note");
+
+    // Normal editable mode: heading flips to Ready to import and aria-describedby is cleared.
+    rerender(<ModalHarness storage={storage} persistence="enabled" isHydrating={false} />);
+    expect(within(preview).getByText(/Ready to import/i)).toBeInTheDocument();
+    expect(document.getElementById("settings-import-disabled-note")).toBeNull();
+    const confirmReady = within(preview).getByRole("button", { name: "Confirm import" });
+    expect(confirmReady).not.toBeDisabled();
+    expect(confirmReady).not.toHaveAttribute("aria-describedby");
+  });
+
+  it("ignores in-flight import reads when Reset all data is clicked and blocks file changes while resetting", async () => {
+    const user = userEvent.setup();
+    let resolveReset: ((value: boolean) => void) | undefined;
+    const onResetAllData = vi.fn<() => Promise<boolean>>(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveReset = resolve;
+        }),
+    );
+    render(
+      <ModalHarness
+        storage={createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" })}
+        onResetAllData={onResetAllData}
+      />,
+    );
+    const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
+    if (!fileInput) throw new Error("Missing file input");
+
+    // Phase 1: valid backup resolves AFTER opening Confirm reset (must not mount preview).
+    let resolveValidRead: ((text: string) => void) | undefined;
+    const validSlowFile = new File(["placeholder"], "slow-valid.json", {
+      type: "application/json",
+    });
+    vi.spyOn(validSlowFile, "text").mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveValidRead = resolve;
+        }),
+    );
+
+    fireEvent.change(fileInput, { target: { files: [validSlowFile] } });
+    await user.click(screen.getByRole("button", { name: "Reset all data" }));
+    expect(screen.getByRole("region", { name: "Confirm reset" })).toBeInTheDocument();
+
+    await act(async () => {
+      resolveValidRead?.(exportWorkspaceBackup(defaultSnapshot, FIXED_NOW));
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("region", { name: "Confirm reset" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Import backup preview" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Phase 2: invalid backup resolves AFTER opening Confirm reset (must not show alert).
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    let resolveInvalidRead: ((text: string) => void) | undefined;
+    const invalidSlowFile = new File(["placeholder"], "slow-invalid.json", {
+      type: "application/json",
+    });
+    vi.spyOn(invalidSlowFile, "text").mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveInvalidRead = resolve;
+        }),
+    );
+
+    fireEvent.change(fileInput, { target: { files: [invalidSlowFile] } });
+    await user.click(screen.getByRole("button", { name: "Reset all data" }));
+    await act(async () => {
+      resolveInvalidRead?.("{invalid json");
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("region", { name: "Confirm reset" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Import backup preview" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Phase 3: reverse race while reset is in flight (file input disabled and change ignored).
+    await user.click(screen.getByRole("button", { name: "Confirm reset" }));
+    expect(fileInput).toBeDisabled();
+    const validFile = new File([exportWorkspaceBackup(defaultSnapshot, FIXED_NOW)], "backup.json", {
+      type: "application/json",
+    });
+    fireEvent.change(fileInput, { target: { files: [validFile] } });
+    expect(screen.getByRole("region", { name: "Confirm reset" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Import backup preview" })).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveReset?.(true);
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Close settings" })).not.toBeDisabled(),
+    );
   });
 
   it("renders Cleanup controls, shows protected subtask notice, dispatches Prune now, and recovers focus when button disables", async () => {

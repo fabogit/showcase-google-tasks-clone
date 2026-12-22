@@ -296,6 +296,13 @@ export function SettingsModal({
   const canMutateStorage = usage.available && !isReadOnly && !isResetting;
   const canResetData = canMutateStorage && !isHydrating;
   const canImport = !isReadOnly && !isHydrating && !isResetting;
+  const importDisabledReason = isReadOnly
+    ? "Applying an import is disabled in read-only storage mode."
+    : isHydrating
+      ? "Applying an import is disabled while workspace data is still loading."
+      : isResetting
+        ? "Applying an import is disabled while a reset is in progress."
+        : null;
   const canPrune = !isReadOnly && !isHydrating && !isResetting;
   const showResetConfirm = isConfirmingReset && !isHydrating && !isReadOnly && usage.available;
 
@@ -441,6 +448,9 @@ export function SettingsModal({
     const file = event.target.files?.[0];
     // Reset immediately so selecting the same file again triggers onChange.
     event.target.value = "";
+    if (isResettingRef.current) {
+      return;
+    }
     if (!file) {
       return;
     }
@@ -571,6 +581,9 @@ export function SettingsModal({
     if (!canResetData || isResettingRef.current) {
       return;
     }
+    importReadIdRef.current += 1;
+    setDataError(null);
+    setPendingImport(null);
     setActionError(null);
     isResettingRef.current = true;
     setIsResetting(true);
@@ -684,6 +697,7 @@ export function SettingsModal({
                 type="file"
                 accept="application/json,.json"
                 hidden
+                disabled={isResetting}
                 aria-label="Import backup JSON file"
                 onChange={handleFileChange}
               />
@@ -698,8 +712,8 @@ export function SettingsModal({
             {pendingImport ? (
               <section className="settings-import-preview" aria-label="Import backup preview">
                 <p className="settings-import-summary">
-                  Ready to import <strong>{pendingImport.fileName}</strong>:{" "}
-                  {pendingImport.snapshot.lists.length}{" "}
+                  {canImport ? "Ready to import" : "Backup preview for"}{" "}
+                  <strong>{pendingImport.fileName}</strong>: {pendingImport.snapshot.lists.length}{" "}
                   {pluralize(pendingImport.snapshot.lists.length, "list")} and{" "}
                   {pendingImport.snapshot.tasks.length}{" "}
                   {pluralize(pendingImport.snapshot.tasks.length, "task")}.
@@ -723,6 +737,12 @@ export function SettingsModal({
                   </div>
                 ) : null}
 
+                {importDisabledReason ? (
+                  <p id="settings-import-disabled-note" className="settings-protected-note">
+                    {importDisabledReason}
+                  </p>
+                ) : null}
+
                 <div className="settings-confirm-actions">
                   <button
                     type="button"
@@ -737,6 +757,9 @@ export function SettingsModal({
                     className="btn-primary"
                     onClick={handleConfirmImport}
                     disabled={!canImport}
+                    aria-describedby={
+                      importDisabledReason ? "settings-import-disabled-note" : undefined
+                    }
                   >
                     Confirm import
                   </button>
@@ -856,9 +879,9 @@ export function SettingsModal({
 
             {isReadOnly && usage.available ? (
               <output className="settings-notice settings-notice--warning">
-                Storage is in read-only mode for this session. You can still export JSON backups and
-                download existing recovery backups, but importing, pruning, deleting backups, and
-                resetting data are disabled.
+                Storage is in read-only mode for this session. You can still export or inspect JSON
+                backups and download existing recovery backups, but applying imports, pruning,
+                deleting backups, and resetting data are disabled.
               </output>
             ) : null}
 
@@ -1004,6 +1027,7 @@ export function SettingsModal({
                   type="button"
                   className="btn-danger"
                   onClick={() => {
+                    importReadIdRef.current += 1;
                     setActionError(null);
                     setDataError(null);
                     setPendingImport(null);

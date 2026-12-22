@@ -1351,6 +1351,41 @@ describe("two tabs sharing one storage", () => {
     expect(one.snapshot.lists).toHaveLength(1);
   });
 
+  it("converges both tabs to the imported task on a concurrent same-ID conflict", async () => {
+    const base: WorkspaceSnapshotV2 = {
+      ...createEmptyWorkspace({ now: () => 100, createId: () => LIST }),
+      updatedAt: 100,
+      tasks: [task("a", { title: "Original A", updatedAt: 100 })],
+    };
+    const oldBackup: WorkspaceSnapshotV2 = {
+      ...createEmptyWorkspace({ now: () => 50, createId: () => LIST }),
+      updatedAt: 50,
+      tasks: [task("a", { title: "Imported title", updatedAt: 50 })],
+    };
+    const { shared, one, two } = await openTwoTabs(base);
+
+    // "Imported title" < "Tab B title" so resolveByRecency only picks the import via effectiveNow.
+    await two.dispatch(rename("a", "Tab B title", 120));
+    await one.dispatch({
+      type: "REPLACE_WORKSPACE",
+      snapshot: oldBackup,
+      now: 150,
+      undoId: "u-import",
+    });
+    await settle(shared, one.tab, two.tab);
+
+    expect(one.snapshot).toEqual(two.snapshot);
+    expect(JSON.parse(shared.read(KEY) ?? "null")).toEqual(one.snapshot);
+    expect(one.snapshot.tasks.find((item) => item.id === "a")).toMatchObject({
+      title: "Imported title",
+      updatedAt: 150,
+    });
+    expect(two.snapshot.tasks.find((item) => item.id === "a")).toMatchObject({
+      title: "Imported title",
+      updatedAt: 150,
+    });
+  });
+
   it("skips queued reset if an in-flight save fails with UNSUPPORTED_SCHEMA", async () => {
     let rejectFirstSave: ((reason?: unknown) => void) | undefined;
     const { result, dispatch, save } = await setup(
