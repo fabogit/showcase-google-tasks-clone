@@ -10,8 +10,10 @@ import {
   type WorkspaceState,
 } from "./types";
 import {
+  applyBatchActions,
   createInitialWorkspaceState,
   workspaceReducer,
+  type BatchableWorkspaceAction,
   type WorkspaceAction,
 } from "./workspaceReducer";
 
@@ -1490,6 +1492,618 @@ describe("workspaceReducer", () => {
         undoId: "u-prune",
       });
       expect(pruned.undoEntry?.label).toBe("Pruned 1 completed task");
+    });
+  });
+
+  describe("applyBatchActions & APPLY_BATCH_ACTIONS", () => {
+    function expectBatchOk(
+      result: ReturnType<typeof applyBatchActions>,
+    ): Extract<ReturnType<typeof applyBatchActions>, { ok: true }> {
+      if (!result.ok) {
+        throw new Error(
+          `Expected batch to succeed, failed at ${result.failedIndex}: ${result.reason}`,
+        );
+      }
+      return result;
+    }
+
+    function expectBatchFailed(
+      result: ReturnType<typeof applyBatchActions>,
+    ): Extract<ReturnType<typeof applyBatchActions>, { ok: false }> {
+      if (result.ok) {
+        throw new Error(
+          `Expected batch to fail, succeeded with applied=${result.appliedCount}, skipped=${result.skippedCount}`,
+        );
+      }
+      return result;
+    }
+
+    function createSeededState(): WorkspaceState {
+      return applyActions(
+        [
+          { type: "ADD_LIST", id: "list-2", title: "Work", now: 10 },
+          { type: "ADD_TASK", id: "p1", listId: "list-1", title: "Parent 1", now: 11 },
+          {
+            type: "ADD_TASK",
+            id: "c1",
+            listId: "list-1",
+            parentId: "p1",
+            title: "Child 1",
+            now: 12,
+          },
+          { type: "ADD_TASK", id: "r1", listId: "list-1", title: "Root 1", now: 13 },
+          { type: "ADD_TASK", id: "r2", listId: "list-1", title: "Root 2", now: 14 },
+          { type: "ADD_TASK", id: "w1", listId: "list-2", title: "Work 1", now: 15 },
+          { type: "ADD_TASK", id: "done-root", listId: "list-1", title: "Done root", now: 16 },
+          {
+            type: "ADD_TASK",
+            id: "done-sub",
+            listId: "list-1",
+            parentId: "done-root",
+            title: "Done sub",
+            now: 17,
+          },
+          { type: "TOGGLE_TASK_COMPLETED", taskId: "done-root", now: 18, undoId: "u-done" },
+        ],
+        createInitialWorkspaceState(
+          createEmptyWorkspace({ now: () => 100, createId: () => "list-1" }),
+        ),
+      );
+    }
+
+    it("returns the exact same snapshot and state references for an empty batch", () => {
+      const base = createSeededState();
+      expect(base.undoEntry).not.toBeNull();
+
+      const result = applyBatchActions(base.snapshot, [], 500);
+      const ok = expectBatchOk(result);
+      expect(ok.snapshot).toBe(base.snapshot);
+      expect(ok.appliedCount).toBe(0);
+      expect(ok.skippedCount).toBe(0);
+
+      const next = workspaceReducer(base, {
+        type: "APPLY_BATCH_ACTIONS",
+        actions: [],
+        now: 500,
+        undoId: "u-empty",
+      });
+      expect(next).toBe(base);
+      expect(next.undoEntry).toBe(base.undoEntry);
+    });
+
+    it("executes multi-step intra-batch dependencies atomically with a single timestamp and single UNDO", () => {
+      const base = createInitialWorkspaceState(
+        createEmptyWorkspace({ now: () => 100, createId: () => "list-1" }),
+      );
+      const actions: BatchableWorkspaceAction[] = [
+        { type: "ADD_LIST", id: "list-2", title: "  Launch  " },
+        { type: "ADD_TASK", id: "parent", listId: "list-2", title: "Prepare release" },
+        {
+          type: "ADD_TASK",
+          id: "child",
+          listId: "list-2",
+          parentId: "parent",
+          title: "Write changelog",
+        },
+        {
+          type: "UPDATE_TASK",
+          taskId: "child",
+          patch: { notes: "Include issue links", dueDate: calendarDate("2026-12-31") },
+        },
+        { type: "TOGGLE_TASK_STARRED", taskId: "parent" },
+      ];
+      const snapshotBefore = structuredClone(base.snapshot);
+      const actionsBefore = structuredClone(actions);
+
+      const dryRun = expectBatchOk(applyBatchActions(base.snapshot, actions, 250));
+      expect(dryRun.appliedCount).toBe(5);
+      expect(dryRun.skippedCount).toBe(0);
+      expect(dryRun.snapshot.updatedAt).toBe(250);
+      expect(base.snapshot).toEqual(snapshotBefore);
+      expect(actions).toEqual(actionsBefore);
+
+      const committed = workspaceReducer(base, {
+        type: "APPLY_BATCH_ACTIONS",
+        actions,
+        now: 250,
+        undoId: "u-batch",
+      });
+      expect(committed.undoEntry).toEqual({
+        id: "u-batch",
+        label: "Applied 5 changes",
+        previousSnapshot: base.snapshot,
+      });
+
+      const createdList = committed.snapshot.lists.find((l) => l.id === "list-2");
+      const createdParent = committed.snapshot.tasks.find((t) => t.id === "parent");
+      const createdChild = committed.snapshot.tasks.find((t) => t.id === "child");
+      expect(createdList).toMatchObject({ title: "Launch", createdAt: 250, updatedAt: 250 });
+      expect(createdParent).toMatchObject({
+        listId: "list-2",
+        parentId: null,
+        isStarred: true,
+        createdAt: 250,
+        updatedAt: 250,
+      });
+      expect(createdChild).toMatchObject({
+        listId: "list-2",
+        parentId: "parent",
+        notes: "Include issue links",
+        dueDate: calendarDate("2026-12-31"),
+        createdAt: 250,
+        updatedAt: 250,
+      });
+
+      const undone = workspaceReducer(committed, { type: "UNDO" });
+      expect(undone.snapshot).toBe(base.snapshot);
+      expect(undone.undoEntry).toBeNull();
+    });
+
+    it("rolls back earlier valid mutations on mid-batch precondition failure and preserves pending undoEntry", () => {
+      const base = createSeededState();
+      expect(base.undoEntry).not.toBeNull();
+      const snapshotBefore = structuredClone(base.snapshot);
+
+      const actions: BatchableWorkspaceAction[] = [
+        { type: "ADD_LIST", id: "list-3", title: "Temp list" },
+        { type: "ADD_TASK", id: "new-t", listId: "list-3", title: "Temp task" },
+        { type: "DELETE_TASK", taskId: "r1" },
+        { type: "TOGGLE_TASK_STARRED", taskId: "missing-task" },
+      ];
+
+      const failed = expectBatchFailed(applyBatchActions(base.snapshot, actions, 300));
+      expect(failed.failedIndex).toBe(3);
+      expect(failed.reason).toContain("missing-task");
+      expect(base.snapshot).toEqual(snapshotBefore);
+
+      const next = workspaceReducer(base, {
+        type: "APPLY_BATCH_ACTIONS",
+        actions,
+        now: 300,
+        undoId: "u-fail",
+      });
+      expect(next).toBe(base);
+      expect(next.undoEntry).toBe(base.undoEntry);
+    });
+
+    it("rolls back deleting list-2 when the next step tries to delete the last remaining list", () => {
+      const base = createSeededState();
+      const actions: BatchableWorkspaceAction[] = [
+        { type: "DELETE_LIST", listId: "list-2" },
+        { type: "DELETE_LIST", listId: "list-1" },
+      ];
+
+      const failed = expectBatchFailed(applyBatchActions(base.snapshot, actions, 300));
+      expect(failed.failedIndex).toBe(1);
+      expect(failed.reason).toBe("Cannot delete the last remaining list");
+
+      const next = workspaceReducer(base, {
+        type: "APPLY_BATCH_ACTIONS",
+        actions,
+        now: 300,
+        undoId: "u-last-list",
+      });
+      expect(next).toBe(base);
+      expect(next.snapshot.lists.map((l) => l.id)).toEqual(["list-1", "list-2"]);
+      expect(next.snapshot.tasks.some((t) => t.id === "w1")).toBe(true);
+    });
+
+    it("rejects every precondition failure across all 15 batchable actions", () => {
+      const base = createSeededState();
+      const withMalformedRoot: WorkspaceState = {
+        ...base,
+        snapshot: {
+          ...base.snapshot,
+          tasks: [
+            ...base.snapshot.tasks,
+            {
+              id: "malformed-done-root",
+              listId: "list-1",
+              parentId: null,
+              title: "Malformed done root",
+              notes: "",
+              dueDate: null,
+              isCompleted: true,
+              isStarred: false,
+              position: 99,
+              createdAt: 1,
+              updatedAt: 2,
+              completedAt: 2,
+            },
+            {
+              id: "active-child-under-malformed",
+              listId: "list-1",
+              parentId: "malformed-done-root",
+              title: "Active child",
+              notes: "",
+              dueDate: null,
+              isCompleted: false,
+              isStarred: false,
+              position: 0,
+              createdAt: 1,
+              updatedAt: 2,
+              completedAt: null,
+            },
+          ],
+        },
+      };
+
+      const singleListState = createInitialWorkspaceState(
+        createEmptyWorkspace({ now: () => 100, createId: () => "list-1" }),
+      );
+
+      const cases: readonly [string, WorkspaceState, BatchableWorkspaceAction][] = [
+        ["ADD_LIST empty id", base, { type: "ADD_LIST", id: "   ", title: "Valid" }],
+        ["ADD_LIST empty title", base, { type: "ADD_LIST", id: "new-l", title: "   " }],
+        ["ADD_LIST duplicate id", base, { type: "ADD_LIST", id: "list-1", title: "Dup" }],
+        ["RENAME_LIST missing list", base, { type: "RENAME_LIST", listId: "ghost", title: "New" }],
+        ["RENAME_LIST empty title", base, { type: "RENAME_LIST", listId: "list-1", title: "  " }],
+        ["DELETE_LIST missing list", base, { type: "DELETE_LIST", listId: "ghost" }],
+        ["DELETE_LIST last list", singleListState, { type: "DELETE_LIST", listId: "list-1" }],
+        [
+          "SET_LIST_SORT_MODE missing list",
+          base,
+          { type: "SET_LIST_SORT_MODE", listId: "ghost", sortMode: "title" },
+        ],
+        [
+          "ADD_TASK empty id",
+          base,
+          { type: "ADD_TASK", id: "  ", listId: "list-1", title: "Valid" },
+        ],
+        [
+          "ADD_TASK empty title",
+          base,
+          { type: "ADD_TASK", id: "t-new", listId: "list-1", title: "  " },
+        ],
+        [
+          "ADD_TASK missing list",
+          base,
+          { type: "ADD_TASK", id: "t-new", listId: "ghost", title: "Valid" },
+        ],
+        [
+          "ADD_TASK duplicate id",
+          base,
+          { type: "ADD_TASK", id: "r1", listId: "list-1", title: "Dup" },
+        ],
+        [
+          "ADD_TASK missing parent",
+          base,
+          { type: "ADD_TASK", id: "t-new", listId: "list-1", parentId: "ghost", title: "Sub" },
+        ],
+        [
+          "ADD_TASK cross-list parent",
+          base,
+          { type: "ADD_TASK", id: "t-new", listId: "list-1", parentId: "w1", title: "Sub" },
+        ],
+        [
+          "ADD_TASK depth > 1",
+          base,
+          { type: "ADD_TASK", id: "t-new", listId: "list-1", parentId: "c1", title: "Deep" },
+        ],
+        [
+          "ADD_TASK completed parent",
+          base,
+          { type: "ADD_TASK", id: "t-new", listId: "list-1", parentId: "done-root", title: "Sub" },
+        ],
+        [
+          "UPDATE_TASK missing task",
+          base,
+          { type: "UPDATE_TASK", taskId: "ghost", patch: { title: "X" } },
+        ],
+        [
+          "UPDATE_TASK empty title",
+          base,
+          { type: "UPDATE_TASK", taskId: "r1", patch: { title: "   " } },
+        ],
+        [
+          "TOGGLE_TASK_COMPLETED missing task",
+          base,
+          { type: "TOGGLE_TASK_COMPLETED", taskId: "ghost" },
+        ],
+        [
+          "TOGGLE_TASK_STARRED missing task",
+          base,
+          { type: "TOGGLE_TASK_STARRED", taskId: "ghost" },
+        ],
+        ["DELETE_TASK missing task", base, { type: "DELETE_TASK", taskId: "ghost" }],
+        [
+          "CLEAR_COMPLETED_TASKS missing list",
+          base,
+          { type: "CLEAR_COMPLETED_TASKS", listId: "ghost" },
+        ],
+        [
+          "MOVE_TASK_TO_LIST missing task",
+          base,
+          { type: "MOVE_TASK_TO_LIST", taskId: "ghost", targetListId: "list-2" },
+        ],
+        [
+          "MOVE_TASK_TO_LIST missing target list",
+          base,
+          { type: "MOVE_TASK_TO_LIST", taskId: "r1", targetListId: "ghost" },
+        ],
+        [
+          "INDENT_TASK missing task",
+          base,
+          { type: "INDENT_TASK", taskId: "ghost", targetParentId: "r2" },
+        ],
+        [
+          "INDENT_TASK missing target parent",
+          base,
+          { type: "INDENT_TASK", taskId: "r1", targetParentId: "ghost" },
+        ],
+        [
+          "INDENT_TASK self indent",
+          base,
+          { type: "INDENT_TASK", taskId: "r1", targetParentId: "r1" },
+        ],
+        [
+          "INDENT_TASK cross-list",
+          base,
+          { type: "INDENT_TASK", taskId: "r1", targetParentId: "w1" },
+        ],
+        [
+          "INDENT_TASK target parent is subtask",
+          base,
+          { type: "INDENT_TASK", taskId: "r1", targetParentId: "c1" },
+        ],
+        [
+          "INDENT_TASK target parent completed",
+          base,
+          { type: "INDENT_TASK", taskId: "r1", targetParentId: "done-root" },
+        ],
+        [
+          "INDENT_TASK already subtask of different parent",
+          base,
+          { type: "INDENT_TASK", taskId: "c1", targetParentId: "r2" },
+        ],
+        [
+          "INDENT_TASK task has subtasks",
+          base,
+          { type: "INDENT_TASK", taskId: "p1", targetParentId: "r2" },
+        ],
+        ["OUTDENT_TASK missing task", base, { type: "OUTDENT_TASK", taskId: "ghost" }],
+        [
+          "REORDER_TASKS missing list",
+          base,
+          { type: "REORDER_TASKS", listId: "ghost", parentId: null, orderedTaskIds: [] },
+        ],
+        [
+          "REORDER_TASKS missing parent",
+          base,
+          { type: "REORDER_TASKS", listId: "list-1", parentId: "ghost", orderedTaskIds: [] },
+        ],
+        [
+          "REORDER_TASKS cross-list parent",
+          base,
+          { type: "REORDER_TASKS", listId: "list-1", parentId: "w1", orderedTaskIds: [] },
+        ],
+        [
+          "REORDER_TASKS subtask parent (depth > 1)",
+          base,
+          { type: "REORDER_TASKS", listId: "list-1", parentId: "c1", orderedTaskIds: [] },
+        ],
+        [
+          "REORDER_TASKS unknown task in orderedTaskIds",
+          base,
+          {
+            type: "REORDER_TASKS",
+            listId: "list-1",
+            parentId: null,
+            orderedTaskIds: ["r1", "ghost"],
+          },
+        ],
+        [
+          "REORDER_TASKS cross-group task in orderedTaskIds",
+          base,
+          {
+            type: "REORDER_TASKS",
+            listId: "list-1",
+            parentId: null,
+            orderedTaskIds: ["r1", "c1"],
+          },
+        ],
+        [
+          "PRUNE_COMPLETED_TASKS missing task",
+          base,
+          { type: "PRUNE_COMPLETED_TASKS", taskIds: ["ghost"] },
+        ],
+        [
+          "PRUNE_COMPLETED_TASKS active task",
+          base,
+          { type: "PRUNE_COMPLETED_TASKS", taskIds: ["r1"] },
+        ],
+        [
+          "PRUNE_COMPLETED_TASKS completed subtask",
+          base,
+          { type: "PRUNE_COMPLETED_TASKS", taskIds: ["done-sub"] },
+        ],
+        [
+          "PRUNE_COMPLETED_TASKS mixed root and its completed subtask",
+          base,
+          { type: "PRUNE_COMPLETED_TASKS", taskIds: ["done-root", "done-sub"] },
+        ],
+        [
+          "PRUNE_COMPLETED_TASKS completed root with active child",
+          withMalformedRoot,
+          { type: "PRUNE_COMPLETED_TASKS", taskIds: ["malformed-done-root"] },
+        ],
+      ];
+
+      const results = cases.map(([label, state, action]) => {
+        const failed = expectBatchFailed(applyBatchActions(state.snapshot, [action], 500));
+        const next = workspaceReducer(state, {
+          type: "APPLY_BATCH_ACTIONS",
+          actions: [action],
+          now: 500,
+          undoId: "u-err",
+        });
+        return {
+          label,
+          failedIndex: failed.failedIndex,
+          hasReason: failed.reason.length > 0,
+          unchangedState: next === state,
+        };
+      });
+
+      expect(results).toEqual(
+        cases.map(([label]) => ({
+          label,
+          failedIndex: 0,
+          hasReason: true,
+          unchangedState: true,
+        })),
+      );
+    });
+
+    it("treats all idempotent no-op categories as skipped without mutating state when all steps are no-ops", () => {
+      const base = createSeededState();
+      const orderedRoots = base.snapshot.tasks
+        .filter((t) => t.listId === "list-1" && t.parentId === null)
+        .sort((a, b) => a.position - b.position)
+        .map((t) => t.id);
+
+      const noOps: BatchableWorkspaceAction[] = [
+        { type: "RENAME_LIST", listId: "list-2", title: "  Work  " },
+        { type: "SET_LIST_SORT_MODE", listId: "list-1", sortMode: "manual" },
+        { type: "UPDATE_TASK", taskId: "r1", patch: {} },
+        {
+          type: "UPDATE_TASK",
+          taskId: "r1",
+          patch: { title: "  Root 1  ", notes: "", dueDate: null },
+        },
+        { type: "CLEAR_COMPLETED_TASKS", listId: "list-2" },
+        // Subtask moved to same list must stay a no-op and must NOT be promoted to root.
+        { type: "MOVE_TASK_TO_LIST", taskId: "c1", targetListId: "list-1" },
+        { type: "INDENT_TASK", taskId: "c1", targetParentId: "p1" },
+        // Already-indented completed parent-child pair must also be an idempotent no-op.
+        { type: "INDENT_TASK", taskId: "done-sub", targetParentId: "done-root" },
+        { type: "OUTDENT_TASK", taskId: "r1" },
+        {
+          type: "REORDER_TASKS",
+          listId: "list-1",
+          parentId: null,
+          orderedTaskIds: orderedRoots,
+        },
+        // Valid partial subset matching the leading root task keeps all positions identical.
+        {
+          type: "REORDER_TASKS",
+          listId: "list-1",
+          parentId: null,
+          orderedTaskIds: [orderedRoots[0]],
+        },
+        { type: "PRUNE_COMPLETED_TASKS", taskIds: [] },
+      ];
+
+      const dryRun = expectBatchOk(applyBatchActions(base.snapshot, noOps, 999));
+      expect(dryRun.appliedCount).toBe(0);
+      expect(dryRun.skippedCount).toBe(noOps.length);
+      expect(dryRun.snapshot).toBe(base.snapshot);
+      expect(dryRun.snapshot.updatedAt).toBe(base.snapshot.updatedAt);
+
+      const committed = workspaceReducer(base, {
+        type: "APPLY_BATCH_ACTIONS",
+        actions: noOps,
+        now: 999,
+        undoId: "u-noop",
+      });
+      expect(committed).toBe(base);
+      expect(committed.undoEntry).toBe(base.undoEntry);
+
+      // Mixing no-ops with one real mutation counts only applied changes in the default label.
+      const mixed = workspaceReducer(base, {
+        type: "APPLY_BATCH_ACTIONS",
+        actions: [...noOps, { type: "TOGGLE_TASK_STARRED", taskId: "r1" }],
+        now: 999,
+        undoId: "u-mixed",
+      });
+      expect(mixed.undoEntry?.label).toBe("Applied 1 change");
+      expect(mixed.snapshot.tasks.find((t) => t.id === "c1")?.parentId).toBe("p1");
+      expect(mixed.snapshot.tasks.find((t) => t.id === "r1")?.isStarred).toBe(true);
+    });
+
+    it("applies REORDER_TASKS when it switches sortMode to manual even if zero task positions change", () => {
+      const base = applyActions([
+        { type: "ADD_LIST", id: "empty-list", title: "Empty", now: 10 },
+        { type: "SET_LIST_SORT_MODE", listId: "empty-list", sortMode: "title", now: 11 },
+      ]);
+
+      const result = expectBatchOk(
+        applyBatchActions(
+          base.snapshot,
+          [{ type: "REORDER_TASKS", listId: "empty-list", parentId: null, orderedTaskIds: [] }],
+          200,
+        ),
+      );
+      expect(result.appliedCount).toBe(1);
+      expect(result.skippedCount).toBe(0);
+      expect(result.snapshot.lists.find((l) => l.id === "empty-list")?.sortMode).toBe("manual");
+    });
+
+    it("enforces a single monotonic timestamp across steps including PRUNE_COMPLETED_TASKS and non-finite now", () => {
+      const base = createSeededState();
+      // list-1.updatedAt is 100 while base.snapshot.updatedAt is 18.
+      const omittedNow = expectBatchOk(
+        applyBatchActions(base.snapshot, [{ type: "TOGGLE_TASK_STARRED", taskId: "r1" }]),
+      );
+      expect(omittedNow.snapshot.updatedAt).toBe(101);
+
+      for (const badNow of [50, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const result = expectBatchOk(
+          applyBatchActions(base.snapshot, [{ type: "TOGGLE_TASK_STARRED", taskId: "r1" }], badNow),
+        );
+        expect(result.snapshot.updatedAt).toBe(101);
+        expect(result.snapshot.tasks.find((t) => t.id === "r1")?.updatedAt).toBe(101);
+      }
+
+      // Deduplicated valid root IDs prune cleanly and reuse the exact same batch effectiveNow (no +1 drift).
+      const combined = expectBatchOk(
+        applyBatchActions(
+          base.snapshot,
+          [
+            { type: "ADD_TASK", id: "fresh", listId: "list-1", title: "Fresh" },
+            { type: "PRUNE_COMPLETED_TASKS", taskIds: ["done-root", "done-root"] },
+          ],
+          500,
+        ),
+      );
+      expect(combined.appliedCount).toBe(2);
+      expect(combined.snapshot.updatedAt).toBe(500);
+      expect(combined.snapshot.tasks.find((t) => t.id === "fresh")?.updatedAt).toBe(500);
+      expect(combined.snapshot.tasks.some((t) => t.id === "done-root")).toBe(false);
+      expect(combined.snapshot.tasks.some((t) => t.id === "done-sub")).toBe(false);
+    });
+
+    it("handles custom, whitespace-only, singular, and plural undo labels", () => {
+      const base = createSeededState();
+
+      const custom = workspaceReducer(base, {
+        type: "APPLY_BATCH_ACTIONS",
+        actions: [{ type: "TOGGLE_TASK_STARRED", taskId: "r1" }],
+        now: 200,
+        undoId: "u-custom",
+        undoLabel: "  AI organized tasks  ",
+      });
+      expect(custom.undoEntry?.label).toBe("AI organized tasks");
+
+      const blankLabel = workspaceReducer(base, {
+        type: "APPLY_BATCH_ACTIONS",
+        actions: [{ type: "TOGGLE_TASK_STARRED", taskId: "r1" }],
+        now: 200,
+        undoId: "u-blank",
+        undoLabel: "   ",
+      });
+      expect(blankLabel.undoEntry?.label).toBe("Applied 1 change");
+
+      const plural = workspaceReducer(base, {
+        type: "APPLY_BATCH_ACTIONS",
+        actions: [
+          { type: "TOGGLE_TASK_STARRED", taskId: "r1" },
+          { type: "TOGGLE_TASK_STARRED", taskId: "r2" },
+        ],
+        now: 200,
+        undoId: "u-plural",
+      });
+      expect(plural.undoEntry?.label).toBe("Applied 2 changes");
     });
   });
 });
