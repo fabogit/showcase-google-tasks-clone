@@ -8,6 +8,7 @@ import {
   type WorkspaceSnapshotV2,
 } from "./types";
 import { mergeWorkspaces } from "./workspaceMerge";
+import { workspaceReducer } from "./workspaceReducer";
 
 function list(id: string, overrides: Partial<TaskListEntity> = {}): TaskListEntity {
   return { id, title: id, sortMode: "manual", createdAt: 1, updatedAt: 1, ...overrides };
@@ -217,7 +218,7 @@ describe("mergeWorkspaces: same-field conflicts", () => {
     });
   });
 
-  it("merges a same-id task added on both sides (e.g. two tabs migrating the same v1 data)", () => {
+  it("merges a same-id task added on both sides", () => {
     const empty = snapshot([]);
     const local = snapshot([task("t", { title: "Local", updatedAt: 5 })]);
     const remote = snapshot([task("t", { title: "Remote", updatedAt: 9, createdAt: 0 })]);
@@ -703,5 +704,58 @@ describe("mergeWorkspaces: convergence of two tabs", () => {
     expect(aMerged).toEqual(bMerged);
     // Tab A then receives B's merge with nothing unsaved of its own: it adopts it as is.
     expect(mergeWorkspaces(tabA, tabA, bMerged).snapshot).toBe(bMerged);
+  });
+});
+
+describe("mergeWorkspaces: REPLACE_WORKSPACE same-ID conflicts", () => {
+  it("picks the imported record over a concurrent Tab B edit even when the backup timestamp is older", () => {
+    const base = snapshot(
+      [task("a", { title: "Original A", updatedAt: 100 })],
+      [list("l1", { updatedAt: 100 })],
+      100,
+    );
+    const concurrentTabBEdit = edit(base, { a: { title: "Tab B title", updatedAt: 120 } }, 120);
+    const staleBackup = snapshot(
+      [task("a", { title: "Imported title", updatedAt: 50 })],
+      [list("l1", { updatedAt: 50 })],
+      50,
+    );
+
+    // "Imported title" < "Tab B title" so a timestamp tie would pick Tab B, not the import.
+    const replaced = workspaceReducer(
+      { snapshot: base, undoEntry: null },
+      { type: "REPLACE_WORKSPACE", snapshot: staleBackup, now: 150, undoId: "undo-import" },
+    );
+
+    expect(byId(replaced.snapshot, "a").updatedAt).toBe(150);
+    const merged = merge(base, replaced.snapshot, concurrentTabBEdit).snapshot;
+    expect(byId(merged, "a")).toMatchObject({ title: "Imported title", updatedAt: 150 });
+  });
+
+  it("uses monotonic maxExistingUpdatedAt + 1 so imported records beat concurrent edits under backward clock skew", () => {
+    const base = snapshot(
+      [
+        task("a", { title: "Original A", position: 0, updatedAt: 100 }),
+        task("b", { title: "Skewed B", position: 1, updatedAt: 200 }),
+      ],
+      [list("l1", { updatedAt: 100 })],
+      100,
+    );
+    const concurrentTabBEdit = edit(base, { a: { title: "Tab B title", updatedAt: 120 } }, 120);
+    const staleBackup = snapshot(
+      [task("a", { title: "Imported title", position: 0, updatedAt: 50 })],
+      [list("l1", { updatedAt: 50 })],
+      50,
+    );
+
+    // "Imported title" < "Tab B title" and action.now (110) < Tab B edit (120).
+    const replaced = workspaceReducer(
+      { snapshot: base, undoEntry: null },
+      { type: "REPLACE_WORKSPACE", snapshot: staleBackup, now: 110, undoId: "undo-import" },
+    );
+
+    expect(replaced.snapshot.updatedAt).toBe(201);
+    const merged = merge(base, replaced.snapshot, concurrentTabBEdit).snapshot;
+    expect(byId(merged, "a")).toMatchObject({ title: "Imported title", updatedAt: 201 });
   });
 });

@@ -218,10 +218,19 @@ function TaskDetailsEditor({
 
   const commitDraft = () => {
     flushDraft(true);
-    if (!titleDraft.trim()) {
+    const trimmedTitle = titleDraft.trim();
+    if (!trimmedTitle) {
       // An empty title is not an edit: show the task's current title again.
+      latestRef.current = {
+        ...latestRef.current,
+        titleDraft: task.title,
+        baseline: { ...latestRef.current.baseline, title: task.title },
+      };
       setTitleDraft(task.title);
       setBaseline((previous) => ({ ...previous, title: task.title }));
+    } else if (trimmedTitle !== titleDraft) {
+      latestRef.current = { ...latestRef.current, titleDraft: trimmedTitle };
+      setTitleDraft(trimmedTitle);
     }
   };
 

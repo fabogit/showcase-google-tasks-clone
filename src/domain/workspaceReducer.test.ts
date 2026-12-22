@@ -7,6 +7,7 @@ import {
   MAX_TASK_TITLE_LENGTH,
   WORKSPACE_SCHEMA_VERSION,
   type TaskEntity,
+  type WorkspaceState,
 } from "./types";
 import {
   createInitialWorkspaceState,
@@ -1192,6 +1193,303 @@ describe("workspaceReducer", () => {
       expect(promoted?.parentId).toBeNull();
       expect(next.undoEntry?.label).toBe("Moved to top level");
       expect(new Set(next.snapshot.tasks.map((task) => task.position)).size).toBe(2);
+    });
+  });
+
+  describe("REPLACE_WORKSPACE", () => {
+    const validReplacement = (overrides?: Partial<WorkspaceState["snapshot"]>) => ({
+      schemaVersion: 2 as const,
+      lists: [
+        {
+          id: "imp-list-1",
+          title: "Imported",
+          sortMode: "manual" as const,
+          createdAt: 10,
+          updatedAt: 999_999,
+        },
+      ],
+      tasks: [
+        {
+          id: "imp-task-1",
+          listId: "imp-list-1",
+          parentId: null,
+          title: "Imported task",
+          notes: "note",
+          dueDate: null,
+          isCompleted: true,
+          isStarred: false,
+          position: 0,
+          createdAt: 20,
+          updatedAt: 999_999,
+          completedAt: 30,
+        },
+      ],
+      updatedAt: 999_999,
+      ...overrides,
+    });
+
+    it("rejects invalid snapshots or snapshots with zero valid lists", () => {
+      const initial = applyActions([
+        { type: "ADD_TASK", id: "t1", listId: "list-1", title: "Keep me", now: 10 },
+      ]);
+      const emptyLists = { ...validReplacement(), lists: [], tasks: [] };
+      const invalidSchema = { ...validReplacement(), schemaVersion: 1 } as unknown as ReturnType<
+        typeof validReplacement
+      >;
+
+      expect(
+        workspaceReducer(initial, {
+          type: "REPLACE_WORKSPACE",
+          snapshot: emptyLists,
+          now: 50,
+          undoId: "u1",
+        }),
+      ).toBe(initial);
+      expect(
+        workspaceReducer(initial, {
+          type: "REPLACE_WORKSPACE",
+          snapshot: invalidSchema,
+          now: 50,
+          undoId: "u2",
+        }),
+      ).toBe(initial);
+    });
+
+    it("clamps over-limit fields defensively, stamps monotonic updatedAt above all existing entities, preserves history, and supports undo", () => {
+      const base = applyActions([
+        { type: "ADD_TASK", id: "t1", listId: "list-1", title: "Existing", now: 100 },
+      ]);
+      // Simulate a state where an entity has a newer updatedAt than snapshot.updatedAt.
+      const skewedState: WorkspaceState = {
+        ...base,
+        snapshot: {
+          ...base.snapshot,
+          updatedAt: 100,
+          tasks: base.snapshot.tasks.map((task) => ({ ...task, updatedAt: 500 })),
+        },
+      };
+
+      const oversizedReplacement = validReplacement({
+        lists: [
+          {
+            id: "imp-list-1",
+            title: "L".repeat(MAX_LIST_TITLE_LENGTH + 10),
+            sortMode: "manual",
+            createdAt: 10,
+            updatedAt: 999_999,
+          },
+        ],
+        tasks: [
+          {
+            id: "imp-task-1",
+            listId: "imp-list-1",
+            parentId: null,
+            title: "T".repeat(MAX_TASK_TITLE_LENGTH + 10),
+            notes: "N".repeat(MAX_TASK_NOTES_LENGTH + 10),
+            dueDate: null,
+            isCompleted: true,
+            isStarred: false,
+            position: 0,
+            createdAt: 20,
+            updatedAt: 999_999,
+            completedAt: 30,
+          },
+        ],
+      });
+
+      const replaced = workspaceReducer(skewedState, {
+        type: "REPLACE_WORKSPACE",
+        snapshot: oversizedReplacement,
+        now: Number.NaN,
+        undoId: "undo-import",
+      });
+
+      // Must exceed skewed entity updatedAt (500), never inherit imported 999_999.
+      expect(replaced.snapshot.updatedAt).toBe(501);
+      expect(replaced.snapshot.lists[0].updatedAt).toBe(501);
+      expect(replaced.snapshot.lists[0].createdAt).toBe(10);
+      expect(replaced.snapshot.lists[0].title).toHaveLength(MAX_LIST_TITLE_LENGTH);
+      expect(replaced.snapshot.tasks[0].updatedAt).toBe(501);
+      expect(replaced.snapshot.tasks[0].createdAt).toBe(20);
+      expect(replaced.snapshot.tasks[0].completedAt).toBe(30);
+      expect(replaced.snapshot.tasks[0].title).toHaveLength(MAX_TASK_TITLE_LENGTH);
+      expect(replaced.snapshot.tasks[0].notes).toHaveLength(MAX_TASK_NOTES_LENGTH);
+      expect(replaced.undoEntry?.id).toBe("undo-import");
+      expect(replaced.undoEntry?.label).toBe("Restored workspace from backup");
+
+      const undone = workspaceReducer(replaced, { type: "UNDO" });
+      expect(undone.snapshot).toBe(skewedState.snapshot);
+    });
+
+    it("supports custom undoLabel", () => {
+      const initial = applyActions([]);
+      const replaced = workspaceReducer(initial, {
+        type: "REPLACE_WORKSPACE",
+        snapshot: validReplacement(),
+        now: 1000,
+        undoId: "u-custom",
+        undoLabel: "Custom restore",
+      });
+      expect(replaced.undoEntry?.label).toBe("Custom restore");
+    });
+  });
+
+  describe("PRUNE_COMPLETED_TASKS", () => {
+    it("returns the same state for empty, active, orphan, active-parent subtask, partial-child, and active-child malformed root requests", () => {
+      const base = applyActions([
+        { type: "ADD_TASK", id: "active-root", listId: "list-1", title: "Open", now: 1 },
+        {
+          type: "ADD_TASK",
+          id: "sub-under-active",
+          listId: "list-1",
+          parentId: "active-root",
+          title: "Sub",
+          now: 2,
+        },
+        { type: "TOGGLE_TASK_COMPLETED", taskId: "sub-under-active", now: 3, undoId: "u1" },
+        { type: "ADD_TASK", id: "done-root", listId: "list-1", title: "Done", now: 4 },
+        {
+          type: "ADD_TASK",
+          id: "done-sub",
+          listId: "list-1",
+          parentId: "done-root",
+          title: "Done sub",
+          now: 5,
+        },
+        { type: "TOGGLE_TASK_COMPLETED", taskId: "done-root", now: 6, undoId: "u2" },
+      ]);
+      const withMalformed = {
+        ...base,
+        snapshot: {
+          ...base.snapshot,
+          tasks: [
+            ...base.snapshot.tasks,
+            {
+              id: "orphan-done",
+              listId: "list-1",
+              parentId: "missing",
+              title: "Orphan",
+              notes: "",
+              dueDate: null,
+              isCompleted: true,
+              isStarred: false,
+              position: 9,
+              createdAt: 1,
+              updatedAt: 2,
+              completedAt: 2,
+            },
+            {
+              id: "malformed-root",
+              listId: "list-1",
+              parentId: null,
+              title: "Malformed",
+              notes: "",
+              dueDate: null,
+              isCompleted: true,
+              isStarred: false,
+              position: 10,
+              createdAt: 1,
+              updatedAt: 2,
+              completedAt: 2,
+            },
+            {
+              id: "active-under-malformed",
+              listId: "list-1",
+              parentId: "malformed-root",
+              title: "Active child",
+              notes: "",
+              dueDate: null,
+              isCompleted: false,
+              isStarred: false,
+              position: 0,
+              createdAt: 1,
+              updatedAt: 2,
+              completedAt: null,
+            },
+          ],
+        },
+      };
+
+      expect(
+        workspaceReducer(withMalformed, {
+          type: "PRUNE_COMPLETED_TASKS",
+          taskIds: [],
+          now: 100,
+          undoId: "u",
+        }),
+      ).toBe(withMalformed);
+      expect(
+        workspaceReducer(withMalformed, {
+          type: "PRUNE_COMPLETED_TASKS",
+          taskIds: [
+            "ghost",
+            "active-root",
+            "sub-under-active",
+            "orphan-done",
+            "done-sub",
+            "malformed-root",
+          ],
+          now: 100,
+          undoId: "u",
+        }),
+      ).toBe(withMalformed);
+    });
+
+    it("defensively cascades children, normalizes positions, preserves survivor timestamps, bumps snapshot.updatedAt monotonically, and undoes", () => {
+      const seeded = applyActions([
+        { type: "ADD_TASK", id: "keep-1", listId: "list-1", title: "Keep 1", now: 1 },
+        { type: "ADD_TASK", id: "old-root", listId: "list-1", title: "Old root", now: 2 },
+        {
+          type: "ADD_TASK",
+          id: "old-sub",
+          listId: "list-1",
+          parentId: "old-root",
+          title: "Old sub",
+          now: 3,
+        },
+        { type: "ADD_TASK", id: "keep-2", listId: "list-1", title: "Keep 2", now: 4 },
+        { type: "TOGGLE_TASK_COMPLETED", taskId: "old-root", now: 10, undoId: "u-comp" },
+      ]);
+      const keep1Before = seeded.snapshot.tasks.find((t) => t.id === "keep-1");
+
+      // Only pass old-root (omitting old-sub) to verify defensive cascade.
+      const pruned = workspaceReducer(seeded, {
+        type: "PRUNE_COMPLETED_TASKS",
+        taskIds: ["old-root"],
+        now: Number.NaN,
+        undoId: "u-prune",
+      });
+
+      expect(pruned.snapshot.tasks.map((t) => t.id).sort()).toEqual(["keep-1", "keep-2"]);
+      expect(pruned.snapshot.tasks.find((t) => t.id === "keep-1")?.updatedAt).toBe(
+        keep1Before?.updatedAt,
+      );
+      expect(
+        pruned.snapshot.tasks
+          .filter((t) => t.parentId === null)
+          .map((t) => t.position)
+          .sort((a, b) => a - b),
+      ).toEqual([0, 1]);
+      // list-1.updatedAt is 100 even though TOGGLE_TASK_COMPLETED set snapshot.updatedAt to 10.
+      expect(pruned.snapshot.updatedAt).toBe(101);
+      expect(pruned.undoEntry?.label).toBe("Pruned 2 completed tasks");
+
+      const undone = workspaceReducer(pruned, { type: "UNDO" });
+      expect(undone.snapshot).toBe(seeded.snapshot);
+    });
+
+    it("uses singular undo label when pruning a single completed root task", () => {
+      const seeded = applyActions([
+        { type: "ADD_TASK", id: "single", listId: "list-1", title: "Single", now: 1 },
+        { type: "TOGGLE_TASK_COMPLETED", taskId: "single", now: 2, undoId: "u-comp" },
+      ]);
+      const pruned = workspaceReducer(seeded, {
+        type: "PRUNE_COMPLETED_TASKS",
+        taskIds: ["single"],
+        now: 10,
+        undoId: "u-prune",
+      });
+      expect(pruned.undoEntry?.label).toBe("Pruned 1 completed task");
     });
   });
 });

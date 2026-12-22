@@ -140,11 +140,72 @@ describe("useTheme", () => {
       window.dispatchEvent(
         new StorageEvent("storage", { key: THEME_STORAGE_KEY, newValue: "neon-purple" }),
       );
-      window.dispatchEvent(new StorageEvent("storage", { key: THEME_STORAGE_KEY, newValue: null }));
     });
 
     expect(result.current[0]).toBe("light");
     expect(document.documentElement).toHaveClass("light");
+  });
+
+  it("does not write themePreference on initial mount when absent", () => {
+    localStorage.removeItem(THEME_STORAGE_KEY);
+    const { result } = renderHook(() => useTheme());
+
+    expect(result.current[0]).toBe("system");
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBeNull();
+  });
+
+  it("resetThemePreference removes the key, applies the OS theme, and does not re-write it", () => {
+    vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      matches: query === "(prefers-color-scheme: dark)",
+      media: query,
+      onchange: null,
+      addListener: vi.fn<() => void>(),
+      removeListener: vi.fn<() => void>(),
+      addEventListener: vi.fn<MediaQueryList["addEventListener"]>(),
+      removeEventListener: vi.fn<MediaQueryList["removeEventListener"]>(),
+      dispatchEvent: vi.fn<MediaQueryList["dispatchEvent"]>(() => false),
+    }));
+
+    const { result } = renderHook(() => useTheme());
+    act(() => {
+      result.current[1]("light");
+    });
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+    expect(document.documentElement).toHaveClass("light");
+
+    act(() => {
+      result.current[2]();
+    });
+
+    expect(result.current[0]).toBe("system");
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBeNull();
+    expect(document.documentElement).toHaveClass("dark");
+    expect(document.documentElement.style.getPropertyValue("color-scheme")).toBe("dark");
+  });
+
+  it("resets to system when another tab removes themePreference or clears storage", () => {
+    const { result } = renderHook(() => useTheme());
+    act(() => {
+      result.current[1]("dark");
+    });
+    localStorage.removeItem(THEME_STORAGE_KEY);
+
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: THEME_STORAGE_KEY, newValue: null }));
+    });
+    expect(result.current[0]).toBe("system");
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBeNull();
+
+    act(() => {
+      result.current[1]("dark");
+    });
+    localStorage.removeItem(THEME_STORAGE_KEY);
+
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: null, newValue: null }));
+    });
+    expect(result.current[0]).toBe("system");
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBeNull();
   });
 
   it("persists the chosen preference and replaces the previous theme class", () => {

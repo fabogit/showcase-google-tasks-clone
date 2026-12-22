@@ -3,6 +3,7 @@ import AddTaskForm from "./components/AddTaskForm";
 import { CompletedSection } from "./components/CompletedSection";
 import { Header } from "./components/Header";
 import { SortIcon } from "./components/Icons";
+import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar, type SidebarActiveView } from "./components/Sidebar";
 import { StorageBanner } from "./components/StorageBanner";
 import type { TaskUpdatePatch } from "./components/TaskItem";
@@ -12,9 +13,11 @@ import { UndoSnackbar } from "./components/UndoSnackbar";
 import { isSortMode } from "./domain/schema";
 import { selectGlobalSearchResults, selectStarredTasks } from "./domain/selectors";
 import { createStableListGroupsSelector } from "./domain/stableListGroups";
-import type { SortMode } from "./domain/types";
+import type { SortMode, WorkspaceSnapshotV2 } from "./domain/types";
+import { usePruningPolicy } from "./hooks/usePruningPolicy";
 import { useTheme } from "./hooks/useTheme";
 import { useWorkspace } from "./hooks/useWorkspace";
+import { deleteAllBackups } from "./storage/storageMaintenance";
 import type { TaskRepository } from "./storage/TaskRepository";
 import { createId } from "./utils/id";
 import "./App.css";
@@ -25,16 +28,35 @@ interface AppProps {
   readonly repository?: TaskRepository;
 }
 
+/**
+ * Runs a guarded reset transaction outside `App` so React Compiler does not see `try`/`finally`
+ * without `catch` inside the component.
+ */
+async function runGuardedReset(
+  inFlightRef: { current: boolean },
+  resetWorkspace: () => Promise<boolean>,
+): Promise<boolean> {
+  inFlightRef.current = true;
+  try {
+    return await resetWorkspace();
+  } finally {
+    inFlightRef.current = false;
+  }
+}
+
 function App({ repository }: AppProps): ReactElement {
-  const [themePreference, setThemePreference] = useTheme();
+  const [themePreference, setThemePreference, resetThemePreference] = useTheme();
+  const [pruningPolicy, setPruningPolicy, resetPruningPolicy] = usePruningPolicy();
   const {
     state,
     dispatch,
     isHydrating,
     storageWarning,
     persistence,
+    persistVersion,
     recoverableDraft,
     dismissStorageWarning,
+    resetWorkspace,
     rejectEditOfRemotelyDeletedTask,
   } = useWorkspace(repository);
 
@@ -43,7 +65,10 @@ function App({ repository }: AppProps): ReactElement {
   const [lastVisitedListId, setLastVisitedListId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const settingsButtonRef = useRef<HTMLButtonElement>(null);
+  const isResettingRef = useRef(false);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const activeDraftFlusherRef = useRef<(() => void) | null>(null);
 
@@ -308,6 +333,70 @@ function App({ repository }: AppProps): ReactElement {
     dispatch({ type: "DISMISS_UNDO" });
   }, [dispatch]);
 
+  const handleOpenSettings = () => {
+    flushActiveEditorDraft();
+    setExpandedTaskId(null);
+    setIsSidebarOpen(false);
+    setIsSettingsOpen(true);
+  };
+
+  const handleCloseSettings = () => {
+    setIsSettingsOpen(false);
+  };
+
+  const handleImportWorkspace = (snapshot: WorkspaceSnapshotV2) => {
+    if (isHydrating || persistence === "disabled" || isResettingRef.current) {
+      return;
+    }
+    flushActiveEditorDraft();
+    setExpandedTaskId(null);
+    setSearchQuery("");
+    setSelectedView(null);
+    setLastVisitedListId(null);
+    dispatch({
+      type: "REPLACE_WORKSPACE",
+      snapshot,
+      now: Date.now(),
+      undoId: createId(),
+    });
+  };
+
+  const handlePruneCompleted = (taskIds: readonly string[]) => {
+    if (
+      isHydrating ||
+      persistence === "disabled" ||
+      isResettingRef.current ||
+      taskIds.length === 0
+    ) {
+      return;
+    }
+    flushActiveEditorDraft();
+    setExpandedTaskId(null);
+    dispatch({
+      type: "PRUNE_COMPLETED_TASKS",
+      taskIds,
+      now: Date.now(),
+      undoId: createId(),
+    });
+  };
+
+  const handleResetAllData = async (): Promise<boolean> => {
+    if (isHydrating || persistence === "disabled" || isResettingRef.current) {
+      return false;
+    }
+    const didReset = await runGuardedReset(isResettingRef, resetWorkspace);
+    if (didReset) {
+      deleteAllBackups();
+      resetThemePreference();
+      resetPruningPolicy();
+      setExpandedTaskId(null);
+      setSelectedView(null);
+      setLastVisitedListId(null);
+      setSearchQuery("");
+    }
+    return didReset;
+  };
+
   const renderMainContent = (): ReactElement => {
     if (isHydrating) {
       return <p className="empty-state">Loading tasks…</p>;
@@ -452,6 +541,8 @@ function App({ repository }: AppProps): ReactElement {
         isSidebarOpen={isSidebarOpen}
         onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}
         menuButtonRef={menuButtonRef}
+        onOpenSettings={handleOpenSettings}
+        settingsButtonRef={settingsButtonRef}
       />
 
       <div className="workspace-body">
@@ -485,6 +576,24 @@ function App({ repository }: AppProps): ReactElement {
       </div>
 
       <UndoSnackbar undoEntry={state.undoEntry} onUndo={handleUndo} onDismiss={handleDismissUndo} />
+
+      {isSettingsOpen ? (
+        <SettingsModal
+          themePreference={themePreference}
+          onThemePreferenceChange={setThemePreference}
+          workspaceSnapshot={state.snapshot}
+          persistVersion={persistVersion}
+          onImportWorkspace={handleImportWorkspace}
+          pruningPolicy={pruningPolicy}
+          onPruningPolicyChange={setPruningPolicy}
+          onPruneCompleted={handlePruneCompleted}
+          persistence={persistence}
+          isHydrating={isHydrating}
+          onResetAllData={handleResetAllData}
+          onClose={handleCloseSettings}
+          returnFocusRef={settingsButtonRef}
+        />
+      ) : null}
     </div>
   );
 }

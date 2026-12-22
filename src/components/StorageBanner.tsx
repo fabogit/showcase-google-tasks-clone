@@ -31,7 +31,7 @@ function CopyDraftButton({ text }: { readonly text: string }): ReactElement {
     <>
       <button
         type="button"
-        className="due-preset-button"
+        className="storage-banner-copy-button"
         onClick={() => void handleCopy()}
         aria-label="Copy discarded changes"
       >
@@ -46,8 +46,8 @@ function CopyDraftButton({ text }: { readonly text: string }): ReactElement {
 }
 
 /**
- * Warning banner for storage problems and for editor drafts discarded by a remote
- * deletion. Temporary: the planned Storage panel (#11) will replace it.
+ * Alert banner for live storage warnings, cross-tab merge notices, and editor drafts
+ * discarded by a remote deletion.
  */
 export function StorageBanner({
   message,
@@ -67,7 +67,7 @@ export function StorageBanner({
           type="button"
           className="icon-button icon-button-sm"
           onClick={onDismiss}
-          aria-label="Dismiss storage warning"
+          aria-label="Dismiss notice"
         >
           <CloseIcon size={16} />
         </button>

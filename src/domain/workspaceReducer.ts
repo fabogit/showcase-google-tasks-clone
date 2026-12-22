@@ -1,5 +1,5 @@
 import type { CalendarDate } from "./calendarDate";
-import { normalizeTaskPositions } from "./schema";
+import { normalizeTaskPositions, parseWorkspaceSnapshotV2WithDiagnostics } from "./schema";
 import {
   MAX_LIST_TITLE_LENGTH,
   MAX_TASK_NOTES_LENGTH,
@@ -110,6 +110,19 @@ export type WorkspaceAction =
       /** Only used when the reorder switches the list to manual sorting. */
       readonly undoId: string;
     }
+  | {
+      readonly type: "REPLACE_WORKSPACE";
+      readonly snapshot: WorkspaceSnapshotV2;
+      readonly now: number;
+      readonly undoId: string;
+      readonly undoLabel?: string;
+    }
+  | {
+      readonly type: "PRUNE_COMPLETED_TASKS";
+      readonly taskIds: readonly string[];
+      readonly now: number;
+      readonly undoId: string;
+    }
   | { readonly type: "UNDO" }
   | { readonly type: "DISMISS_UNDO" };
 
@@ -126,6 +139,17 @@ function editLimit(limit: number, currentValue: string): number {
 /** Trims, then clamps to `maxLength`; an empty result means "invalid title". */
 function normalizeTitle(value: string, maxLength: number): string {
   return value.trim().slice(0, maxLength).trimEnd();
+}
+
+function getMaxExistingUpdatedAt(snapshot: WorkspaceSnapshotV2): number {
+  let maxUpdatedAt = snapshot.updatedAt;
+  for (const list of snapshot.lists) {
+    maxUpdatedAt = Math.max(maxUpdatedAt, list.updatedAt);
+  }
+  for (const task of snapshot.tasks) {
+    maxUpdatedAt = Math.max(maxUpdatedAt, task.updatedAt);
+  }
+  return maxUpdatedAt;
 }
 
 function clampNotes(value: string, maxLength: number = MAX_TASK_NOTES_LENGTH): string {
@@ -688,6 +712,89 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         action.now,
         switchesToManual ? { id: action.undoId, label: "Sorting changed to My order" } : undefined,
       );
+    }
+
+    case "REPLACE_WORKSPACE": {
+      const validated = parseWorkspaceSnapshotV2WithDiagnostics(action.snapshot, {
+        enforceLengthLimits: true,
+      }).snapshot;
+      if (validated === null || validated.lists.length === 0) {
+        return state;
+      }
+
+      // Compute monotonic timestamp across snapshot, lists, and tasks (never from imported
+      // timestamps) so imported records beat older timestamps in cross-tab merges without letting
+      // a clock-skewed backup poison the local clock.
+      const finiteNow = Number.isFinite(action.now) ? action.now : 0;
+      const effectiveNow = Math.max(finiteNow, getMaxExistingUpdatedAt(state.snapshot) + 1);
+      const stampedLists = validated.lists.map((list) => ({
+        ...list,
+        updatedAt: effectiveNow,
+      }));
+      const stampedTasks = validated.tasks.map((task) => ({
+        ...task,
+        updatedAt: effectiveNow,
+      }));
+
+      return withUpdatedSnapshot(state, stampedLists, stampedTasks, effectiveNow, {
+        id: action.undoId,
+        label: action.undoLabel ?? "Restored workspace from backup",
+      });
+    }
+
+    case "PRUNE_COMPLETED_TASKS": {
+      if (action.taskIds.length === 0) {
+        return state;
+      }
+
+      const requestedIds = new Set(action.taskIds);
+      const taskById = new Map<string, TaskEntity>();
+      const rootsWithActiveChild = new Set<string>();
+
+      for (const task of tasks) {
+        taskById.set(task.id, task);
+        if (task.parentId !== null && !task.isCompleted) {
+          rootsWithActiveChild.add(task.parentId);
+        }
+      }
+
+      // Never trust caller IDs: only accept completed root tasks with no active children.
+      // Completed subtasks under active, missing, or non-excluded completed parents are rejected.
+      const acceptedRootIds = new Set<string>();
+      for (const id of requestedIds) {
+        const task = taskById.get(id);
+        if (!task || !task.isCompleted) {
+          continue;
+        }
+        if (task.parentId === null && !rootsWithActiveChild.has(task.id)) {
+          acceptedRootIds.add(task.id);
+        }
+      }
+
+      if (acceptedRootIds.size === 0) {
+        return state;
+      }
+
+      // Defensively cascade removal to all children of every accepted pruned root so zero
+      // orphan subtasks can ever survive.
+      const removedIds = new Set<string>(acceptedRootIds);
+      for (const task of tasks) {
+        if (task.parentId !== null && acceptedRootIds.has(task.parentId)) {
+          removedIds.add(task.id);
+        }
+      }
+
+      const remaining = tasks.filter((task) => !removedIds.has(task.id));
+      const removedTasks = tasks.filter((task) => removedIds.has(task.id));
+      const nextTasks = normalizeSiblingGroups(remaining, removedTasks);
+      const removedCount = removedIds.size;
+      const finiteNow = Number.isFinite(action.now) ? action.now : 0;
+      const effectiveNow = Math.max(finiteNow, getMaxExistingUpdatedAt(state.snapshot) + 1);
+
+      return withUpdatedSnapshot(state, lists, nextTasks, effectiveNow, {
+        id: action.undoId,
+        label: `Pruned ${removedCount} completed task${removedCount === 1 ? "" : "s"}`,
+      });
     }
 
     case "UNDO": {
