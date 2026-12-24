@@ -7,6 +7,7 @@ export interface StagedDiffCardProps {
   readonly plan: ChangePlan;
   readonly workspaceSnapshot: WorkspaceSnapshotV2;
   readonly isApplying?: boolean;
+  readonly disabledReason?: string | null;
   readonly onApply: (selectedActions: readonly BatchableWorkspaceAction[], summary: string) => void;
   readonly onDiscard: () => void;
 }
@@ -32,6 +33,7 @@ export function StagedDiffCard({
   plan,
   workspaceSnapshot,
   isApplying = false,
+  disabledReason = null,
   onApply,
   onDiscard,
 }: StagedDiffCardProps): ReactElement {
@@ -46,7 +48,13 @@ export function StagedDiffCard({
 
   const selectedCount = selectedIds.size;
   const totalCount = plan.items.length;
-  const canApply = !isApplying && selectedCount > 0 && validation.ok;
+  const isNoOp = validation.ok && selectedCount > 0 && validation.appliedCount === 0;
+  const canApply =
+    !isApplying &&
+    !disabledReason &&
+    selectedCount > 0 &&
+    validation.ok &&
+    validation.appliedCount > 0;
 
   const handleToggleItem = (itemId: string) => {
     setSelectedIds((prev) => {
@@ -88,9 +96,19 @@ export function StagedDiffCard({
         </span>
       </div>
 
+      {disabledReason ? (
+        <output className="staged-diff-banner staged-diff-banner--stale">{disabledReason}</output>
+      ) : null}
+
       {validation.isStale ? (
         <output className="staged-diff-banner staged-diff-banner--stale">
           Workspace changed since this plan was drafted. Review the items carefully before applying.
+        </output>
+      ) : null}
+
+      {isNoOp ? (
+        <output className="staged-diff-banner staged-diff-banner--stale">
+          Selected changes no longer modify the workspace (already up to date).
         </output>
       ) : null}
 

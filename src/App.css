@@ -1529,6 +1529,10 @@
   height: calc(100vh - 64px);
   position: sticky;
   top: 64px;
+  left: auto;
+  right: auto;
+  inset-inline-start: auto;
+  inset-inline-end: auto;
   margin: 0;
   padding: 0;
   border: none;
@@ -1973,7 +1977,10 @@
   .assistant-drawer {
     position: fixed;
     top: 64px;
+    left: auto;
     right: 0;
+    inset-inline-start: auto;
+    inset-inline-end: 0;
     bottom: 0;
     height: auto;
     z-index: 35;

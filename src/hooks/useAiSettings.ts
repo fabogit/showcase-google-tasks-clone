@@ -76,7 +76,7 @@ function parseAiSettingsPayload(raw: string | null): AiSettings {
   };
 }
 
-function readStoredAiSettings(): AiSettings {
+export function readStoredAiSettings(): AiSettings {
   try {
     if (typeof localStorage === "undefined") {
       return DEFAULT_AI_SETTINGS;

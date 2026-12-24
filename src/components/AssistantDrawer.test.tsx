@@ -14,7 +14,12 @@ import {
 import { WORKSPACE_SCHEMA_VERSION, type WorkspaceSnapshotV2 } from "../domain/types";
 import type { BatchableWorkspaceAction } from "../domain/workspaceReducer";
 import { DEFAULT_AI_SETTINGS } from "../hooks/useAiSettings";
-import { AssistantDrawer, QUICK_ACTIONS, type AssistantChatMessage } from "./AssistantDrawer";
+import {
+  AssistantDrawer,
+  QUICK_ACTIONS,
+  type ApplyChangePlanResult,
+  type AssistantChatMessage,
+} from "./AssistantDrawer";
 
 function createMemoryStorage(): Storage {
   const store = new Map<string, string>();
@@ -154,10 +159,11 @@ interface HarnessProps {
   readonly initialHistory?: readonly AgentStep[];
   readonly initialPlan?: ChangePlan | null;
   readonly isSettingsOpen?: boolean;
+  readonly applyDisabledReason?: string | null;
   readonly onApplyChangePlan?: (
     actions: readonly BatchableWorkspaceAction[],
     summary: string,
-  ) => void;
+  ) => ApplyChangePlanResult;
   readonly onOpenAiSettings?: () => void;
   readonly onClose?: () => void;
 }
@@ -170,7 +176,8 @@ function DrawerHarness({
   initialHistory = [],
   initialPlan = null,
   isSettingsOpen = false,
-  onApplyChangePlan = () => {},
+  applyDisabledReason = null,
+  onApplyChangePlan = (actions) => ({ ok: true, appliedCount: actions.length }),
   onOpenAiSettings = () => {},
   onClose = () => {},
 }: HarnessProps) {
@@ -199,6 +206,7 @@ function DrawerHarness({
         stagedPlan={stagedPlan}
         onStagedPlanChange={setStagedPlan}
         onApplyChangePlan={onApplyChangePlan}
+        applyDisabledReason={applyDisabledReason}
         onOpenAiSettings={onOpenAiSettings}
         onClose={onClose}
         returnFocusRef={triggerRef}
@@ -402,8 +410,11 @@ describe("AssistantDrawer", () => {
 
   it("supports partial checkbox selection, disables Apply when 0 selected, applies atomically, and discards cleanly", async () => {
     const user = userEvent.setup();
-    const onApplyChangePlan =
-      vi.fn<(actions: readonly BatchableWorkspaceAction[], summary: string) => void>();
+    const onApplyChangePlan = vi
+      .fn<
+        (actions: readonly BatchableWorkspaceAction[], summary: string) => ApplyChangePlanResult
+      >()
+      .mockImplementation((actions) => ({ ok: true, appliedCount: actions.length }));
 
     const { unmount } = render(
       <DrawerHarness
@@ -455,7 +466,9 @@ describe("AssistantDrawer", () => {
 
     // Discard clears the staged plan without invoking onApplyChangePlan.
     const onDiscardApply =
-      vi.fn<(actions: readonly BatchableWorkspaceAction[], summary: string) => void>();
+      vi.fn<
+        (actions: readonly BatchableWorkspaceAction[], summary: string) => ApplyChangePlanResult
+      >();
     render(
       <DrawerHarness
         keyStore={createConfiguredKeyStore()}
@@ -551,5 +564,206 @@ describe("AssistantDrawer", () => {
     await user.keyboard("{Escape}");
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "Toggle AI Assistant" })).toHaveFocus();
+  });
+
+  it("keeps staged plan open and shows error banner when onApplyChangePlan returns failure", async () => {
+    const user = userEvent.setup();
+    const onApplyChangePlan = vi
+      .fn<
+        (actions: readonly BatchableWorkspaceAction[], summary: string) => ApplyChangePlanResult
+      >()
+      .mockReturnValue({ ok: false, reason: "Cannot apply changes in read-only storage mode." });
+
+    render(
+      <DrawerHarness
+        keyStore={createConfiguredKeyStore()}
+        transport={new FakeTransport([])}
+        initialPlan={createSamplePlan()}
+        onApplyChangePlan={onApplyChangePlan}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    expect(onApplyChangePlan).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Cannot apply changes in read-only storage mode.",
+    );
+    expect(
+      screen.getByRole("region", { name: "Proposed changes: Organize tasks" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Applied "Organize tasks"/i)).not.toBeInTheDocument();
+  });
+
+  it("disables Apply with a warning banner for no-op plans and applyDisabledReason", () => {
+    const noopPlan = createSamplePlan({
+      items: [
+        {
+          id: "noop-1",
+          description: 'Set sort mode of list "My Tasks" to "manual"',
+          riskTier: "SAFE",
+          selectedByDefault: true,
+          action: {
+            type: "SET_LIST_SORT_MODE",
+            listId: "list-1",
+            sortMode: "manual",
+          },
+        },
+      ],
+    });
+
+    const { rerender } = render(
+      <DrawerHarness
+        keyStore={createConfiguredKeyStore()}
+        transport={new FakeTransport([])}
+        initialPlan={noopPlan}
+      />,
+    );
+
+    expect(
+      screen.getByText(/Selected changes no longer modify the workspace/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+
+    rerender(
+      <DrawerHarness
+        keyStore={createConfiguredKeyStore()}
+        transport={new FakeTransport([])}
+        initialPlan={createSamplePlan()}
+        applyDisabledReason="Applying changes is disabled in read-only storage mode."
+      />,
+    );
+
+    expect(
+      screen.getByText("Applying changes is disabled in read-only storage mode."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+  });
+
+  it("disables StagedDiffCard controls during an in-flight turn", async () => {
+    const user = userEvent.setup();
+    let releaseTurn: (() => void) | null = null;
+    const transport = new FakeTransport([
+      () =>
+        new Promise<AgentTransportResponse>((resolve) => {
+          releaseTurn = () =>
+            resolve({
+              steps: [{ type: "model_text", text: "Finished turn." }],
+              outputText: "Finished turn.",
+              functionCalls: [],
+            });
+        }),
+    ]);
+
+    render(
+      <DrawerHarness
+        keyStore={createConfiguredKeyStore()}
+        transport={transport}
+        initialPlan={createSamplePlan()}
+      />,
+    );
+
+    await user.type(screen.getByLabelText("Ask AI Assistant"), "Hold on");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+
+    const card = screen.getByRole("region", { name: "Proposed changes: Organize tasks" });
+    expect(within(card).getByRole("button", { name: "Apply" })).toBeDisabled();
+    expect(within(card).getByRole("button", { name: "Discard" })).toBeDisabled();
+    expect(within(card).getByLabelText('Create task "Buy milk" in "My Tasks"')).toBeDisabled();
+
+    const release = releaseTurn as (() => void) | null;
+    if (!release) {
+      throw new Error("Expected turn handler to capture release callback");
+    }
+    release();
+
+    expect(await screen.findByText("Finished turn.")).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Apply" })).not.toBeDisabled();
+    expect(within(card).getByRole("button", { name: "Discard" })).not.toBeDisabled();
+  });
+
+  it("shows a visible system notice when hitMaxToolRounds is true with empty output", async () => {
+    const user = userEvent.setup();
+    const transport = new FakeTransport([
+      async () => ({
+        steps: [{ type: "function_call", id: "c1", name: "list_lists", arguments: {} }],
+        outputText: "",
+        functionCalls: [{ id: "c1", name: "list_lists", arguments: {} }],
+      }),
+      async () => ({
+        steps: [{ type: "function_call", id: "c2", name: "list_lists", arguments: {} }],
+        outputText: "",
+        functionCalls: [{ id: "c2", name: "list_lists", arguments: {} }],
+      }),
+      async () => ({
+        steps: [{ type: "function_call", id: "c3", name: "list_lists", arguments: {} }],
+        outputText: "",
+        functionCalls: [{ id: "c3", name: "list_lists", arguments: {} }],
+      }),
+      async () => ({
+        steps: [{ type: "function_call", id: "c4", name: "list_lists", arguments: {} }],
+        outputText: "",
+        functionCalls: [{ id: "c4", name: "list_lists", arguments: {} }],
+      }),
+      async () => ({
+        steps: [{ type: "function_call", id: "c5", name: "list_lists", arguments: {} }],
+        outputText: "",
+        functionCalls: [{ id: "c5", name: "list_lists", arguments: {} }],
+      }),
+      async () => ({
+        steps: [{ type: "function_call", id: "c6", name: "list_lists", arguments: {} }],
+        outputText: "",
+        functionCalls: [{ id: "c6", name: "list_lists", arguments: {} }],
+      }),
+    ]);
+
+    render(<DrawerHarness keyStore={createConfiguredKeyStore()} transport={transport} />);
+
+    await user.type(screen.getByLabelText("Ask AI Assistant"), "Keep looping");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+
+    expect(
+      await screen.findByText(/Stopped after reaching the tool-call limit for this turn/i),
+    ).toBeInTheDocument();
+  });
+
+  it("renders mobile overlay scrim, sets aria-modal='true', and restores focus on scrim dismiss", async () => {
+    const user = userEvent.setup();
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      configurable: true,
+      value: vi.fn<(query: string) => MediaQueryList>((query: string) => ({
+        matches: query === "(max-width: 840px)",
+        media: query,
+        onchange: null,
+        addListener: vi.fn<(listener: (ev: MediaQueryListEvent) => void) => void>(),
+        removeListener: vi.fn<(listener: (ev: MediaQueryListEvent) => void) => void>(),
+        addEventListener: vi.fn<MediaQueryList["addEventListener"]>(),
+        removeEventListener: vi.fn<MediaQueryList["removeEventListener"]>(),
+        dispatchEvent: vi.fn<MediaQueryList["dispatchEvent"]>(() => false),
+      })),
+    });
+
+    const onClose = vi.fn<() => void>();
+    render(
+      <DrawerHarness
+        keyStore={createConfiguredKeyStore()}
+        transport={new FakeTransport([])}
+        onClose={onClose}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "AI Assistant" });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    const scrim = screen.getByRole("button", { name: "Close AI Assistant overlay" });
+    await user.click(scrim);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Toggle AI Assistant" })).toHaveFocus();
+
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      configurable: true,
+      value: originalMatchMedia,
+    });
   });
 });

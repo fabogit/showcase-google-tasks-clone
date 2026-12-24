@@ -761,11 +761,16 @@ export function SettingsModal({
     usageStore.refresh();
 
     if (didReset) {
+      setApiKeyDraft("");
+      setShowApiKey(false);
+      setAiKeyError(null);
+      setAiKeyFeedback(null);
+      setHistoryDraft(null);
       shouldFocusCloseRef.current = true;
       setIsConfirmingReset(false);
     } else {
       setActionError(
-        "Reset failed. Your existing workspace data, theme preference, pruning policy, and recovery backups were left untouched.",
+        "Reset failed. Your existing workspace data, theme preference, pruning policy, AI assistant settings/key, and recovery backups were left untouched.",
       );
     }
   };
@@ -1295,8 +1300,8 @@ export function SettingsModal({
             <div className="settings-danger-zone">
               <h4>Danger zone</h4>
               <p className="settings-section-note">
-                Permanently erase all tasks, lists, recovery backups, theme preference, and pruning
-                policy.
+                Permanently erase all tasks, lists, recovery backups, theme preference, pruning
+                policy, and AI assistant settings and API key.
               </p>
 
               {showResetConfirm ? (

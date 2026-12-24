@@ -8,7 +8,11 @@ import { exportWorkspaceBackup } from "./domain/portability";
 import { MS_PER_DAY } from "./domain/pruning";
 import { WORKSPACE_SCHEMA_VERSION } from "./domain/types";
 import { THEME_STORAGE_KEY } from "./hooks/useTheme";
-import { AI_SETTINGS_STORAGE_KEY, PRUNING_POLICY_STORAGE_KEY } from "./storage/storageKeys";
+import {
+  AI_API_KEY_LOCAL_STORAGE_KEY,
+  AI_SETTINGS_STORAGE_KEY,
+  PRUNING_POLICY_STORAGE_KEY,
+} from "./storage/storageKeys";
 import {
   LocalStorageTaskRepository,
   WORKSPACE_V2_BACKUP_KEY_PREFIX,
@@ -1407,6 +1411,97 @@ describe("App Google Tasks core workflows", () => {
       expect(keyStore.getKey()).toBeNull();
       expect(within(dialog).getByText("Not configured")).toBeInTheDocument();
       expect(within(dialog).getByLabelText<HTMLSelectElement>("Model").value).toBe("gemini-helium");
+    });
+
+    it("keeps focus on Header settings button when closing Header-opened Settings while AssistantDrawer is open", async () => {
+      const user = userEvent.setup();
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaFocusTestKey123456", { mode: "session" });
+
+      render(<App repository={new LocalStorageTaskRepository()} aiKeyStore={keyStore} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      // Open drawer first.
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      expect(await screen.findByLabelText("Ask AI Assistant")).toBeInTheDocument();
+
+      // Open Settings from Header button, then close it -> focus returns to Open settings.
+      const settingsButton = screen.getByRole("button", { name: "Open settings" });
+      await user.click(settingsButton);
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      await user.click(within(dialog).getByRole("button", { name: "Close settings" }));
+
+      expect(settingsButton).toHaveFocus();
+    });
+
+    it("returns focus to Toggle AI Assistant button when closing drawer via Ctrl+J", async () => {
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaShortcutFocusKey1234", { mode: "session" });
+
+      render(<App repository={new LocalStorageTaskRepository()} aiKeyStore={keyStore} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      const composer = await screen.findByLabelText("Ask AI Assistant");
+      expect(composer).toHaveFocus();
+
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      expect(screen.queryByRole("dialog", { name: "AI Assistant" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Toggle AI Assistant" })).toHaveFocus();
+    });
+
+    it("syncs default KeyStore across tabs when another tab switches AI settings to local mode", async () => {
+      const user = userEvent.setup();
+      localStorage.removeItem(AI_SETTINGS_STORAGE_KEY);
+      localStorage.removeItem(AI_API_KEY_LOCAL_STORAGE_KEY);
+
+      render(<App repository={new LocalStorageTaskRepository()} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      const futureExpiry = Date.now() + 7 * 24 * 60 * 60 * 1000;
+      const localKeyPayload = JSON.stringify({
+        v: 1,
+        apiKey: "AIzaCrossTabLocalKey98765",
+        savedAt: Date.now(),
+        expiresAt: futureExpiry,
+        ttl: "7d",
+      });
+      const localSettingsPayload = JSON.stringify({
+        model: "gemini-helium",
+        storageMode: "local",
+        localTtl: "7d",
+        maxHistoryTurns: 10,
+      });
+
+      act(() => {
+        localStorage.setItem(AI_API_KEY_LOCAL_STORAGE_KEY, localKeyPayload);
+        localStorage.setItem(AI_SETTINGS_STORAGE_KEY, localSettingsPayload);
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: AI_SETTINGS_STORAGE_KEY,
+            newValue: localSettingsPayload,
+          }),
+        );
+      });
+
+      // Open drawer -> should reflect configured state from Tab A's local key.
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      expect(await screen.findByLabelText("Ask AI Assistant")).toBeInTheDocument();
+
+      // Open Settings -> shows Local storage mode and Saved locally status without wiping key.
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      expect(within(dialog).getByLabelText<HTMLSelectElement>("Key storage mode").value).toBe(
+        "local",
+      );
+      expect(within(dialog).getByText(/Saved locally · expires/i)).toBeInTheDocument();
+      expect(localStorage.getItem(AI_API_KEY_LOCAL_STORAGE_KEY)).toBe(localKeyPayload);
     });
   });
 });

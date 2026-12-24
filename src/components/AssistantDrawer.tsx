@@ -3,10 +3,12 @@ import {
   useMemo,
   useRef,
   useState,
+  type Dispatch,
   type FormEvent,
   type KeyboardEvent,
   type ReactElement,
   type RefObject,
+  type SetStateAction,
 } from "react";
 import {
   runAgentTurn,
@@ -74,6 +76,10 @@ export const QUICK_ACTIONS: readonly QuickActionItem[] = [
   },
 ];
 
+export type ApplyChangePlanResult =
+  | { readonly ok: true; readonly appliedCount: number }
+  | { readonly ok: false; readonly reason: string };
+
 export interface AssistantDrawerProps {
   readonly workspaceSnapshot: WorkspaceSnapshotV2;
   readonly aiSettings: AiSettings;
@@ -82,7 +88,7 @@ export interface AssistantDrawerProps {
   readonly onKeyStoreStateSync: () => void;
   readonly transport?: AgentTransport;
   readonly messages: readonly AssistantChatMessage[];
-  readonly onMessagesChange: (messages: readonly AssistantChatMessage[]) => void;
+  readonly onMessagesChange: Dispatch<SetStateAction<readonly AssistantChatMessage[]>>;
   readonly history: readonly AgentStep[];
   readonly onHistoryChange: (history: readonly AgentStep[]) => void;
   readonly stagedPlan: ChangePlan | null;
@@ -90,7 +96,8 @@ export interface AssistantDrawerProps {
   readonly onApplyChangePlan: (
     actions: readonly BatchableWorkspaceAction[],
     summary: string,
-  ) => void;
+  ) => ApplyChangePlanResult;
+  readonly applyDisabledReason?: string | null;
   readonly onOpenAiSettings: () => void;
   readonly onClose: () => void;
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
@@ -177,6 +184,7 @@ export function AssistantDrawer({
   stagedPlan,
   onStagedPlanChange,
   onApplyChangePlan,
+  applyDisabledReason = null,
   onOpenAiSettings,
   onClose,
   returnFocusRef,
@@ -190,6 +198,7 @@ export function AssistantDrawer({
   const abortControllerRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef(0);
   const mountedRef = useRef(true);
+  const didInitialFocusRef = useRef(false);
 
   const [inputValue, setInputValue] = useState("");
   const [isRunning, setIsRunning] = useState(false);
@@ -212,9 +221,10 @@ export function AssistantDrawer({
   }, []);
 
   useEffect(() => {
-    if (isSettingsOpen) {
+    if (didInitialFocusRef.current || isSettingsOpen) {
       return;
     }
+    didInitialFocusRef.current = true;
     if (keyStoreState.hasKey) {
       composerRef.current?.focus();
     } else {
@@ -287,8 +297,7 @@ export function AssistantDrawer({
       role: "user",
       text: prompt,
     };
-    const nextMessages = [...messages, userMessage];
-    onMessagesChange(nextMessages);
+    onMessagesChange((prev) => [...prev, userMessage]);
     setInputValue("");
     setErrorBanner(null);
     setStreamingText("");
@@ -346,14 +355,21 @@ export function AssistantDrawer({
           : "";
 
     if (assistantText.length > 0) {
-      onMessagesChange([
-        ...nextMessages,
-        {
-          id: createId(),
-          role: "assistant",
-          text: assistantText,
-        },
-      ]);
+      const assistantMessage: AssistantChatMessage = {
+        id: createId(),
+        role: "assistant",
+        text: assistantText,
+      };
+      onMessagesChange((prev) => [...prev, assistantMessage]);
+    } else if (outcome.result.proposedPlan === null) {
+      const fallbackNotice: AssistantChatMessage = {
+        id: createId(),
+        role: "system",
+        text: outcome.result.hitMaxToolRounds
+          ? "Stopped after reaching the tool-call limit for this turn. Try a narrower request or ask me to continue."
+          : "No response was returned for this turn. Please try again.",
+      };
+      onMessagesChange((prev) => [...prev, fallbackNotice]);
     }
   };
 
@@ -373,25 +389,36 @@ export function AssistantDrawer({
     selectedActions: readonly BatchableWorkspaceAction[],
     summary: string,
   ) => {
-    onApplyChangePlan(selectedActions, summary);
+    if (isRunning) {
+      return;
+    }
+    const result = onApplyChangePlan(selectedActions, summary);
+    if (!result.ok) {
+      setErrorBanner(result.reason);
+      return;
+    }
+    setErrorBanner(null);
     onStagedPlanChange(null);
-    const count = selectedActions.length;
+    const count = result.appliedCount;
     const notice: AssistantChatMessage = {
       id: createId(),
       role: "system",
       text: `Applied "${summary}" (${count} change${count === 1 ? "" : "s"}). Use Undo to revert.`,
     };
-    onMessagesChange([...messages, notice]);
+    onMessagesChange((prev) => [...prev, notice]);
   };
 
   const handleDiscardPlan = () => {
+    if (isRunning) {
+      return;
+    }
     onStagedPlanChange(null);
     const notice: AssistantChatMessage = {
       id: createId(),
       role: "system",
       text: "Discarded proposed changes.",
     };
-    onMessagesChange([...messages, notice]);
+    onMessagesChange((prev) => [...prev, notice]);
   };
 
   return (
@@ -558,6 +585,8 @@ export function AssistantDrawer({
                   key={stagedPlan.id}
                   plan={stagedPlan}
                   workspaceSnapshot={workspaceSnapshot}
+                  isApplying={isRunning}
+                  disabledReason={applyDisabledReason}
                   onApply={handleApplyPlan}
                   onDiscard={handleDiscardPlan}
                 />

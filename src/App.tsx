@@ -19,7 +19,7 @@ import {
 } from "./ai/keyStore";
 import type { AgentStep, AgentTransport } from "./ai/transport";
 import AddTaskForm from "./components/AddTaskForm";
-import type { AssistantChatMessage } from "./components/AssistantDrawer";
+import type { ApplyChangePlanResult, AssistantChatMessage } from "./components/AssistantDrawer";
 import { CompletedSection } from "./components/CompletedSection";
 import { Header } from "./components/Header";
 import { SortIcon } from "./components/Icons";
@@ -34,12 +34,12 @@ import { isSortMode } from "./domain/schema";
 import { selectGlobalSearchResults, selectStarredTasks } from "./domain/selectors";
 import { createStableListGroupsSelector } from "./domain/stableListGroups";
 import type { SortMode, WorkspaceSnapshotV2 } from "./domain/types";
-import type { BatchableWorkspaceAction } from "./domain/workspaceReducer";
-import { useAiSettings } from "./hooks/useAiSettings";
+import { applyBatchActions, type BatchableWorkspaceAction } from "./domain/workspaceReducer";
+import { readStoredAiSettings, useAiSettings } from "./hooks/useAiSettings";
 import { usePruningPolicy } from "./hooks/usePruningPolicy";
 import { useTheme } from "./hooks/useTheme";
 import { useWorkspace } from "./hooks/useWorkspace";
-import { AI_API_KEY_LOCAL_STORAGE_KEY } from "./storage/storageKeys";
+import { AI_API_KEY_LOCAL_STORAGE_KEY, AI_SETTINGS_STORAGE_KEY } from "./storage/storageKeys";
 import { deleteAllBackups } from "./storage/storageMaintenance";
 import type { TaskRepository } from "./storage/TaskRepository";
 import { createId } from "./utils/id";
@@ -75,7 +75,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
   const [themePreference, setThemePreference, resetThemePreference] = useTheme();
   const [pruningPolicy, setPruningPolicy, resetPruningPolicy] = usePruningPolicy();
   const [aiSettings, updateAiSettings, resetAiSettings] = useAiSettings();
-  const [defaultKeyStore] = useState<KeyStore>(() =>
+  const [defaultKeyStore, setDefaultKeyStore] = useState<KeyStore>(() =>
     createKeyStore({
       initialMode: aiSettings.storageMode,
       initialTtl: aiSettings.localTtl,
@@ -123,15 +123,43 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
       return;
     }
     const handleKeyStorageChange = (event: StorageEvent) => {
-      if (event.key === null || event.key === AI_API_KEY_LOCAL_STORAGE_KEY) {
-        setKeyStoreState(keyStore.getState());
+      if (
+        event.key !== null &&
+        event.key !== AI_API_KEY_LOCAL_STORAGE_KEY &&
+        event.key !== AI_SETTINGS_STORAGE_KEY
+      ) {
+        return;
       }
+
+      if (
+        aiKeyStore === undefined &&
+        (event.key === null || event.key === AI_SETTINGS_STORAGE_KEY)
+      ) {
+        const nextSettings = readStoredAiSettings();
+        const currentState = defaultKeyStore.getState();
+        if (
+          currentState.mode !== nextSettings.storageMode ||
+          currentState.ttl !== nextSettings.localTtl
+        ) {
+          // Construct a fresh KeyStore initialized from storage rather than calling setMode(),
+          // so another tab's persisted local key is never wiped or rewritten during sync.
+          const nextStore = createKeyStore({
+            initialMode: nextSettings.storageMode,
+            initialTtl: nextSettings.localTtl,
+          });
+          setDefaultKeyStore(nextStore);
+          setKeyStoreState(nextStore.getState());
+          return;
+        }
+      }
+
+      setKeyStoreState((aiKeyStore ?? defaultKeyStore).getState());
     };
     window.addEventListener("storage", handleKeyStorageChange);
     return () => {
       window.removeEventListener("storage", handleKeyStorageChange);
     };
-  }, [keyStore]);
+  }, [aiKeyStore, defaultKeyStore]);
 
   useEffect(() => {
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
@@ -145,14 +173,19 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
         event.key.toLowerCase() === "j"
       ) {
         event.preventDefault();
-        setIsAssistantOpen((prev) => !prev);
+        if (isAssistantOpen) {
+          setIsAssistantOpen(false);
+          assistantButtonRef.current?.focus();
+        } else {
+          setIsAssistantOpen(true);
+        }
       }
     };
     document.addEventListener("keydown", handleGlobalKeyDown);
     return () => {
       document.removeEventListener("keydown", handleGlobalKeyDown);
     };
-  }, [isSettingsOpen]);
+  }, [isSettingsOpen, isAssistantOpen]);
 
   const handleRegisterDraftFlusher = useCallback((flusher: () => void) => {
     activeDraftFlusherRef.current = flusher;
@@ -444,24 +477,47 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
     setIsAssistantOpen(false);
   }, []);
 
-  const handleApplyChangePlan = (actions: readonly BatchableWorkspaceAction[], summary: string) => {
-    if (
-      isHydrating ||
-      persistence === "disabled" ||
-      isResettingRef.current ||
-      actions.length === 0
-    ) {
-      return;
+  const assistantApplyDisabledReason =
+    persistence === "disabled"
+      ? "Applying changes is disabled in read-only storage mode."
+      : isHydrating
+        ? "Applying changes is disabled while workspace data is still loading."
+        : null;
+
+  const handleApplyChangePlan = (
+    actions: readonly BatchableWorkspaceAction[],
+    summary: string,
+  ): ApplyChangePlanResult => {
+    if (isHydrating) {
+      return { ok: false, reason: "Cannot apply changes while workspace data is still loading." };
+    }
+    if (persistence === "disabled") {
+      return { ok: false, reason: "Cannot apply changes in read-only storage mode." };
+    }
+    if (isResettingRef.current) {
+      return { ok: false, reason: "Cannot apply changes while a reset is in progress." };
+    }
+    if (actions.length === 0) {
+      return { ok: false, reason: "Select at least one change to apply." };
+    }
+    const now = Date.now();
+    const dryRun = applyBatchActions(state.snapshot, actions, now);
+    if (!dryRun.ok) {
+      return { ok: false, reason: dryRun.reason };
+    }
+    if (dryRun.appliedCount === 0) {
+      return { ok: false, reason: "Selected changes produced no effective workspace updates." };
     }
     flushActiveEditorDraft();
     setExpandedTaskId(null);
     dispatch({
       type: "APPLY_BATCH_ACTIONS",
       actions,
-      now: Date.now(),
+      now,
       undoId: createId(),
       undoLabel: summary,
     });
+    return { ok: true, appliedCount: dryRun.appliedCount };
   };
 
   const handleImportWorkspace = (snapshot: WorkspaceSnapshotV2) => {
@@ -730,6 +786,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
               stagedPlan={stagedPlan}
               onStagedPlanChange={setStagedPlan}
               onApplyChangePlan={handleApplyChangePlan}
+              applyDisabledReason={assistantApplyDisabledReason}
               onOpenAiSettings={handleOpenAiSettings}
               onClose={handleCloseAssistant}
               returnFocusRef={assistantButtonRef}
@@ -755,7 +812,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
           isHydrating={isHydrating}
           onResetAllData={handleResetAllData}
           onClose={handleCloseSettings}
-          returnFocusRef={settingsButtonRef}
+          returnFocusRef={settingsInitialSection === "ai" ? assistantButtonRef : settingsButtonRef}
           aiSettings={aiSettings}
           onUpdateAiSettings={updateAiSettings}
           keyStore={keyStore}

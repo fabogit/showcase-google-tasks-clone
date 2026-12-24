@@ -901,4 +901,54 @@ describe("SettingsModal", () => {
     expect(keyInput).toHaveFocus();
     expect(dialog.contains(document.activeElement)).toBe(true);
   });
+
+  it("mentions AI assistant settings/key in Danger zone and clears local AI drafts on successful reset", async () => {
+    const user = userEvent.setup();
+    const aiKeyStore = createKeyStore({
+      sessionStorage: createMemoryStorage(),
+      localStorage: createMemoryStorage(),
+    });
+    const onResetAllData = vi.fn<() => Promise<boolean>>().mockResolvedValueOnce(false);
+
+    const { rerender } = render(
+      <ModalHarness
+        storage={createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" })}
+        aiKeyStore={aiKeyStore}
+        onResetAllData={onResetAllData}
+      />,
+    );
+
+    expect(screen.getByText(/AI assistant settings and API key/i)).toBeInTheDocument();
+
+    // Populate apiKeyDraft and historyDraft, and trigger a feedback message via empty Clear/Save.
+    const keyInput = screen.getByLabelText<HTMLInputElement>("Gemini API key");
+    await user.type(keyInput, "AIzaTemporaryDraftKey123");
+    await user.click(screen.getByRole("button", { name: "Save key" }));
+    expect(screen.getByText("API key saved.")).toBeInTheDocument();
+    await user.type(keyInput, "AIzaUnsavedDraft999");
+
+    const turnsInput = screen.getByLabelText<HTMLInputElement>("History turn limit");
+    fireEvent.change(turnsInput, { target: { value: "" } });
+
+    // Failing reset mentions AI assistant settings/key and preserves drafts.
+    await user.click(screen.getByRole("button", { name: "Reset all data" }));
+    await user.click(screen.getByRole("button", { name: "Confirm reset" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/AI assistant settings\/key/i);
+    expect(keyInput.value).toBe("AIzaUnsavedDraft999");
+    expect(turnsInput.value).toBe("");
+
+    // Successful reset clears apiKeyDraft, aiKeyFeedback, and historyDraft.
+    const succeedingReset = vi.fn<() => Promise<boolean>>().mockResolvedValueOnce(true);
+    rerender(
+      <ModalHarness
+        storage={createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" })}
+        aiKeyStore={aiKeyStore}
+        onResetAllData={succeedingReset}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Confirm reset" }));
+    await waitFor(() => expect(keyInput.value).toBe(""));
+    expect(screen.queryByText("API key saved.")).not.toBeInTheDocument();
+    expect(turnsInput.value).toBe("10");
+  });
 });
