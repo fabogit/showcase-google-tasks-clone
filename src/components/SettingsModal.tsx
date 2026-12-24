@@ -5,9 +5,12 @@ import {
   useState,
   useSyncExternalStore,
   type ChangeEvent,
+  type FormEvent,
   type ReactElement,
   type RefObject,
 } from "react";
+import { createKeyStore, type KeyStore, type KeyStoreState } from "../ai/keyStore";
+import { isGeminiModelId } from "../ai/transport";
 import {
   MAX_IMPORT_BYTES,
   exportWorkspaceBackup,
@@ -16,6 +19,16 @@ import {
 } from "../domain/portability";
 import { selectPrunableCompletedTasks, type PruningPolicy } from "../domain/pruning";
 import type { WorkspaceSnapshotV2 } from "../domain/types";
+import {
+  DEFAULT_AI_SETTINGS,
+  MAX_AI_HISTORY_TURNS,
+  MIN_AI_HISTORY_TURNS,
+  clampHistoryTurns,
+  isApiKeyStorageMode,
+  isLocalKeyTtl,
+  type AiSettings,
+  type AiSettingsPatch,
+} from "../hooks/useAiSettings";
 import { isThemePreference, type ThemePreference } from "../hooks/useTheme";
 import {
   PRUNING_POLICY_STORAGE_KEY,
@@ -48,6 +61,12 @@ export interface SettingsModalProps {
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
   readonly storage?: Storage | null;
   readonly now?: () => number;
+  readonly aiSettings?: AiSettings;
+  readonly onUpdateAiSettings?: (patch: AiSettingsPatch) => void;
+  readonly keyStore?: KeyStore;
+  readonly keyStoreState?: KeyStoreState;
+  readonly onKeyStoreChange?: () => void;
+  readonly initialFocusSection?: "ai";
 }
 
 interface PendingImportPreview {
@@ -247,9 +266,25 @@ function buildPresetOptions(presets: readonly number[], current: number): number
   return [...presets, current].sort((a, b) => a - b);
 }
 
+function formatKeyStatusBadge(state: KeyStoreState): string {
+  if (!state.hasKey) {
+    return "Not configured";
+  }
+  if (state.mode === "session") {
+    return "Session only";
+  }
+  if (state.mode === "memory") {
+    return "Memory only";
+  }
+  if (state.expiresAt !== null) {
+    return `Saved locally · expires ${formatBackupTimestamp(state.expiresAt)}`;
+  }
+  return "Saved locally";
+}
+
 /**
  * Unified accessible Settings dialog organized in independent sections:
- * Appearance, Data & Backup, Cleanup, and Storage & Maintenance.
+ * Appearance, Data & Backup, Cleanup, AI Assistant, and Storage & Maintenance.
  */
 export function SettingsModal({
   themePreference,
@@ -267,12 +302,19 @@ export function SettingsModal({
   returnFocusRef,
   storage,
   now = defaultNow,
+  aiSettings,
+  onUpdateAiSettings,
+  keyStore,
+  keyStoreState,
+  onKeyStoreChange,
+  initialFocusSection,
 }: SettingsModalProps): ReactElement {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const importTriggerRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pruningModeSelectRef = useRef<HTMLSelectElement>(null);
+  const apiKeyInputRef = useRef<HTMLInputElement>(null);
   const resetTriggerRef = useRef<HTMLButtonElement>(null);
   const shouldRefocusResetTriggerRef = useRef(false);
   const shouldRefocusImportTriggerRef = useRef(false);
@@ -284,6 +326,21 @@ export function SettingsModal({
 
   const usageStore = useMemo(() => createStorageUsageStore(storage), [storage]);
   const usage = useSyncExternalStore(usageStore.subscribe, usageStore.getSnapshot);
+
+  const [fallbackKeyStore] = useState<KeyStore>(() => createKeyStore());
+  const effectiveKeyStore = keyStore ?? fallbackKeyStore;
+  const [fallbackKeyStoreState, setFallbackKeyStoreState] = useState<KeyStoreState>(() =>
+    effectiveKeyStore.getState(),
+  );
+  const [fallbackAiSettings, setFallbackAiSettings] = useState<AiSettings>(DEFAULT_AI_SETTINGS);
+  const effectiveAiSettings = aiSettings ?? fallbackAiSettings;
+  const effectiveKeyState = keyStoreState ?? fallbackKeyStoreState;
+
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [aiKeyError, setAiKeyError] = useState<string | null>(null);
+  const [aiKeyFeedback, setAiKeyFeedback] = useState<string | null>(null);
+  const [historyDraft, setHistoryDraft] = useState<string | null>(null);
 
   const [isConfirmingReset, setIsConfirmingReset] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
@@ -321,11 +378,16 @@ export function SettingsModal({
 
   useEffect(() => {
     mountedRef.current = true;
-    closeButtonRef.current?.focus();
+    if (initialFocusSection === "ai" && apiKeyInputRef.current) {
+      apiKeyInputRef.current.scrollIntoView?.({ block: "center" });
+      apiKeyInputRef.current.focus();
+    } else {
+      closeButtonRef.current?.focus();
+    }
     return () => {
       mountedRef.current = false;
     };
-  }, []);
+  }, [initialFocusSection]);
 
   useEffect(() => {
     usageStore.syncVersion(persistVersion);
@@ -585,6 +647,97 @@ export function SettingsModal({
     shouldRecoverFocusRef.current = true;
     deleteAllBackups(storage);
     usageStore.refresh();
+  };
+
+  const applyAiSettingsPatch = (patch: AiSettingsPatch) => {
+    if (onUpdateAiSettings) {
+      onUpdateAiSettings(patch);
+    } else {
+      setFallbackAiSettings((prev) => ({ ...prev, ...patch }));
+    }
+  };
+
+  const notifyKeyStoreChange = () => {
+    if (onKeyStoreChange) {
+      onKeyStoreChange();
+    } else {
+      setFallbackKeyStoreState(effectiveKeyStore.getState());
+    }
+  };
+
+  const handleSaveApiKey = (event: FormEvent) => {
+    event.preventDefault();
+    setAiKeyError(null);
+    setAiKeyFeedback(null);
+    const result = effectiveKeyStore.saveKey(apiKeyDraft, {
+      mode: effectiveAiSettings.storageMode,
+      ttl: effectiveAiSettings.localTtl,
+    });
+    if (!result.ok) {
+      setAiKeyError(result.reason);
+      return;
+    }
+    setApiKeyDraft("");
+    setShowApiKey(false);
+    setAiKeyFeedback(
+      result.persisted || result.mode === "memory"
+        ? "API key saved."
+        : "API key kept in memory for this tab because browser storage was unavailable.",
+    );
+    notifyKeyStoreChange();
+  };
+
+  const handleClearApiKey = () => {
+    setAiKeyError(null);
+    // Move focus proactively before the button becomes disabled so neither browsers nor jsdom
+    // focusFixup can drop focus to document.body asynchronously.
+    apiKeyInputRef.current?.focus();
+    effectiveKeyStore.clearKey();
+    setApiKeyDraft("");
+    setShowApiKey(false);
+    setAiKeyFeedback("API key cleared.");
+    notifyKeyStoreChange();
+  };
+
+  const handleAiStorageModeChange = (rawMode: string) => {
+    if (!isApiKeyStorageMode(rawMode)) {
+      return;
+    }
+    setAiKeyError(null);
+    setAiKeyFeedback(null);
+    effectiveKeyStore.setMode(rawMode, { ttl: effectiveAiSettings.localTtl });
+    applyAiSettingsPatch({ storageMode: rawMode });
+    notifyKeyStoreChange();
+  };
+
+  const handleAiLocalTtlChange = (rawTtl: string) => {
+    if (!isLocalKeyTtl(rawTtl)) {
+      return;
+    }
+    setAiKeyError(null);
+    setAiKeyFeedback(null);
+    effectiveKeyStore.setMode("local", { ttl: rawTtl });
+    applyAiSettingsPatch({ localTtl: rawTtl });
+    notifyKeyStoreChange();
+  };
+
+  const handleHistoryTurnsChange = (rawValue: string) => {
+    setHistoryDraft(rawValue);
+    const parsed = Number(rawValue);
+    if (rawValue.trim() !== "" && Number.isFinite(parsed)) {
+      applyAiSettingsPatch({ maxHistoryTurns: clampHistoryTurns(parsed) });
+    }
+  };
+
+  const handleHistoryTurnsBlur = () => {
+    if (historyDraft === null) {
+      return;
+    }
+    const parsed = Number(historyDraft);
+    if (historyDraft.trim() !== "" && Number.isFinite(parsed)) {
+      applyAiSettingsPatch({ maxHistoryTurns: clampHistoryTurns(parsed) });
+    }
+    setHistoryDraft(null);
   };
 
   const handleConfirmReset = async () => {
@@ -877,6 +1030,150 @@ export function SettingsModal({
                   Prune now
                 </button>
               </div>
+            </div>
+          </section>
+
+          <section className="settings-modal-section" aria-labelledby="settings-ai-heading">
+            <div className="settings-subsection-header">
+              <h3 id="settings-ai-heading">AI Assistant</h3>
+              <span
+                className={`settings-ai-status ${effectiveKeyState.hasKey ? "settings-ai-status--configured" : ""}`}
+              >
+                {formatKeyStatusBadge(effectiveKeyState)}
+              </span>
+            </div>
+
+            <p className="settings-section-note">
+              Requests are sent directly from your browser to{" "}
+              <code>generativelanguage.googleapis.com</code> with <code>store: false</code> (no
+              server-side conversation retention). Bring your own free-tier Gemini API key from{" "}
+              <a href="https://aistudio.google.com" target="_blank" rel="noreferrer">
+                aistudio.google.com
+              </a>
+              .
+            </p>
+
+            <form className="settings-ai-key-form" onSubmit={handleSaveApiKey}>
+              <label htmlFor="settings-ai-api-key" className="settings-ai-label">
+                Gemini API key
+              </label>
+              <div className="settings-ai-key-row">
+                <input
+                  ref={apiKeyInputRef}
+                  id="settings-ai-api-key"
+                  type={showApiKey ? "text" : "password"}
+                  className="settings-ai-input"
+                  value={apiKeyDraft}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="Enter your Gemini API key"
+                  onChange={(event) => setApiKeyDraft(event.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  aria-label={showApiKey ? "Hide API key" : "Show API key"}
+                  aria-pressed={showApiKey}
+                  onClick={() => setShowApiKey((prev) => !prev)}
+                >
+                  {showApiKey ? "Hide" : "Show"}
+                </button>
+              </div>
+
+              <div className="settings-actions-row">
+                <button type="submit" className="btn-primary">
+                  Save key
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={handleClearApiKey}
+                  disabled={!effectiveKeyState.hasKey}
+                >
+                  Clear key now
+                </button>
+              </div>
+            </form>
+
+            {aiKeyError ? (
+              <div className="settings-notice settings-notice--error" role="alert">
+                {aiKeyError}
+              </div>
+            ) : null}
+
+            {aiKeyFeedback ? (
+              <output className="settings-ai-feedback">{aiKeyFeedback}</output>
+            ) : null}
+
+            <div className="settings-row">
+              <label htmlFor="settings-ai-model-select">Model</label>
+              <select
+                id="settings-ai-model-select"
+                className="settings-select"
+                value={effectiveAiSettings.model}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  if (isGeminiModelId(value)) {
+                    applyAiSettingsPatch({ model: value });
+                  }
+                }}
+              >
+                <option value="gemini-helium">Gemini Helium (Default · Free Tier)</option>
+                <option value="gemini-3.5-flash-lite">
+                  Gemini 3.5 Flash-Lite (Fast · Free Tier)
+                </option>
+              </select>
+            </div>
+
+            <div className="settings-row">
+              <label htmlFor="settings-ai-storage-mode-select">Key storage mode</label>
+              <select
+                id="settings-ai-storage-mode-select"
+                className="settings-select"
+                value={effectiveAiSettings.storageMode}
+                onChange={(event) => handleAiStorageModeChange(event.target.value)}
+              >
+                <option value="session">Session (cleared on tab close)</option>
+                <option value="memory">Memory only (RAM)</option>
+                <option value="local">Local storage (persistent, opt-in)</option>
+              </select>
+            </div>
+
+            {effectiveAiSettings.storageMode === "local" ? (
+              <>
+                <div className="settings-row">
+                  <label htmlFor="settings-ai-local-ttl-select">Local key TTL</label>
+                  <select
+                    id="settings-ai-local-ttl-select"
+                    className="settings-select"
+                    value={effectiveAiSettings.localTtl}
+                    onChange={(event) => handleAiLocalTtlChange(event.target.value)}
+                  >
+                    <option value="24h">24 hours</option>
+                    <option value="7d">7 days</option>
+                    <option value="30d">30 days</option>
+                  </select>
+                </div>
+                <output className="settings-notice settings-notice--warning">
+                  Security note: Client-side TTL is operational hygiene to limit accidental
+                  persistence on shared machines, not protection against XSS attacks.
+                </output>
+              </>
+            ) : null}
+
+            <div className="settings-row">
+              <label htmlFor="settings-ai-history-turns">History turn limit</label>
+              <input
+                id="settings-ai-history-turns"
+                type="number"
+                className="settings-ai-number-input"
+                min={MIN_AI_HISTORY_TURNS}
+                max={MAX_AI_HISTORY_TURNS}
+                step={1}
+                value={historyDraft ?? String(effectiveAiSettings.maxHistoryTurns)}
+                onChange={(event) => handleHistoryTurnsChange(event.target.value)}
+                onBlur={handleHistoryTurnsBlur}
+              />
             </div>
           </section>
 

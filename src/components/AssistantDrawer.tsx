@@ -1,0 +1,611 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactElement,
+  type RefObject,
+} from "react";
+import {
+  runAgentTurn,
+  type RunAgentTurnRequest,
+  type RunAgentTurnResult,
+  type ToolActivityEvent,
+} from "../ai/agentEngine";
+import type { ChangePlan } from "../ai/changePlan";
+import { createGeminiTransport } from "../ai/geminiTransport";
+import type { KeyStore, KeyStoreState } from "../ai/keyStore";
+import {
+  AgentTransportError,
+  GEMINI_MODEL_CONFIGS,
+  redactApiKeys,
+  type AgentStep,
+  type AgentTransport,
+} from "../ai/transport";
+import type { WorkspaceSnapshotV2 } from "../domain/types";
+import type { BatchableWorkspaceAction } from "../domain/workspaceReducer";
+import type { AiSettings } from "../hooks/useAiSettings";
+import { useMediaQuery } from "../hooks/useMediaQuery";
+import { createId } from "../utils/id";
+import { CloseIcon, RefreshIcon, SendIcon, SettingsIcon, SparklesIcon, StopIcon } from "./Icons";
+import { StagedDiffCard } from "./StagedDiffCard";
+
+/** Must match the `@media (max-width: 840px)` drawer breakpoint in App.css. */
+const MOBILE_DRAWER_MEDIA_QUERY = "(max-width: 840px)";
+
+export interface AssistantChatMessage {
+  readonly id: string;
+  readonly role: "user" | "assistant" | "system";
+  readonly text: string;
+}
+
+export interface QuickActionItem {
+  readonly id: string;
+  readonly label: string;
+  readonly prompt: string;
+}
+
+export const QUICK_ACTIONS: readonly QuickActionItem[] = [
+  {
+    id: "brain-dump",
+    label: "Brain-dump to tasks",
+    prompt:
+      "Turn my upcoming brain-dump into structured tasks and propose them in a change plan. Ask me for the notes if I haven't shared them yet.",
+  },
+  {
+    id: "break-down",
+    label: "Break down a task",
+    prompt:
+      "Inspect my active tasks and suggest breaking a complex task down into concrete 1-level subtasks using propose_workspace_changes.",
+  },
+  {
+    id: "reschedule-overdue",
+    label: "Reschedule overdue",
+    prompt:
+      "Check my overdue tasks and propose updated due dates starting today using propose_workspace_changes.",
+  },
+  {
+    id: "daily-summary",
+    label: "Daily summary",
+    prompt:
+      "Give me a concise daily summary of my overdue, due-today, upcoming, and starred tasks.",
+  },
+];
+
+export interface AssistantDrawerProps {
+  readonly workspaceSnapshot: WorkspaceSnapshotV2;
+  readonly aiSettings: AiSettings;
+  readonly keyStore: KeyStore;
+  readonly keyStoreState: KeyStoreState;
+  readonly onKeyStoreStateSync: () => void;
+  readonly transport?: AgentTransport;
+  readonly messages: readonly AssistantChatMessage[];
+  readonly onMessagesChange: (messages: readonly AssistantChatMessage[]) => void;
+  readonly history: readonly AgentStep[];
+  readonly onHistoryChange: (history: readonly AgentStep[]) => void;
+  readonly stagedPlan: ChangePlan | null;
+  readonly onStagedPlanChange: (plan: ChangePlan | null) => void;
+  readonly onApplyChangePlan: (
+    actions: readonly BatchableWorkspaceAction[],
+    summary: string,
+  ) => void;
+  readonly onOpenAiSettings: () => void;
+  readonly onClose: () => void;
+  readonly returnFocusRef?: RefObject<HTMLElement | null>;
+  readonly isSettingsOpen?: boolean;
+}
+
+function formatToolActivityLabel(event: ToolActivityEvent): string {
+  const statusSuffix = event.status === "error" ? " (retry needed)" : "";
+  switch (event.toolName) {
+    case "list_lists":
+      return `Inspecting lists…${statusSuffix}`;
+    case "get_tasks":
+      return `Reading tasks…${statusSuffix}`;
+    case "search_tasks":
+      return `Searching tasks…${statusSuffix}`;
+    case "get_overdue_and_upcoming":
+      return `Checking overdue and upcoming tasks…${statusSuffix}`;
+    case "propose_workspace_changes":
+      return `Drafting proposed changes…${statusSuffix}`;
+    default:
+      return `Running ${event.toolName}…${statusSuffix}`;
+  }
+}
+
+export function formatAgentErrorMessage(error: unknown, apiKey?: string): string {
+  if (error instanceof AgentTransportError) {
+    switch (error.code) {
+      case "INVALID_API_KEY":
+        return "API key was rejected (401). Check your Gemini API key in Settings.";
+      case "PERMISSION_DENIED":
+        return "Access was denied (403). Verify that your Gemini API key has access to the selected model.";
+      case "RATE_LIMITED":
+        return "Rate limit reached (429). Wait a moment and try again.";
+      case "OFFLINE":
+        return "You appear to be offline. Reconnect to the internet and try again.";
+      case "TIMEOUT":
+        return "The request timed out. Please try again.";
+      case "ABORTED":
+        return "Request stopped.";
+      case "SERVER_ERROR":
+        return "The Gemini service returned a server error. Please try again shortly.";
+      case "BAD_REQUEST":
+        return "The request could not be processed. Try rephrasing your prompt.";
+      case "INVALID_RESPONSE":
+        return "Received an unexpected response from Gemini. Please try again.";
+      case "NETWORK_ERROR":
+        return "A network error occurred while contacting Gemini. Check your connection and try again.";
+    }
+  }
+
+  const rawMessage = error instanceof Error ? error.message : "An unexpected error occurred.";
+  return redactApiKeys(rawMessage, apiKey);
+}
+
+type TurnExecutionOutcome =
+  | { readonly ok: true; readonly result: RunAgentTurnResult }
+  | { readonly ok: false; readonly error: unknown };
+
+async function executeAgentTurnSafely(request: RunAgentTurnRequest): Promise<TurnExecutionOutcome> {
+  try {
+    const result = await runAgentTurn(request);
+    return { ok: true, result };
+  } catch (error: unknown) {
+    return { ok: false, error };
+  }
+}
+
+/**
+ * Lazy-loaded AI Assistant drawer providing transparent BYOK onboarding,
+ * streaming Two-Phase Gemini conversations, live tool activity indicators,
+ * abort control, and interactive `StagedDiffCard` review before mutation.
+ */
+export function AssistantDrawer({
+  workspaceSnapshot,
+  aiSettings,
+  keyStore,
+  keyStoreState,
+  onKeyStoreStateSync,
+  transport,
+  messages,
+  onMessagesChange,
+  history,
+  onHistoryChange,
+  stagedPlan,
+  onStagedPlanChange,
+  onApplyChangePlan,
+  onOpenAiSettings,
+  onClose,
+  returnFocusRef,
+  isSettingsOpen = false,
+}: AssistantDrawerProps): ReactElement {
+  const isMobile = useMediaQuery(MOBILE_DRAWER_MEDIA_QUERY);
+  const drawerRef = useRef<HTMLDialogElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const configureButtonRef = useRef<HTMLButtonElement>(null);
+  const feedEndRef = useRef<HTMLDivElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const requestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  const [inputValue, setInputValue] = useState("");
+  const [isRunning, setIsRunning] = useState(false);
+  const [streamingText, setStreamingText] = useState("");
+  const [toolActivity, setToolActivity] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const defaultTransport = useMemo(() => createGeminiTransport(), []);
+  const activeTransport = transport ?? defaultTransport;
+  const modelConfig = GEMINI_MODEL_CONFIGS[aiSettings.model];
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestIdRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isSettingsOpen) {
+      return;
+    }
+    if (keyStoreState.hasKey) {
+      composerRef.current?.focus();
+    } else {
+      configureButtonRef.current?.focus();
+    }
+  }, [isSettingsOpen, keyStoreState.hasKey]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape" && !isSettingsOpen && !event.defaultPrevented) {
+        event.preventDefault();
+        onClose();
+        returnFocusRef?.current?.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isSettingsOpen, onClose, returnFocusRef]);
+
+  useEffect(() => {
+    feedEndRef.current?.scrollIntoView?.({ block: "end" });
+  }, [messages.length, streamingText, stagedPlan]);
+
+  const closeAndReturnFocus = () => {
+    onClose();
+    returnFocusRef?.current?.focus();
+  };
+
+  const handleStop = () => {
+    abortControllerRef.current?.abort();
+  };
+
+  const handleNewChat = () => {
+    requestIdRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setIsRunning(false);
+    setStreamingText("");
+    setToolActivity(null);
+    setErrorBanner(null);
+    setInputValue("");
+    onMessagesChange([]);
+    onHistoryChange([]);
+    onStagedPlanChange(null);
+    composerRef.current?.focus();
+  };
+
+  const submitPrompt = async (rawPrompt: string) => {
+    const prompt = rawPrompt.trim();
+    if (prompt.length === 0 || isRunning) {
+      return;
+    }
+
+    const apiKey = keyStore.getKey();
+    if (apiKey === null) {
+      onKeyStoreStateSync();
+      return;
+    }
+
+    const requestId = requestIdRef.current + 1;
+    requestIdRef.current = requestId;
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const userMessage: AssistantChatMessage = {
+      id: createId(),
+      role: "user",
+      text: prompt,
+    };
+    const nextMessages = [...messages, userMessage];
+    onMessagesChange(nextMessages);
+    setInputValue("");
+    setErrorBanner(null);
+    setStreamingText("");
+    setToolActivity(null);
+    setIsRunning(true);
+
+    const outcome = await executeAgentTurnSafely({
+      transport: activeTransport,
+      apiKey,
+      model: aiSettings.model,
+      snapshot: workspaceSnapshot,
+      userMessage: prompt,
+      history,
+      maxHistoryTurns: aiSettings.maxHistoryTurns,
+      signal: controller.signal,
+      onTextDelta: (delta) => {
+        if (!mountedRef.current || requestIdRef.current !== requestId) {
+          return;
+        }
+        setStreamingText((prev) => prev + delta);
+      },
+      onToolActivity: (event) => {
+        if (!mountedRef.current || requestIdRef.current !== requestId) {
+          return;
+        }
+        setToolActivity(formatToolActivityLabel(event));
+      },
+    });
+
+    if (!mountedRef.current || requestIdRef.current !== requestId) {
+      return;
+    }
+
+    abortControllerRef.current = null;
+    setIsRunning(false);
+    setToolActivity(null);
+    setStreamingText("");
+
+    if (!outcome.ok) {
+      setErrorBanner(formatAgentErrorMessage(outcome.error, apiKey));
+      return;
+    }
+
+    onHistoryChange(outcome.result.history);
+
+    if (outcome.result.proposedPlan !== null) {
+      onStagedPlanChange(outcome.result.proposedPlan);
+    }
+
+    const assistantText =
+      outcome.result.outputText.trim().length > 0
+        ? outcome.result.outputText
+        : outcome.result.proposedPlan !== null
+          ? `I drafted a proposed change plan: "${outcome.result.proposedPlan.summary}". Review and confirm below before anything is changed.`
+          : "";
+
+    if (assistantText.length > 0) {
+      onMessagesChange([
+        ...nextMessages,
+        {
+          id: createId(),
+          role: "assistant",
+          text: assistantText,
+        },
+      ]);
+    }
+  };
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    void submitPrompt(inputValue);
+  };
+
+  const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void submitPrompt(inputValue);
+    }
+  };
+
+  const handleApplyPlan = (
+    selectedActions: readonly BatchableWorkspaceAction[],
+    summary: string,
+  ) => {
+    onApplyChangePlan(selectedActions, summary);
+    onStagedPlanChange(null);
+    const count = selectedActions.length;
+    const notice: AssistantChatMessage = {
+      id: createId(),
+      role: "system",
+      text: `Applied "${summary}" (${count} change${count === 1 ? "" : "s"}). Use Undo to revert.`,
+    };
+    onMessagesChange([...messages, notice]);
+  };
+
+  const handleDiscardPlan = () => {
+    onStagedPlanChange(null);
+    const notice: AssistantChatMessage = {
+      id: createId(),
+      role: "system",
+      text: "Discarded proposed changes.",
+    };
+    onMessagesChange([...messages, notice]);
+  };
+
+  return (
+    <>
+      {isMobile ? (
+        <button
+          type="button"
+          className="assistant-scrim"
+          onClick={closeAndReturnFocus}
+          aria-label="Close AI Assistant overlay"
+        />
+      ) : null}
+
+      <dialog
+        ref={drawerRef}
+        open
+        className="assistant-drawer"
+        aria-label="AI Assistant"
+        aria-modal={isMobile ? "true" : undefined}
+        tabIndex={-1}
+      >
+        <div className="assistant-header">
+          <div className="assistant-header-title">
+            <SparklesIcon size={18} className="assistant-header-icon" />
+            <h2>AI Assistant</h2>
+            {keyStoreState.hasKey ? (
+              <span className="assistant-model-badge">{modelConfig.label}</span>
+            ) : null}
+          </div>
+          <div className="assistant-header-actions">
+            {keyStoreState.hasKey ? (
+              <button
+                type="button"
+                className="icon-button icon-button-sm"
+                onClick={handleNewChat}
+                aria-label="New chat"
+                title="New chat"
+              >
+                <RefreshIcon size={16} />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="icon-button icon-button-sm"
+              onClick={onOpenAiSettings}
+              aria-label="Open AI Assistant settings"
+              title="AI Assistant settings"
+            >
+              <SettingsIcon size={17} />
+            </button>
+            <button
+              type="button"
+              className="icon-button icon-button-sm"
+              onClick={closeAndReturnFocus}
+              aria-label="Close AI Assistant"
+              title="Close AI Assistant (Esc)"
+            >
+              <CloseIcon size={18} />
+            </button>
+          </div>
+        </div>
+
+        {!keyStoreState.hasKey ? (
+          <div className="assistant-onboarding">
+            <SparklesIcon size={28} className="assistant-onboarding-icon" />
+            <h3>Connect your Gemini API key</h3>
+            <p>
+              This assistant uses Bring Your Own Key (BYOK) with no proxy server and no fake mock
+              responses. Create a free-tier Gemini API key at{" "}
+              <a href="https://aistudio.google.com" target="_blank" rel="noreferrer">
+                aistudio.google.com
+              </a>
+              .
+            </p>
+            <ul className="assistant-onboarding-list">
+              <li>
+                Requests go directly from your browser to{" "}
+                <code>generativelanguage.googleapis.com</code>.
+              </li>
+              <li>
+                All turns run statelessly with <code>store: false</code> (no server-side
+                conversation retention).
+              </li>
+              <li>
+                Keys default to <strong>session-only</strong> storage and are cleared when the tab
+                closes.
+              </li>
+              <li>Every proposed workspace edit requires your review and confirmation.</li>
+            </ul>
+            <button
+              ref={configureButtonRef}
+              type="button"
+              className="btn-primary"
+              onClick={onOpenAiSettings}
+            >
+              Configure API key
+            </button>
+          </div>
+        ) : (
+          <div className="assistant-body">
+            <div className="assistant-quick-actions" aria-label="Quick actions">
+              {QUICK_ACTIONS.map((action) => (
+                <button
+                  key={action.id}
+                  type="button"
+                  className="assistant-quick-chip"
+                  disabled={isRunning}
+                  onClick={() => void submitPrompt(action.prompt)}
+                >
+                  {action.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="assistant-feed" aria-label="Conversation">
+              {messages.length === 0 && !isRunning && stagedPlan === null && !errorBanner ? (
+                <p className="assistant-empty">
+                  Ask the assistant to summarize your tasks, brainstorm next steps, or propose
+                  workspace edits for review.
+                </p>
+              ) : null}
+
+              {messages.map((message) => (
+                <div
+                  key={message.id}
+                  className={`assistant-message assistant-message--${message.role}`}
+                >
+                  <span className="assistant-message-role">
+                    {message.role === "user"
+                      ? "You"
+                      : message.role === "assistant"
+                        ? "Assistant"
+                        : "Notice"}
+                  </span>
+                  <p className="assistant-message-text">{message.text}</p>
+                </div>
+              ))}
+
+              {streamingText.length > 0 ? (
+                <div className="assistant-message assistant-message--assistant assistant-message--streaming">
+                  <span className="assistant-message-role">Assistant</span>
+                  <p className="assistant-message-text">{streamingText}</p>
+                </div>
+              ) : null}
+
+              {toolActivity !== null ? (
+                <div className="assistant-tool-status" aria-live="polite">
+                  {toolActivity}
+                </div>
+              ) : isRunning && streamingText.length === 0 ? (
+                <div className="assistant-tool-status" aria-live="polite">
+                  Thinking…
+                </div>
+              ) : null}
+
+              {errorBanner !== null ? (
+                <div className="assistant-error-banner" role="alert">
+                  {errorBanner}
+                </div>
+              ) : null}
+
+              {stagedPlan !== null ? (
+                <StagedDiffCard
+                  key={stagedPlan.id}
+                  plan={stagedPlan}
+                  workspaceSnapshot={workspaceSnapshot}
+                  onApply={handleApplyPlan}
+                  onDiscard={handleDiscardPlan}
+                />
+              ) : null}
+
+              <div ref={feedEndRef} />
+            </div>
+
+            <form className="assistant-composer" onSubmit={handleSubmit}>
+              <textarea
+                ref={composerRef}
+                className="assistant-composer-input"
+                rows={2}
+                value={inputValue}
+                disabled={isRunning}
+                placeholder="Ask about your tasks or propose changes…"
+                aria-label="Ask AI Assistant"
+                onChange={(event) => setInputValue(event.target.value)}
+                onKeyDown={handleComposerKeyDown}
+              />
+              <div className="assistant-composer-actions">
+                {isRunning ? (
+                  <button
+                    type="button"
+                    className="btn-secondary assistant-stop-button"
+                    onClick={handleStop}
+                  >
+                    <StopIcon size={14} />
+                    <span>Stop</span>
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    className="btn-primary assistant-send-button"
+                    disabled={inputValue.trim().length === 0}
+                    aria-label="Send message"
+                  >
+                    <SendIcon size={16} />
+                    <span>Send</span>
+                  </button>
+                )}
+              </div>
+            </form>
+          </div>
+        )}
+      </dialog>
+    </>
+  );
+}
+
+export default AssistantDrawer;

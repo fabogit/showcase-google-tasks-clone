@@ -1,0 +1,555 @@
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useRef, useState } from "react";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import type { ChangePlan } from "../ai/changePlan";
+import { createKeyStore, type KeyStore } from "../ai/keyStore";
+import {
+  AgentTransportError,
+  type AgentStep,
+  type AgentTransport,
+  type AgentTransportRequest,
+  type AgentTransportResponse,
+} from "../ai/transport";
+import { WORKSPACE_SCHEMA_VERSION, type WorkspaceSnapshotV2 } from "../domain/types";
+import type { BatchableWorkspaceAction } from "../domain/workspaceReducer";
+import { DEFAULT_AI_SETTINGS } from "../hooks/useAiSettings";
+import { AssistantDrawer, QUICK_ACTIONS, type AssistantChatMessage } from "./AssistantDrawer";
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    key(index: number) {
+      return [...store.keys()][index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, value);
+    },
+  };
+}
+
+function createConfiguredKeyStore(apiKey = "AIzaSecretTestKey1234567890"): KeyStore {
+  const store = createKeyStore({
+    sessionStorage: createMemoryStorage(),
+    localStorage: createMemoryStorage(),
+  });
+  store.saveKey(apiKey, { mode: "session" });
+  return store;
+}
+
+const baseSnapshot: WorkspaceSnapshotV2 = {
+  schemaVersion: WORKSPACE_SCHEMA_VERSION,
+  updatedAt: 1_000,
+  lists: [
+    {
+      id: "list-1",
+      title: "My Tasks",
+      sortMode: "manual",
+      createdAt: 100,
+      updatedAt: 100,
+    },
+  ],
+  tasks: [
+    {
+      id: "task-1",
+      listId: "list-1",
+      parentId: null,
+      title: "Draft proposal",
+      notes: "",
+      dueDate: null,
+      isCompleted: false,
+      isStarred: false,
+      position: 0,
+      createdAt: 100,
+      updatedAt: 100,
+      completedAt: null,
+    },
+  ],
+};
+
+function createSamplePlan(overrides?: Partial<ChangePlan>): ChangePlan {
+  return {
+    id: "plan-1",
+    summary: "Organize tasks",
+    baseUpdatedAt: 1_000,
+    riskTier: "DESTRUCTIVE",
+    createdAt: 1_100,
+    items: [
+      {
+        id: "item-1",
+        description: 'Create task "Buy milk" in "My Tasks"',
+        riskTier: "SAFE",
+        selectedByDefault: true,
+        action: {
+          type: "ADD_TASK",
+          id: "new-task-1",
+          listId: "list-1",
+          title: "Buy milk",
+        },
+      },
+      {
+        id: "item-2",
+        description: 'Update task "Draft proposal"',
+        riskTier: "MUTATIVE",
+        selectedByDefault: true,
+        action: {
+          type: "UPDATE_TASK",
+          taskId: "task-1",
+          patch: { notes: "Add timeline" },
+        },
+      },
+      {
+        id: "item-3",
+        description: 'Delete task "Draft proposal"',
+        riskTier: "DESTRUCTIVE",
+        selectedByDefault: true,
+        action: {
+          type: "DELETE_TASK",
+          taskId: "task-1",
+        },
+      },
+    ],
+    ...overrides,
+  };
+}
+
+class FakeTransport implements AgentTransport {
+  readonly requests: AgentTransportRequest[] = [];
+  private cursor = 0;
+
+  constructor(
+    private readonly handlers: readonly ((
+      request: AgentTransportRequest,
+    ) => Promise<AgentTransportResponse>)[],
+  ) {}
+
+  async createTurn(request: AgentTransportRequest): Promise<AgentTransportResponse> {
+    this.requests.push({ ...request, steps: [...request.steps] });
+    const handler = this.handlers[this.cursor];
+    if (!handler) {
+      throw new Error(`No handler registered for request index ${this.cursor}`);
+    }
+    this.cursor += 1;
+    return handler(request);
+  }
+}
+
+interface HarnessProps {
+  readonly keyStore: KeyStore;
+  readonly transport: AgentTransport;
+  readonly workspaceSnapshot?: WorkspaceSnapshotV2;
+  readonly initialMessages?: readonly AssistantChatMessage[];
+  readonly initialHistory?: readonly AgentStep[];
+  readonly initialPlan?: ChangePlan | null;
+  readonly isSettingsOpen?: boolean;
+  readonly onApplyChangePlan?: (
+    actions: readonly BatchableWorkspaceAction[],
+    summary: string,
+  ) => void;
+  readonly onOpenAiSettings?: () => void;
+  readonly onClose?: () => void;
+}
+
+function DrawerHarness({
+  keyStore,
+  transport,
+  workspaceSnapshot = baseSnapshot,
+  initialMessages = [],
+  initialHistory = [],
+  initialPlan = null,
+  isSettingsOpen = false,
+  onApplyChangePlan = () => {},
+  onOpenAiSettings = () => {},
+  onClose = () => {},
+}: HarnessProps) {
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [messages, setMessages] = useState<readonly AssistantChatMessage[]>(initialMessages);
+  const [history, setHistory] = useState<readonly AgentStep[]>(initialHistory);
+  const [stagedPlan, setStagedPlan] = useState<ChangePlan | null>(initialPlan);
+  const [keyStoreState, setKeyStoreState] = useState(() => keyStore.getState());
+
+  return (
+    <>
+      <button ref={triggerRef} type="button">
+        Toggle AI Assistant
+      </button>
+      <AssistantDrawer
+        workspaceSnapshot={workspaceSnapshot}
+        aiSettings={DEFAULT_AI_SETTINGS}
+        keyStore={keyStore}
+        keyStoreState={keyStoreState}
+        onKeyStoreStateSync={() => setKeyStoreState(keyStore.getState())}
+        transport={transport}
+        messages={messages}
+        onMessagesChange={setMessages}
+        history={history}
+        onHistoryChange={setHistory}
+        stagedPlan={stagedPlan}
+        onStagedPlanChange={setStagedPlan}
+        onApplyChangePlan={onApplyChangePlan}
+        onOpenAiSettings={onOpenAiSettings}
+        onClose={onClose}
+        returnFocusRef={triggerRef}
+        isSettingsOpen={isSettingsOpen}
+      />
+    </>
+  );
+}
+
+describe("AssistantDrawer", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("renders transparent BYOK onboarding when no API key is configured", async () => {
+    const user = userEvent.setup();
+    const keyStore = createKeyStore({
+      sessionStorage: createMemoryStorage(),
+      localStorage: createMemoryStorage(),
+    });
+    const onOpenAiSettings = vi.fn<() => void>();
+    const transport = new FakeTransport([]);
+
+    render(
+      <DrawerHarness
+        keyStore={keyStore}
+        transport={transport}
+        onOpenAiSettings={onOpenAiSettings}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "AI Assistant" });
+    expect(within(dialog).getByText(/aistudio\.google\.com/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/generativelanguage\.googleapis\.com/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/store: false/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/session-only/i)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Configure API key" }));
+    expect(onOpenAiSettings).toHaveBeenCalledTimes(1);
+    expect(transport.requests).toHaveLength(0);
+  });
+
+  it("renders all 4 quick actions when configured and triggers a turn when clicked", async () => {
+    const user = userEvent.setup();
+    const transport = new FakeTransport([
+      async (req) => {
+        req.onTextDelta?.("Here is your summary.");
+        return {
+          steps: [{ type: "model_text", text: "Here is your summary." }],
+          outputText: "Here is your summary.",
+          functionCalls: [],
+        };
+      },
+    ]);
+
+    render(<DrawerHarness keyStore={createConfiguredKeyStore()} transport={transport} />);
+
+    for (const action of QUICK_ACTIONS) {
+      expect(screen.getByRole("button", { name: action.label })).toBeInTheDocument();
+    }
+
+    await user.click(screen.getByRole("button", { name: "Daily summary" }));
+    expect(await screen.findByText("Here is your summary.")).toBeInTheDocument();
+    expect(transport.requests).toHaveLength(1);
+  });
+
+  it("streams text deltas, shows aria-live tool activity, and aborts via Stop", async () => {
+    const user = userEvent.setup();
+    let capturedSignal: AbortSignal | undefined;
+    let releaseSecondRound: (() => void) | null = null;
+
+    const transport = new FakeTransport([
+      async (req) => {
+        req.onTextDelta?.("Checking your tasks…");
+        return {
+          steps: [
+            {
+              type: "function_call",
+              id: "call-1",
+              name: "list_lists",
+              arguments: {},
+            },
+          ],
+          outputText: "Checking your tasks…",
+          functionCalls: [{ id: "call-1", name: "list_lists", arguments: {} }],
+        };
+      },
+      (req) => {
+        capturedSignal = req.signal;
+        req.onTextDelta?.("Partial answer");
+        return new Promise<AgentTransportResponse>((resolve, reject) => {
+          releaseSecondRound = () =>
+            resolve({
+              steps: [{ type: "model_text", text: "Done" }],
+              outputText: "Done",
+              functionCalls: [],
+            });
+          req.signal?.addEventListener("abort", () => {
+            reject(
+              new AgentTransportError("ABORTED", "Request was aborted.", { retryable: false }),
+            );
+          });
+        });
+      },
+    ]);
+
+    render(<DrawerHarness keyStore={createConfiguredKeyStore()} transport={transport} />);
+
+    await user.type(screen.getByLabelText("Ask AI Assistant"), "Inspect lists");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+
+    expect(await screen.findByText(/Partial answer/)).toBeInTheDocument();
+    expect(screen.getByText("Inspecting lists…")).toBeInTheDocument();
+    const stopButton = screen.getByRole("button", { name: "Stop" });
+    await user.click(stopButton);
+
+    await waitFor(() => expect(capturedSignal?.aborted).toBe(true));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Request stopped.");
+    expect(releaseSecondRound).not.toBeNull();
+  });
+
+  it("maps AgentTransportError codes to friendly banners without leaking API keys", async () => {
+    const user = userEvent.setup();
+    const secretKey = "AIzaVerySecretKey9876543210";
+    const cases = [
+      {
+        error: new AgentTransportError("INVALID_API_KEY", `bad key ${secretKey}`, {
+          status: 401,
+          retryable: false,
+        }),
+        expected: /401/,
+      },
+      {
+        error: new AgentTransportError("PERMISSION_DENIED", `denied ${secretKey}`, {
+          status: 403,
+          retryable: false,
+        }),
+        expected: /403/,
+      },
+      {
+        error: new AgentTransportError("RATE_LIMITED", "too many", {
+          status: 429,
+          retryable: true,
+        }),
+        expected: /429/,
+      },
+      {
+        error: new AgentTransportError("OFFLINE", "offline", { retryable: true }),
+        expected: /offline/i,
+      },
+      {
+        error: new AgentTransportError("TIMEOUT", "timeout", { retryable: true }),
+        expected: /timed out/i,
+      },
+      {
+        error: new AgentTransportError("SERVER_ERROR", "500", { status: 500, retryable: true }),
+        expected: /server error/i,
+      },
+    ];
+
+    const transport = new FakeTransport(
+      cases.map((entry) => async () => {
+        throw entry.error;
+      }),
+    );
+
+    render(<DrawerHarness keyStore={createConfiguredKeyStore(secretKey)} transport={transport} />);
+
+    for (const entry of cases) {
+      const composer = screen.getByLabelText("Ask AI Assistant");
+      await user.type(composer, "hello");
+      await user.click(screen.getByRole("button", { name: "Send message" }));
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(entry.expected);
+      expect(alert.textContent).not.toContain(secretKey);
+    }
+  });
+
+  it("resets conversation history and staged plan when New chat is clicked", async () => {
+    const user = userEvent.setup();
+    const transport = new FakeTransport([]);
+
+    render(
+      <DrawerHarness
+        keyStore={createConfiguredKeyStore()}
+        transport={transport}
+        initialMessages={[{ id: "m1", role: "user", text: "Previous question" }]}
+        initialHistory={[{ type: "user_input", text: "Previous question" }]}
+        initialPlan={createSamplePlan()}
+      />,
+    );
+
+    expect(screen.getByText("Previous question")).toBeInTheDocument();
+    expect(screen.getByText("Organize tasks")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+
+    expect(screen.queryByText("Previous question")).not.toBeInTheDocument();
+    expect(screen.queryByText("Organize tasks")).not.toBeInTheDocument();
+  });
+
+  it("supports partial checkbox selection, disables Apply when 0 selected, applies atomically, and discards cleanly", async () => {
+    const user = userEvent.setup();
+    const onApplyChangePlan =
+      vi.fn<(actions: readonly BatchableWorkspaceAction[], summary: string) => void>();
+
+    const { unmount } = render(
+      <DrawerHarness
+        keyStore={createConfiguredKeyStore()}
+        transport={new FakeTransport([])}
+        initialPlan={createSamplePlan()}
+        onApplyChangePlan={onApplyChangePlan}
+      />,
+    );
+
+    const card = screen.getByRole("region", { name: "Proposed changes: Organize tasks" });
+    const applyButton = within(card).getByRole("button", { name: "Apply" });
+    const item1 = within(card).getByLabelText('Create task "Buy milk" in "My Tasks"');
+    const item2 = within(card).getByLabelText('Update task "Draft proposal"');
+    const item3 = within(card).getByLabelText('Delete task "Draft proposal"');
+
+    expect(item1).toBeChecked();
+    expect(item2).toBeChecked();
+    expect(item3).toBeChecked();
+
+    // Uncheck the destructive delete item.
+    await user.click(item3);
+    expect(within(card).getByText("2 of 3 selected")).toBeInTheDocument();
+
+    // Uncheck remaining items -> Apply must be disabled when 0 selected.
+    await user.click(item1);
+    await user.click(item2);
+    expect(applyButton).toBeDisabled();
+
+    // Re-check only item 1 -> Apply sends only ADD_TASK.
+    await user.click(item1);
+    expect(applyButton).not.toBeDisabled();
+    await user.click(applyButton);
+
+    expect(onApplyChangePlan).toHaveBeenCalledTimes(1);
+    expect(onApplyChangePlan).toHaveBeenCalledWith(
+      [
+        {
+          type: "ADD_TASK",
+          id: "new-task-1",
+          listId: "list-1",
+          title: "Buy milk",
+        },
+      ],
+      "Organize tasks",
+    );
+    expect(screen.getByText(/Applied "Organize tasks" \(1 change\)/i)).toBeInTheDocument();
+    unmount();
+
+    // Discard clears the staged plan without invoking onApplyChangePlan.
+    const onDiscardApply =
+      vi.fn<(actions: readonly BatchableWorkspaceAction[], summary: string) => void>();
+    render(
+      <DrawerHarness
+        keyStore={createConfiguredKeyStore()}
+        transport={new FakeTransport([])}
+        initialPlan={createSamplePlan()}
+        onApplyChangePlan={onDiscardApply}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    expect(onDiscardApply).not.toHaveBeenCalled();
+    expect(screen.getByText("Discarded proposed changes.")).toBeInTheDocument();
+  });
+
+  it("shows stale workspace warning and highlights dry-run conflicts while disabling Apply", () => {
+    const staleSnapshot: WorkspaceSnapshotV2 = {
+      ...baseSnapshot,
+      updatedAt: 2_000,
+      tasks: [],
+    };
+    const plan = createSamplePlan({
+      baseUpdatedAt: 1_000,
+      items: [
+        {
+          id: "item-ok",
+          description: 'Create task "Keep me" in "My Tasks"',
+          riskTier: "SAFE",
+          selectedByDefault: true,
+          action: {
+            type: "ADD_TASK",
+            id: "new-1",
+            listId: "list-1",
+            title: "Keep me",
+          },
+        },
+        {
+          id: "item-conflict",
+          description: 'Update missing task "Draft proposal"',
+          riskTier: "MUTATIVE",
+          selectedByDefault: true,
+          action: {
+            type: "UPDATE_TASK",
+            taskId: "task-1",
+            patch: { title: "Updated" },
+          },
+        },
+      ],
+    });
+
+    render(
+      <DrawerHarness
+        keyStore={createConfiguredKeyStore()}
+        transport={new FakeTransport([])}
+        workspaceSnapshot={staleSnapshot}
+        initialPlan={plan}
+      />,
+    );
+
+    expect(screen.getByText(/Workspace changed since this plan was drafted/i)).toBeInTheDocument();
+    const conflictRow = screen
+      .getByLabelText('Update missing task "Draft proposal"')
+      .closest("li") as HTMLElement;
+    expect(conflictRow).toHaveAttribute("data-conflict", "true");
+    expect(within(conflictRow).getByText("Conflict")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+  });
+
+  it("closes on Escape returning focus to trigger, and ignores Escape while Settings is open", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn<() => void>();
+
+    const { rerender } = render(
+      <DrawerHarness
+        keyStore={createConfiguredKeyStore()}
+        transport={new FakeTransport([])}
+        isSettingsOpen={true}
+        onClose={onClose}
+      />,
+    );
+
+    await user.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+
+    rerender(
+      <DrawerHarness
+        keyStore={createConfiguredKeyStore()}
+        transport={new FakeTransport([])}
+        isSettingsOpen={false}
+        onClose={onClose}
+      />,
+    );
+
+    await user.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Toggle AI Assistant" })).toHaveFocus();
+  });
+});

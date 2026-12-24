@@ -1,5 +1,25 @@
-import { useCallback, useDeferredValue, useMemo, useRef, useState, type ReactElement } from "react";
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactElement,
+} from "react";
+import type { ChangePlan } from "./ai/changePlan";
+import {
+  DEFAULT_KEY_STORAGE_MODE,
+  DEFAULT_LOCAL_KEY_TTL,
+  createKeyStore,
+  type KeyStore,
+  type KeyStoreState,
+} from "./ai/keyStore";
+import type { AgentStep, AgentTransport } from "./ai/transport";
 import AddTaskForm from "./components/AddTaskForm";
+import type { AssistantChatMessage } from "./components/AssistantDrawer";
 import { CompletedSection } from "./components/CompletedSection";
 import { Header } from "./components/Header";
 import { SortIcon } from "./components/Icons";
@@ -14,18 +34,25 @@ import { isSortMode } from "./domain/schema";
 import { selectGlobalSearchResults, selectStarredTasks } from "./domain/selectors";
 import { createStableListGroupsSelector } from "./domain/stableListGroups";
 import type { SortMode, WorkspaceSnapshotV2 } from "./domain/types";
+import type { BatchableWorkspaceAction } from "./domain/workspaceReducer";
+import { useAiSettings } from "./hooks/useAiSettings";
 import { usePruningPolicy } from "./hooks/usePruningPolicy";
 import { useTheme } from "./hooks/useTheme";
 import { useWorkspace } from "./hooks/useWorkspace";
+import { AI_API_KEY_LOCAL_STORAGE_KEY } from "./storage/storageKeys";
 import { deleteAllBackups } from "./storage/storageMaintenance";
 import type { TaskRepository } from "./storage/TaskRepository";
 import { createId } from "./utils/id";
 import "./App.css";
 
+const LazyAssistantDrawer = lazy(() => import("./components/AssistantDrawer"));
+
 export type ActiveView = SidebarActiveView;
 
 interface AppProps {
   readonly repository?: TaskRepository;
+  readonly aiTransport?: AgentTransport;
+  readonly aiKeyStore?: KeyStore;
 }
 
 /**
@@ -44,9 +71,18 @@ async function runGuardedReset(
   }
 }
 
-function App({ repository }: AppProps): ReactElement {
+function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
   const [themePreference, setThemePreference, resetThemePreference] = useTheme();
   const [pruningPolicy, setPruningPolicy, resetPruningPolicy] = usePruningPolicy();
+  const [aiSettings, updateAiSettings, resetAiSettings] = useAiSettings();
+  const [defaultKeyStore] = useState<KeyStore>(() =>
+    createKeyStore({
+      initialMode: aiSettings.storageMode,
+      initialTtl: aiSettings.localTtl,
+    }),
+  );
+  const keyStore = aiKeyStore ?? defaultKeyStore;
+  const [keyStoreState, setKeyStoreState] = useState<KeyStoreState>(() => keyStore.getState());
   const {
     state,
     dispatch,
@@ -66,11 +102,57 @@ function App({ repository }: AppProps): ReactElement {
   const [searchQuery, setSearchQuery] = useState("");
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [settingsInitialSection, setSettingsInitialSection] = useState<"ai" | null>(null);
+  const [isAssistantOpen, setIsAssistantOpen] = useState(false);
+  const [assistantMessages, setAssistantMessages] = useState<readonly AssistantChatMessage[]>([]);
+  const [assistantHistory, setAssistantHistory] = useState<readonly AgentStep[]>([]);
+  const [stagedPlan, setStagedPlan] = useState<ChangePlan | null>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const assistantButtonRef = useRef<HTMLButtonElement>(null);
   const settingsButtonRef = useRef<HTMLButtonElement>(null);
   const isResettingRef = useRef(false);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const activeDraftFlusherRef = useRef<(() => void) | null>(null);
+
+  const handleKeyStoreStateSync = useCallback(() => {
+    setKeyStoreState(keyStore.getState());
+  }, [keyStore]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const handleKeyStorageChange = (event: StorageEvent) => {
+      if (event.key === null || event.key === AI_API_KEY_LOCAL_STORAGE_KEY) {
+        setKeyStoreState(keyStore.getState());
+      }
+    };
+    window.addEventListener("storage", handleKeyStorageChange);
+    return () => {
+      window.removeEventListener("storage", handleKeyStorageChange);
+    };
+  }, [keyStore]);
+
+  useEffect(() => {
+    const handleGlobalKeyDown = (event: KeyboardEvent) => {
+      if (isSettingsOpen) {
+        return;
+      }
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "j"
+      ) {
+        event.preventDefault();
+        setIsAssistantOpen((prev) => !prev);
+      }
+    };
+    document.addEventListener("keydown", handleGlobalKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleGlobalKeyDown);
+    };
+  }, [isSettingsOpen]);
 
   const handleRegisterDraftFlusher = useCallback((flusher: () => void) => {
     activeDraftFlusherRef.current = flusher;
@@ -337,11 +419,49 @@ function App({ repository }: AppProps): ReactElement {
     flushActiveEditorDraft();
     setExpandedTaskId(null);
     setIsSidebarOpen(false);
+    setSettingsInitialSection(null);
     setIsSettingsOpen(true);
   };
 
+  const handleOpenAiSettings = useCallback(() => {
+    activeDraftFlusherRef.current?.();
+    setExpandedTaskId(null);
+    setIsSidebarOpen(false);
+    setSettingsInitialSection("ai");
+    setIsSettingsOpen(true);
+  }, []);
+
   const handleCloseSettings = () => {
     setIsSettingsOpen(false);
+    setSettingsInitialSection(null);
+  };
+
+  const handleToggleAssistant = useCallback(() => {
+    setIsAssistantOpen((prev) => !prev);
+  }, []);
+
+  const handleCloseAssistant = useCallback(() => {
+    setIsAssistantOpen(false);
+  }, []);
+
+  const handleApplyChangePlan = (actions: readonly BatchableWorkspaceAction[], summary: string) => {
+    if (
+      isHydrating ||
+      persistence === "disabled" ||
+      isResettingRef.current ||
+      actions.length === 0
+    ) {
+      return;
+    }
+    flushActiveEditorDraft();
+    setExpandedTaskId(null);
+    dispatch({
+      type: "APPLY_BATCH_ACTIONS",
+      actions,
+      now: Date.now(),
+      undoId: createId(),
+      undoLabel: summary,
+    });
   };
 
   const handleImportWorkspace = (snapshot: WorkspaceSnapshotV2) => {
@@ -389,6 +509,13 @@ function App({ repository }: AppProps): ReactElement {
       deleteAllBackups();
       resetThemePreference();
       resetPruningPolicy();
+      resetAiSettings();
+      keyStore.clearKey();
+      keyStore.setMode(DEFAULT_KEY_STORAGE_MODE, { ttl: DEFAULT_LOCAL_KEY_TTL });
+      setKeyStoreState(keyStore.getState());
+      setAssistantMessages([]);
+      setAssistantHistory([]);
+      setStagedPlan(null);
       setExpandedTaskId(null);
       setSelectedView(null);
       setLastVisitedListId(null);
@@ -541,6 +668,9 @@ function App({ repository }: AppProps): ReactElement {
         isSidebarOpen={isSidebarOpen}
         onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}
         menuButtonRef={menuButtonRef}
+        isAssistantOpen={isAssistantOpen}
+        onToggleAssistant={handleToggleAssistant}
+        assistantButtonRef={assistantButtonRef}
         onOpenSettings={handleOpenSettings}
         settingsButtonRef={settingsButtonRef}
       />
@@ -573,6 +703,40 @@ function App({ repository }: AppProps): ReactElement {
             {renderMainContent()}
           </section>
         </main>
+
+        {isAssistantOpen ? (
+          <Suspense
+            fallback={
+              <dialog
+                open
+                className="assistant-drawer assistant-drawer--loading"
+                aria-label="AI Assistant"
+              >
+                <p className="assistant-empty">Loading assistant…</p>
+              </dialog>
+            }
+          >
+            <LazyAssistantDrawer
+              workspaceSnapshot={state.snapshot}
+              aiSettings={aiSettings}
+              keyStore={keyStore}
+              keyStoreState={keyStoreState}
+              onKeyStoreStateSync={handleKeyStoreStateSync}
+              transport={aiTransport}
+              messages={assistantMessages}
+              onMessagesChange={setAssistantMessages}
+              history={assistantHistory}
+              onHistoryChange={setAssistantHistory}
+              stagedPlan={stagedPlan}
+              onStagedPlanChange={setStagedPlan}
+              onApplyChangePlan={handleApplyChangePlan}
+              onOpenAiSettings={handleOpenAiSettings}
+              onClose={handleCloseAssistant}
+              returnFocusRef={assistantButtonRef}
+              isSettingsOpen={isSettingsOpen}
+            />
+          </Suspense>
+        ) : null}
       </div>
 
       <UndoSnackbar undoEntry={state.undoEntry} onUndo={handleUndo} onDismiss={handleDismissUndo} />
@@ -592,6 +756,12 @@ function App({ repository }: AppProps): ReactElement {
           onResetAllData={handleResetAllData}
           onClose={handleCloseSettings}
           returnFocusRef={settingsButtonRef}
+          aiSettings={aiSettings}
+          onUpdateAiSettings={updateAiSettings}
+          keyStore={keyStore}
+          keyStoreState={keyStoreState}
+          onKeyStoreChange={handleKeyStoreStateSync}
+          initialFocusSection={settingsInitialSection ?? undefined}
         />
       ) : null}
     </div>
