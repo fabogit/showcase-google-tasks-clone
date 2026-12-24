@@ -1,10 +1,12 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { createKeyStore, type KeyStore } from "../ai/keyStore";
 import { MAX_IMPORT_BYTES, exportWorkspaceBackup } from "../domain/portability";
 import { DEFAULT_PRUNING_POLICY, MS_PER_DAY, type PruningPolicy } from "../domain/pruning";
 import { WORKSPACE_SCHEMA_VERSION, type WorkspaceSnapshotV2 } from "../domain/types";
+import { DEFAULT_AI_SETTINGS, type AiSettings, type AiSettingsPatch } from "../hooks/useAiSettings";
 import type { ThemePreference } from "../hooks/useTheme";
 import {
   PRUNING_POLICY_STORAGE_KEY,
@@ -71,6 +73,9 @@ interface HarnessOptions {
   readonly onPruningPolicyChange?: (policy: PruningPolicy) => void;
   readonly onPruneCompleted?: (taskIds: readonly string[]) => void;
   readonly onClose?: () => void;
+  readonly aiKeyStore?: KeyStore;
+  readonly initialAiSettings?: AiSettings;
+  readonly initialFocusSection?: "ai";
 }
 
 function ModalHarness({
@@ -88,8 +93,18 @@ function ModalHarness({
   onPruningPolicyChange = () => {},
   onPruneCompleted = () => {},
   onClose = () => {},
+  aiKeyStore,
+  initialAiSettings = DEFAULT_AI_SETTINGS,
+  initialFocusSection,
 }: HarnessOptions) {
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const [aiSettings, setAiSettings] = useState<AiSettings>(initialAiSettings);
+  const [keyStoreState, setKeyStoreState] = useState(() => aiKeyStore?.getState());
+
+  const handleUpdateAiSettings = (patch: AiSettingsPatch) => {
+    setAiSettings((prev) => ({ ...prev, ...patch }));
+  };
+
   return (
     <>
       <button ref={triggerRef} type="button">
@@ -111,6 +126,12 @@ function ModalHarness({
         returnFocusRef={triggerRef}
         storage={storage}
         now={now}
+        aiSettings={aiSettings}
+        onUpdateAiSettings={handleUpdateAiSettings}
+        keyStore={aiKeyStore}
+        keyStoreState={keyStoreState}
+        onKeyStoreChange={() => setKeyStoreState(aiKeyStore?.getState())}
+        initialFocusSection={initialFocusSection}
       />
     </>
   );
@@ -793,5 +814,141 @@ describe("SettingsModal", () => {
     storage.setItem(WORKSPACE_V2_STORAGE_KEY, '{"updated":true}'); // 16 B
     rerender(<ModalHarness storage={storage} persistVersion={2} />);
     expect(within(usageList).getByText("16 B")).toBeInTheDocument();
+  });
+
+  it("manages BYOK AI Assistant key, show/hide toggle, storage modes, TTL caveat, model, and history turns", async () => {
+    const user = userEvent.setup();
+    const sessionMem = createMemoryStorage();
+    const localMem = createMemoryStorage();
+    const aiKeyStore = createKeyStore({
+      sessionStorage: sessionMem,
+      localStorage: localMem,
+      now: () => FIXED_NOW,
+    });
+
+    render(
+      <ModalHarness
+        storage={createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" })}
+        aiKeyStore={aiKeyStore}
+        initialFocusSection="ai"
+      />,
+    );
+
+    // initialFocusSection="ai" focuses the API key input on mount.
+    const keyInput = screen.getByLabelText<HTMLInputElement>("Gemini API key");
+    expect(keyInput).toHaveFocus();
+    expect(keyInput.type).toBe("password");
+    expect(keyInput).toHaveAttribute("autocomplete", "off");
+    expect(keyInput).toHaveAttribute("spellcheck", "false");
+    expect(screen.getByText("Not configured")).toBeInTheDocument();
+    expect(screen.getByText(/store: false/i)).toBeInTheDocument();
+    expect(screen.getByText(/generativelanguage\.googleapis\.com/i)).toBeInTheDocument();
+
+    // Empty key shows validation error.
+    await user.click(screen.getByRole("button", { name: "Save key" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/cannot be empty/i);
+
+    // Toggle show/hide visibility.
+    await user.type(keyInput, "AIzaSettingsTestKey12345");
+    await user.click(screen.getByRole("button", { name: "Show API key" }));
+    expect(keyInput.type).toBe("text");
+    await user.click(screen.getByRole("button", { name: "Hide API key" }));
+    expect(keyInput.type).toBe("password");
+
+    // Save key into default session mode.
+    await user.click(screen.getByRole("button", { name: "Save key" }));
+    expect(screen.getByText("Session only")).toBeInTheDocument();
+    expect(keyInput.value).toBe("");
+    expect(aiKeyStore.getKey()).toBe("AIzaSettingsTestKey12345");
+
+    // Switch to memory mode.
+    await user.selectOptions(screen.getByLabelText("Key storage mode"), "memory");
+    expect(screen.getByText("Memory only")).toBeInTheDocument();
+    expect(sessionMem.length).toBe(0);
+    expect(localMem.length).toBe(0);
+
+    // Switch to local mode -> reveals TTL selector and XSS hygiene note.
+    await user.selectOptions(screen.getByLabelText("Key storage mode"), "local");
+    expect(screen.getByLabelText("Local key TTL")).toBeInTheDocument();
+    expect(screen.getByText(/not protection against XSS/i)).toBeInTheDocument();
+    expect(screen.getByText(/Saved locally · expires/i)).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("Local key TTL"), "30d");
+    expect(aiKeyStore.getState().ttl).toBe("30d");
+
+    // Model selector and history turn limit clamping.
+    const modelSelect = screen.getByLabelText<HTMLSelectElement>("Model");
+    await user.selectOptions(modelSelect, "gemini-3.5-flash-lite");
+    expect(modelSelect.value).toBe("gemini-3.5-flash-lite");
+
+    const turnsInput = screen.getByLabelText<HTMLInputElement>("History turn limit");
+    fireEvent.change(turnsInput, { target: { value: "99" } });
+    fireEvent.blur(turnsInput);
+    expect(turnsInput.value).toBe("20");
+
+    // Clear key proactively moves focus inside the dialog before disabling the button.
+    const dialog = screen.getByRole("dialog", { name: "Settings" });
+    const clearButton = screen.getByRole("button", { name: "Clear key now" });
+    clearButton.focus();
+    await user.click(clearButton);
+    expect(clearButton).toBeDisabled();
+    expect(keyInput).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(screen.getByText("Not configured")).toBeInTheDocument();
+
+    // Wait past jsdom's ~16.67 ms focusFixup interval to ensure focus stays on keyInput.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(keyInput).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+
+  it("mentions AI assistant settings/key in Danger zone and clears local AI drafts on successful reset", async () => {
+    const user = userEvent.setup();
+    const aiKeyStore = createKeyStore({
+      sessionStorage: createMemoryStorage(),
+      localStorage: createMemoryStorage(),
+    });
+    const onResetAllData = vi.fn<() => Promise<boolean>>().mockResolvedValueOnce(false);
+
+    const { rerender } = render(
+      <ModalHarness
+        storage={createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" })}
+        aiKeyStore={aiKeyStore}
+        onResetAllData={onResetAllData}
+      />,
+    );
+
+    expect(screen.getByText(/AI assistant settings and API key/i)).toBeInTheDocument();
+
+    // Populate apiKeyDraft and historyDraft, and trigger a feedback message via empty Clear/Save.
+    const keyInput = screen.getByLabelText<HTMLInputElement>("Gemini API key");
+    await user.type(keyInput, "AIzaTemporaryDraftKey123");
+    await user.click(screen.getByRole("button", { name: "Save key" }));
+    expect(screen.getByText("API key saved.")).toBeInTheDocument();
+    await user.type(keyInput, "AIzaUnsavedDraft999");
+
+    const turnsInput = screen.getByLabelText<HTMLInputElement>("History turn limit");
+    fireEvent.change(turnsInput, { target: { value: "" } });
+
+    // Failing reset mentions AI assistant settings/key and preserves drafts.
+    await user.click(screen.getByRole("button", { name: "Reset all data" }));
+    await user.click(screen.getByRole("button", { name: "Confirm reset" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/AI assistant settings\/key/i);
+    expect(keyInput.value).toBe("AIzaUnsavedDraft999");
+    expect(turnsInput.value).toBe("");
+
+    // Successful reset clears apiKeyDraft, aiKeyFeedback, and historyDraft.
+    const succeedingReset = vi.fn<() => Promise<boolean>>().mockResolvedValueOnce(true);
+    rerender(
+      <ModalHarness
+        storage={createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" })}
+        aiKeyStore={aiKeyStore}
+        onResetAllData={succeedingReset}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Confirm reset" }));
+    await waitFor(() => expect(keyInput.value).toBe(""));
+    expect(screen.queryByText("API key saved.")).not.toBeInTheDocument();
+    expect(turnsInput.value).toBe("10");
   });
 });
