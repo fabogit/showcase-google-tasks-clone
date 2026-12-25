@@ -574,13 +574,31 @@
   gap: 8px;
 }
 
+.settings-footer {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 10px 20px;
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+  background-color: var(--md-sys-color-surface-container-low);
+}
+
+.settings-version {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--md-sys-color-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+}
+
 @media (max-width: 520px) {
   .settings-modal-backdrop {
     padding: 10px;
   }
 
   .settings-modal-header,
-  .settings-modal-body {
+  .settings-modal-body,
+  .settings-footer {
     padding-left: 14px;
     padding-right: 14px;
   }
