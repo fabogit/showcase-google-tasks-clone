@@ -289,6 +289,14 @@ Components are auto-memoized by the native React Compiler (`oxc-transform-react`
 
 > **If you edit the inline `<script>` in `index.html`** (the anti-FOUC theme script), its hash changes and the browser will block it. Replace the `sha256-…` value in `script-src` of `public/_headers`. `src/deploy/securityHeaders.test.ts` fails with the expected value when the hash is stale. The test hashes the source `index.html`, so it must be pointed at `dist/index.html` if a build step ever rewrites the inline script.
 
+### Release Versioning
+
+- **Single Source of Truth:** `package.json#version` is the canonical application version (starting at `0.7.0` for Milestone M7). Client code under `src/` never imports `package.json`.
+- **Build-Time Injection:** `vite.config.ts` validates `package.json#version` at Node config load time and exports `appBuildDefines` (shared with `vitest.perf.config.ts`) to inject `__APP_VERSION__` and `__APP_COMMIT_SHA__` via Vite `define`.
+- **Commit SHA Precedence:** If `CF_PAGES_COMMIT_SHA` is set and non-blank, it is used directly (resolving to `null` if malformed rather than falling back to `git`). Only when `CF_PAGES_COMMIT_SHA` is unset or blank does the build query `git rev-parse --short=7 HEAD` (falling back to `null` if unavailable). Valid SHAs (`/^[0-9a-f]{7,40}$/i`) are normalized to 7 lowercase hex characters.
+- **Display Location:** The formatted version metadata (`Version vX.Y.Z · <sha>` or `Version vX.Y.Z`) renders in the `SettingsModal` footer only (no `Header` clutter, unmounted when closed).
+- **Release Workflow:** Bump `package.json#version` following SemVer inside the Release PR (`develop` → `main`). Create the annotated Git tag `vX.Y.Z` and corresponding GitHub Release only after the Release PR merges into `main`.
+
 ---
 
 ## 📄 License & Author

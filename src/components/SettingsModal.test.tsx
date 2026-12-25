@@ -15,6 +15,7 @@ import {
   WORKSPACE_V2_STORAGE_KEY,
 } from "../storage/storageKeys";
 import type { PersistenceStatus } from "../storage/TaskRepository";
+import { APP_COMMIT_SHA, APP_VERSION, formatAppVersion } from "../utils/appVersion";
 import { SettingsModal } from "./SettingsModal";
 
 function createMemoryStorage(initial?: Record<string, string>): Storage {
@@ -76,6 +77,8 @@ interface HarnessOptions {
   readonly aiKeyStore?: KeyStore;
   readonly initialAiSettings?: AiSettings;
   readonly initialFocusSection?: "ai";
+  readonly appVersion?: string;
+  readonly appCommitSha?: string | null;
 }
 
 function ModalHarness({
@@ -96,6 +99,8 @@ function ModalHarness({
   aiKeyStore,
   initialAiSettings = DEFAULT_AI_SETTINGS,
   initialFocusSection,
+  appVersion,
+  appCommitSha,
 }: HarnessOptions) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [aiSettings, setAiSettings] = useState<AiSettings>(initialAiSettings);
@@ -132,6 +137,8 @@ function ModalHarness({
         keyStoreState={keyStoreState}
         onKeyStoreChange={() => setKeyStoreState(aiKeyStore?.getState())}
         initialFocusSection={initialFocusSection}
+        appVersion={appVersion}
+        appCommitSha={appCommitSha}
       />
     </>
   );
@@ -950,5 +957,25 @@ describe("SettingsModal", () => {
     await waitFor(() => expect(keyInput.value).toBe(""));
     expect(screen.queryByText("API key saved.")).not.toBeInTheDocument();
     expect(turnsInput.value).toBe("10");
+  });
+
+  it("displays the injected release version metadata in the footer by default", () => {
+    render(<ModalHarness storage={createMemoryStorage()} />);
+    expect(APP_VERSION).toBe("0.7.0");
+    const footer = document.querySelector("footer.settings-footer") as HTMLElement;
+    expect(footer).toHaveTextContent(`Version ${formatAppVersion(APP_VERSION, APP_COMMIT_SHA)}`);
+  });
+
+  it("formats explicit appVersion and appCommitSha overrides and suppresses SHA when null", () => {
+    const { rerender } = render(
+      <ModalHarness storage={createMemoryStorage()} appVersion="0.7.0" appCommitSha="1A2B3C4D5E" />,
+    );
+    const footer = document.querySelector("footer.settings-footer") as HTMLElement;
+    expect(footer.textContent).toBe("Version v0.7.0 · 1a2b3c4");
+
+    rerender(
+      <ModalHarness storage={createMemoryStorage()} appVersion="0.7.0" appCommitSha={null} />,
+    );
+    expect(footer.textContent).toBe("Version v0.7.0");
   });
 });

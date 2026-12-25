@@ -43,6 +43,7 @@ import {
   type StorageUsageSnapshot,
 } from "../storage/storageMaintenance";
 import type { PersistenceStatus } from "../storage/TaskRepository";
+import { APP_COMMIT_SHA, APP_VERSION, formatAppVersion } from "../utils/appVersion";
 import { CloseIcon, DownloadIcon, TrashIcon } from "./Icons";
 
 export interface SettingsModalProps {
@@ -67,6 +68,8 @@ export interface SettingsModalProps {
   readonly keyStoreState?: KeyStoreState;
   readonly onKeyStoreChange?: () => void;
   readonly initialFocusSection?: "ai";
+  readonly appVersion?: string;
+  readonly appCommitSha?: string | null;
 }
 
 interface PendingImportPreview {
@@ -308,6 +311,8 @@ export function SettingsModal({
   keyStoreState,
   onKeyStoreChange,
   initialFocusSection,
+  appVersion = APP_VERSION,
+  appCommitSha = APP_COMMIT_SHA,
 }: SettingsModalProps): ReactElement {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
@@ -774,6 +779,8 @@ export function SettingsModal({
       );
     }
   };
+
+  const formattedVersion = formatAppVersion(appVersion, appCommitSha);
 
   return (
     <div
@@ -1353,6 +1360,9 @@ export function SettingsModal({
             </div>
           </section>
         </div>
+        <footer className="settings-footer">
+          <span className="settings-version">Version {formattedVersion}</span>
+        </footer>
       </dialog>
     </div>
   );
