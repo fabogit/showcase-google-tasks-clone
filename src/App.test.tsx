@@ -2,11 +2,17 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
 import App from "./App";
+import { createKeyStore } from "./ai/keyStore";
+import type { AgentTransport, AgentTransportRequest, AgentTransportResponse } from "./ai/transport";
 import { exportWorkspaceBackup } from "./domain/portability";
 import { MS_PER_DAY } from "./domain/pruning";
 import { WORKSPACE_SCHEMA_VERSION } from "./domain/types";
 import { THEME_STORAGE_KEY } from "./hooks/useTheme";
-import { PRUNING_POLICY_STORAGE_KEY } from "./storage/storageKeys";
+import {
+  AI_API_KEY_LOCAL_STORAGE_KEY,
+  AI_SETTINGS_STORAGE_KEY,
+  PRUNING_POLICY_STORAGE_KEY,
+} from "./storage/storageKeys";
 import {
   LocalStorageTaskRepository,
   WORKSPACE_V2_BACKUP_KEY_PREFIX,
@@ -1200,6 +1206,302 @@ describe("App Google Tasks core workflows", () => {
       receiveRemoteWrite(JSON.stringify(importedFromTabA));
       expect(await screen.findByText("Task from backup A")).toBeInTheDocument();
       expect(screen.queryByText("Tab B task")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("AI Assistant end-to-end integration", () => {
+    function createIsolatedStorage(): Storage {
+      const store = new Map<string, string>();
+      return {
+        get length() {
+          return store.size;
+        },
+        clear() {
+          store.clear();
+        },
+        getItem(key: string) {
+          return store.get(key) ?? null;
+        },
+        key(index: number) {
+          return [...store.keys()][index] ?? null;
+        },
+        removeItem(key: string) {
+          store.delete(key);
+        },
+        setItem(key: string, value: string) {
+          store.set(key, value);
+        },
+      };
+    }
+
+    it("toggles via Ctrl+J (ignored while Settings open), configures key, flushes active draft before Apply, and supports 1-click Undo", async () => {
+      const user = userEvent.setup();
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+
+      const listId = "l-ai-1";
+      const taskId = "t-ai-1";
+      localStorage.setItem(
+        WORKSPACE_V2_STORAGE_KEY,
+        JSON.stringify({
+          schemaVersion: WORKSPACE_SCHEMA_VERSION,
+          updatedAt: 500,
+          lists: [
+            {
+              id: listId,
+              title: "My Tasks",
+              sortMode: "manual",
+              createdAt: 100,
+              updatedAt: 100,
+            },
+          ],
+          tasks: [
+            {
+              id: taskId,
+              listId,
+              parentId: null,
+              title: "Original title",
+              notes: "",
+              dueDate: null,
+              isCompleted: false,
+              isStarred: false,
+              position: 0,
+              createdAt: 100,
+              updatedAt: 100,
+              completedAt: null,
+            },
+          ],
+        }),
+      );
+
+      let callCount = 0;
+      const fakeTransport: AgentTransport = {
+        async createTurn(_request: AgentTransportRequest): Promise<AgentTransportResponse> {
+          callCount += 1;
+          if (callCount === 1) {
+            return {
+              steps: [
+                {
+                  type: "function_call",
+                  id: "fc-propose-1",
+                  name: "propose_workspace_changes",
+                  arguments: {
+                    summary: "Add follow-up task",
+                    operations: [
+                      {
+                        type: "add_task",
+                        listId,
+                        title: "AI suggested task",
+                      },
+                    ],
+                  },
+                },
+              ],
+              outputText: "",
+              functionCalls: [
+                {
+                  id: "fc-propose-1",
+                  name: "propose_workspace_changes",
+                  arguments: {
+                    summary: "Add follow-up task",
+                    operations: [
+                      {
+                        type: "add_task",
+                        listId,
+                        title: "AI suggested task",
+                      },
+                    ],
+                  },
+                },
+              ],
+            };
+          }
+
+          return {
+            steps: [{ type: "model_text", text: "Please review the plan below." }],
+            outputText: "Please review the plan below.",
+            functionCalls: [],
+          };
+        },
+      };
+
+      render(
+        <App
+          repository={new LocalStorageTaskRepository()}
+          aiTransport={fakeTransport}
+          aiKeyStore={keyStore}
+        />,
+      );
+
+      expect(await screen.findByText("Original title")).toBeInTheDocument();
+
+      // Open drawer with Ctrl+J -> wait for lazy chunk to finish loading onboarding.
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      expect(await screen.findByText(/Connect your Gemini API key/i)).toBeInTheDocument();
+      const drawer = screen.getByRole("dialog", { name: "AI Assistant" });
+
+      // Configure API key opens SettingsModal focused directly on API key input.
+      await user.click(within(drawer).getByRole("button", { name: "Configure API key" }));
+      const settingsDialog = screen.getByRole("dialog", { name: "Settings" });
+      const apiKeyInput = within(settingsDialog).getByLabelText("Gemini API key");
+      expect(apiKeyInput).toHaveFocus();
+
+      // Ctrl+J must be ignored while SettingsModal is open.
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      expect(screen.getByRole("dialog", { name: "AI Assistant" })).toBeInTheDocument();
+
+      await user.type(apiKeyInput, "AIzaAppIntegrationKey123");
+      await user.click(within(settingsDialog).getByRole("button", { name: "Save key" }));
+      await user.click(within(settingsDialog).getByRole("button", { name: "Close settings" }));
+
+      // Start editing an existing task title without closing the editor (unflushed draft).
+      await user.click(screen.getByRole("button", { name: 'Edit task "Original title"' }));
+      const titleInput = screen.getByLabelText('Edit title for "Original title"');
+      await user.clear(titleInput);
+      await user.type(titleInput, "Draft edited title");
+
+      // Ask assistant to propose a plan.
+      await user.type(within(drawer).getByLabelText("Ask AI Assistant"), "Add follow-up");
+      await user.click(within(drawer).getByRole("button", { name: "Send message" }));
+
+      const card = await within(drawer).findByRole("region", {
+        name: "Proposed changes: Add follow-up task",
+      });
+      await user.click(within(card).getByRole("button", { name: "Apply" }));
+
+      // Both the flushed editor draft AND the AI-proposed task exist.
+      expect(screen.getByText("Draft edited title")).toBeInTheDocument();
+      expect(screen.getByText("AI suggested task")).toBeInTheDocument();
+      expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Add follow-up task");
+
+      // 1-click Undo reverts the AI batch while keeping the flushed editor draft.
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.queryByText("AI suggested task")).not.toBeInTheDocument();
+      expect(screen.getByText("Draft edited title")).toBeInTheDocument();
+    });
+
+    it("clears AI settings and API key on confirmed Reset all data", async () => {
+      const user = userEvent.setup();
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaResetTestKey123456", { mode: "session" });
+      localStorage.setItem(
+        AI_SETTINGS_STORAGE_KEY,
+        JSON.stringify({
+          model: "gemini-3.5-flash-lite",
+          storageMode: "session",
+          localTtl: "7d",
+          maxHistoryTurns: 15,
+        }),
+      );
+
+      render(<App repository={new LocalStorageTaskRepository()} aiKeyStore={keyStore} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      await user.click(within(dialog).getByRole("button", { name: "Reset all data" }));
+      await user.click(within(dialog).getByRole("button", { name: "Confirm reset" }));
+
+      await waitFor(() => expect(localStorage.getItem(AI_SETTINGS_STORAGE_KEY)).toBeNull());
+      expect(keyStore.getKey()).toBeNull();
+      expect(within(dialog).getByText("Not configured")).toBeInTheDocument();
+      expect(within(dialog).getByLabelText<HTMLSelectElement>("Model").value).toBe("gemini-helium");
+    });
+
+    it("keeps focus on Header settings button when closing Header-opened Settings while AssistantDrawer is open", async () => {
+      const user = userEvent.setup();
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaFocusTestKey123456", { mode: "session" });
+
+      render(<App repository={new LocalStorageTaskRepository()} aiKeyStore={keyStore} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      // Open drawer first.
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      expect(await screen.findByLabelText("Ask AI Assistant")).toBeInTheDocument();
+
+      // Open Settings from Header button, then close it -> focus returns to Open settings.
+      const settingsButton = screen.getByRole("button", { name: "Open settings" });
+      await user.click(settingsButton);
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      await user.click(within(dialog).getByRole("button", { name: "Close settings" }));
+
+      expect(settingsButton).toHaveFocus();
+    });
+
+    it("returns focus to Toggle AI Assistant button when closing drawer via Ctrl+J", async () => {
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaShortcutFocusKey1234", { mode: "session" });
+
+      render(<App repository={new LocalStorageTaskRepository()} aiKeyStore={keyStore} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      const composer = await screen.findByLabelText("Ask AI Assistant");
+      expect(composer).toHaveFocus();
+
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      expect(screen.queryByRole("dialog", { name: "AI Assistant" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Toggle AI Assistant" })).toHaveFocus();
+    });
+
+    it("syncs default KeyStore across tabs when another tab switches AI settings to local mode", async () => {
+      const user = userEvent.setup();
+      localStorage.removeItem(AI_SETTINGS_STORAGE_KEY);
+      localStorage.removeItem(AI_API_KEY_LOCAL_STORAGE_KEY);
+
+      render(<App repository={new LocalStorageTaskRepository()} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      const futureExpiry = Date.now() + 7 * 24 * 60 * 60 * 1000;
+      const localKeyPayload = JSON.stringify({
+        v: 1,
+        apiKey: "AIzaCrossTabLocalKey98765",
+        savedAt: Date.now(),
+        expiresAt: futureExpiry,
+        ttl: "7d",
+      });
+      const localSettingsPayload = JSON.stringify({
+        model: "gemini-helium",
+        storageMode: "local",
+        localTtl: "7d",
+        maxHistoryTurns: 10,
+      });
+
+      act(() => {
+        localStorage.setItem(AI_API_KEY_LOCAL_STORAGE_KEY, localKeyPayload);
+        localStorage.setItem(AI_SETTINGS_STORAGE_KEY, localSettingsPayload);
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: AI_SETTINGS_STORAGE_KEY,
+            newValue: localSettingsPayload,
+          }),
+        );
+      });
+
+      // Open drawer -> should reflect configured state from Tab A's local key.
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      expect(await screen.findByLabelText("Ask AI Assistant")).toBeInTheDocument();
+
+      // Open Settings -> shows Local storage mode and Saved locally status without wiping key.
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      expect(within(dialog).getByLabelText<HTMLSelectElement>("Key storage mode").value).toBe(
+        "local",
+      );
+      expect(within(dialog).getByText(/Saved locally · expires/i)).toBeInTheDocument();
+      expect(localStorage.getItem(AI_API_KEY_LOCAL_STORAGE_KEY)).toBe(localKeyPayload);
     });
   });
 });

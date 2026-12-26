@@ -1,6 +1,13 @@
 import type { ReactElement, Ref } from "react";
 import { isThemePreference, type ThemePreference } from "../hooks/useTheme";
-import { CloseIcon, MenuIcon, SearchIcon, SettingsIcon, TasksLogoIcon } from "./Icons";
+import {
+  CloseIcon,
+  MenuIcon,
+  SearchIcon,
+  SettingsIcon,
+  SparklesIcon,
+  TasksLogoIcon,
+} from "./Icons";
 
 interface HeaderProps {
   readonly searchQuery: string;
@@ -10,6 +17,9 @@ interface HeaderProps {
   readonly isSidebarOpen: boolean;
   readonly onToggleSidebar: () => void;
   readonly menuButtonRef?: Ref<HTMLButtonElement>;
+  readonly isAssistantOpen: boolean;
+  readonly onToggleAssistant: () => void;
+  readonly assistantButtonRef?: Ref<HTMLButtonElement>;
   readonly onOpenSettings: () => void;
   readonly settingsButtonRef?: Ref<HTMLButtonElement>;
 }
@@ -22,6 +32,9 @@ export function Header({
   isSidebarOpen,
   onToggleSidebar,
   menuButtonRef,
+  isAssistantOpen,
+  onToggleAssistant,
+  assistantButtonRef,
   onOpenSettings,
   settingsButtonRef,
 }: HeaderProps): ReactElement {
@@ -90,6 +103,17 @@ export function Header({
             <option value="system">System</option>
           </select>
         </div>
+        <button
+          ref={assistantButtonRef}
+          type="button"
+          className={`icon-button ${isAssistantOpen ? "icon-button--active" : ""}`}
+          onClick={onToggleAssistant}
+          aria-label="Toggle AI Assistant"
+          aria-expanded={isAssistantOpen}
+          title="AI Assistant (Ctrl+J)"
+        >
+          <SparklesIcon />
+        </button>
         <button
           ref={settingsButtonRef}
           type="button"

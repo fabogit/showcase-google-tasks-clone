@@ -62,6 +62,12 @@ describe("public/_headers", () => {
     expect(scriptSrc).not.toContain("'unsafe-eval'");
   });
 
+  it("restricts connect-src to self and the Gemini API endpoint", () => {
+    const connectSrc = parseCsp(headerValue("Content-Security-Policy")).get("connect-src");
+
+    expect(connectSrc).toEqual(["'self'", "https://generativelanguage.googleapis.com"]);
+  });
+
   it("locks down the remaining CSP directives", () => {
     const csp = parseCsp(headerValue("Content-Security-Policy"));
 

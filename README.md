@@ -26,6 +26,7 @@
 │                               App.tsx                                │
 │  - useTheme()        (light / dark / system + cross-tab sync)        │
 │  - usePruningPolicy()(assist-only cleanup policy + cross-tab sync)   │
+│  - useAiSettings()   (non-secret AI prefs + cross-tab sync)          │
 │  - useWorkspace()    (workspaceReducer + async TaskRepository)       │
 │  - View & Search     (active list, Starred view, global search)      │
 └───────┬──────────────────────────┬───────────────────────┬───────────┘
@@ -35,9 +36,9 @@
 │   Header.tsx   │      │     Sidebar.tsx      │   │ UndoSnackbar.tsx  │
 │ - Global Search│      │ - Starred Counter    │   │ - <output> live   │
 │ - Theme Select │      │ - Lists CRUD & Guard │   │ - Auto-dismiss    │
-│ - Settings Btn │      └──────────────────────┘   └───────────────────┘
-└───────┬────────┘                 │
-        │                          ▼
+│ - AI Drawer Btn│      └──────────────────────┘   └───────────────────┘
+│ - Settings Btn │                 │
+└───────┬────────┘                 ▼
         │       ┌──────────────────────────────────────┐
         │       │            Task Workspace            │
         │       ├──────────────────────────────────────┤
@@ -54,9 +55,17 @@
 │- Appearance    │      │   TaskRepository (async contract)    │
 │- Data & Backup │─────▶│   └─ LocalStorageTaskRepository      │
 │- Cleanup       │      │      (read-merge-write, collision-   │
-│- Storage &     │      │       safe backup, retention N = 3)  │
-│  Maintenance   │      └──────────────────────────────────────┘
+│- AI Assistant  │      │       safe backup, retention N = 3)  │
+│- Storage &     │      └──────────────────────────────────────┘
+│  Maintenance   │
 └────────────────┘
+        │
+        ▼  (React.lazy, unmounted when closed)
+┌──────────────────────────────────────────────────────────────────────┐
+│        AssistantDrawer.tsx  +  StagedDiffCard.tsx (async chunk)      │
+│  - agentEngine.ts  (Two-Phase Function Calling loop)                 │
+│  - geminiTransport.ts (lazy import("@google/genai/web"), store:false)│
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -83,8 +92,14 @@
 - **1-Level Subtasks & Hierarchy Controls:** Inline subtask creation under root tasks, indent and outdent actions with depth guards (a task that has subtasks, even completed or search-hidden ones, cannot be indented), and cascading completion/reopening between parent and subtasks. Reopening a parent reopens only the subtasks closed by its own completion cascade (same `completedAt`); subtasks completed earlier on their own stay completed.
 - **Sorting & Accessible Reordering:** Per-list sorting (`My order`, `Date`, `Title`) plus pointer and keyboard drag-and-drop reordering (`@dnd-kit`) for both root tasks and subtasks.
 - **Global Search:** Live case-insensitive search across all lists matching task titles and notes, preserving subtask and list context badges.
-- **Completed Section & Undo Snackbar:** Collapsible `Completed (N)` section preserving parent/subtask hierarchy (plus parent context badges for completed subtasks of open parents), single-click cascading restore, and `Delete all completed`, paired with an accessible `<output>` Undo Snackbar. Undo is single-step and covers task and list deletion, completion, `Delete all completed`, move to another list, indent, outdent, a drag reorder that implicitly switches a list from `Date`/`Title` to `My order`, JSON backup import (`REPLACE_WORKSPACE`), and assisted completed-task pruning (`PRUNE_COMPLETED_TASKS`). The auto-hide timer (5 s) does not run while the pointer is over the snackbar or keyboard focus is inside it.
-- **Settings, Portability, Pruning & Storage Maintenance:** Accessible `SettingsModal` opened from the Header gear icon (`Appearance`, `Data & Backup`, `Cleanup`, and `Storage & Maintenance`, built over `src/domain/portability.ts`, `src/domain/pruning.ts`, and `src/storage/storageMaintenance.ts`).
+- **Completed Section & Undo Snackbar:** Collapsible `Completed (N)` section preserving parent/subtask hierarchy (plus parent context badges for completed subtasks of open parents), single-click cascading restore, and `Delete all completed`, paired with an accessible `<output>` Undo Snackbar. Undo is single-step and covers task and list deletion, completion, `Delete all completed`, move to another list, indent, outdent, a drag reorder that implicitly switches a list from `Date`/`Title` to `My order`, JSON backup import (`REPLACE_WORKSPACE`), assisted completed-task pruning (`PRUNE_COMPLETED_TASKS`), and AI Assistant batch changes (`APPLY_BATCH_ACTIONS`). The auto-hide timer (5 s) does not run while the pointer is over the snackbar or keyboard focus is inside it.
+- **AI Assistant (BYOK Gemini, Lazy-Loaded):** Accessible right-side drawer (`AssistantDrawer.tsx`, `Ctrl+J` / `Cmd+J`, or Header sparkles button) powered by a client-side Two-Phase Function Calling loop (`src/ai/agentEngine.ts`) and a stateless streaming transport (`src/ai/geminiTransport.ts`).
+  - **Bring Your Own Key (No Mock Mode):** Configure a free-tier Gemini API key (created at `aistudio.google.com`) under **Settings → AI Assistant**. Requests go directly from the browser to `generativelanguage.googleapis.com` with `store: false` (no server-side conversation retention).
+  - **Free Tier GA Models:** Choose between `gemini-helium` (default, balanced reasoning) and `gemini-3.5-flash-lite` (fast, lightweight).
+  - **Key Storage & Security (`src/ai/keyStore.ts`):** Defaults to **Session** storage (`sessionStorage`, cleared when the tab closes). **Memory only** (RAM) and opt-in **Local storage** with bounded TTL (`24h` / `7d` / `30d`) are also supported. _Security note:_ client-side TTL in `localStorage` is operational hygiene to limit accidental persistence on shared machines, **not** protection against XSS attacks.
+  - **Two-Phase Function Calling & Staged Diff Card:** Phase 1 runs read-only tools (`list_lists`, `get_tasks`, `search_tasks`, `get_overdue_and_upcoming`). Phase 2 proposes mutations via `propose_workspace_changes`, compiled and dry-run validated into an interactive `StagedDiffCard` with per-item checkboxes, risk badges (`Safe` / `Mutative` / `Destructive`), live optimistic concurrency re-validation against `workspaceSnapshot.updatedAt`, conflict highlighting, and atomic `APPLY_BATCH_ACTIONS` commit (with pre-flush of active editor drafts and 1-click Undo via `UndoSnackbar`).
+  - **Zero Initial Bundle Overhead:** `AssistantDrawer` is loaded strictly via `React.lazy` and stays unmounted when closed; `geminiTransport.ts` loads `@google/genai/web` via dynamic `import()`, keeping the initial entry chunk completely free of the AI engine and Gemini SDK.
+- **Settings, Portability, Pruning & Storage Maintenance:** Accessible `SettingsModal` opened from the Header gear icon (`Appearance`, `Data & Backup`, `Cleanup`, `AI Assistant`, and `Storage & Maintenance`, built over `src/domain/portability.ts`, `src/domain/pruning.ts`, `src/ai/keyStore.ts`, and `src/storage/storageMaintenance.ts`).
   - **Data & Backup:** Exports the current workspace as a versioned schema v2 JSON envelope (`google-tasks-clone-backup-YYYY-MM-DD.json`, using local calendar date). Imports either a versioned v2 envelope or a raw `WorkspaceSnapshotV2` up to 10 MB (checked before UTF-8 encoding and again on encoded bytes); legacy v1 arrays, unknown formats, and newer schema versions are rejected. Every dropped, duplicated, promoted, reopened, or length-clamped entry is reported as an explicit warning in an inline pre-apply confirmation panel (no `window.confirm`). Importing stamps monotonic `updatedAt` timestamps so imported records converge cleanly across open tabs, resets `remotelyDeletedTasks`, and supports one-click Undo. Export remains available in read-only mode.
   - **Cleanup (Assisted Pruning):** Assist-only pruning for completed root task groups (`Off`, `Older than N days`, or `Keep latest N completed groups`, persisted under `googleTasksClone.pruningPolicy.v1`). Tasks are never removed automatically. Completed subtasks under active, missing, or protected parents are never eligible and are reported in the preview. `olderThanDays` evaluates each group atomically (`max(completedAt ?? updatedAt)`) using a strict `<` cutoff (`now - days * 86_400_000`). `keepLatest` is workspace-wide with deterministic tie-breaking. Pruning enforces all hierarchy invariants inside the reducer (rejecting partial child pruning and cascading defensively) and supports one-click Undo.
   - **Storage & Maintenance:** Shows approximate UTF-8 `localStorage` usage per key category (excluding browser HTTP cache), lists recovery backups newest-first with **Download** (sanitized `.json` filename) and **Delete** actions plus **Delete all backups**, enforces read-only safety when persistence is disabled (keeping **Export JSON** and **Download** enabled), and provides a cross-tab-safe **Reset all data** flow with an in-app confirmation panel.
@@ -99,6 +114,8 @@
 | Task details editor           | `Escape` / `Enter` (title field)    | Close the editor **and save** the changes (autosave, the only button is `Done`)                                                                                                                                                    |
 | List and subtask inline forms | `Enter` / `Escape`                  | Create or rename / cancel without saving                                                                                                                                                                                           |
 | Sidebar drawer (mobile)       | `Escape`                            | Close the drawer and return focus to the menu button                                                                                                                                                                               |
+| AI Assistant drawer           | `Ctrl + J` / `Cmd + J`              | Toggle the AI Assistant drawer (ignored while Settings modal is open)                                                                                                                                                              |
+| AI Assistant drawer (open)    | `Escape`                            | Close the AI Assistant drawer and return focus to the AI Assistant header button (ignored while Settings modal is open)                                                                                                            |
 | Settings modal                | `Escape` / `Tab` / `Shift + Tab`    | Priority on `Escape`: close reset confirmation first (refocusing `Reset all data`), then close import preview (refocusing `Import JSON`), then close the dialog (returning focus to Settings); `Tab` cycles inside the dialog trap |
 | Reorder drag handle           | `Space` then `↑` / `↓` then `Space` | Pick up, move, and drop task or subtask                                                                                                                                                                                            |
 
@@ -146,12 +163,15 @@ export interface WorkspaceSnapshotV2 {
 
 #### Browser Storage Keys
 
-| Storage Key                                                    | Format                                 | Description                                                                                                                                                                                                    |
-| -------------------------------------------------------------- | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `googleTasksClone.workspace.v2`                                | `WorkspaceSnapshotV2` (JSON)           | Validated v2 lists and tasks workspace.                                                                                                                                                                        |
-| `themePreference`                                              | `"light"` \| `"dark"` \| `"system"`    | User theme preference synced across tabs and OS preferences (removed on reset, falling back to `"system"`).                                                                                                    |
-| `googleTasksClone.pruningPolicy.v1`                            | `PruningPolicy` (JSON)                 | Assist-only completed-task pruning rule (`off` \| `olderThanDays` \| `keepLatest`), synced across tabs (removed on reset, falling back to `"off"`).                                                            |
-| `googleTasksClone.workspace.v2.backup-<timestamp>[-<counter>]` | Raw string (the unreadable v2 payload) | Copy of a v2 payload that failed validation, written before it is replaced by a fresh workspace. Collision-safe numeric `-<counter>` suffix for same-millisecond writes; automatically pruned to keep `N = 3`. |
+| Storage Key                                                    | Format                                                       | Description                                                                                                                                                                                                    |
+| -------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `googleTasksClone.workspace.v2`                                | `WorkspaceSnapshotV2` (JSON)                                 | Validated v2 lists and tasks workspace.                                                                                                                                                                        |
+| `themePreference`                                              | `"light"` \| `"dark"` \| `"system"`                          | User theme preference synced across tabs and OS preferences (removed on reset, falling back to `"system"`).                                                                                                    |
+| `googleTasksClone.pruningPolicy.v1`                            | `PruningPolicy` (JSON)                                       | Assist-only completed-task pruning rule (`off` \| `olderThanDays` \| `keepLatest`), synced across tabs (removed on reset, falling back to `"off"`).                                                            |
+| `googleTasksClone.ai.settings.v1`                              | `AiSettings` (JSON)                                          | Non-secret AI Assistant preferences (`model`, `storageMode`, `localTtl`, `maxHistoryTurns` clamped `1..20`), synced across tabs (removed on reset).                                                            |
+| `googleTasksClone.ai.apiKey.session.v1`                        | `{ v: 1, apiKey }` (`sessionStorage`)                        | Default BYOK Gemini API key storage cleared automatically when the browser tab closes (removed on clear/reset).                                                                                                |
+| `googleTasksClone.ai.apiKey.local.v1`                          | `{ v: 1, apiKey, savedAt, expiresAt, ttl }` (`localStorage`) | Opt-in persistent BYOK Gemini API key with bounded TTL (`24h` \| `7d` \| `30d`). Operational hygiene only, not XSS protection (removed on clear/reset).                                                        |
+| `googleTasksClone.workspace.v2.backup-<timestamp>[-<counter>]` | Raw string (the unreadable v2 payload)                       | Copy of a v2 payload that failed validation, written before it is replaced by a fresh workspace. Collision-safe numeric `-<counter>` suffix for same-millisecond writes; automatically pruned to keep `N = 3`. |
 
 #### Load Safety (`src/storage/LocalStorageTaskRepository.ts`, `src/hooks/useWorkspace.ts`)
 
@@ -187,7 +207,7 @@ Limits to know about:
 - **Clock skew:** timestamps are used only when the same field is edited in both tabs, so a wrong clock cannot undo edits to other fields. But on such a conflict the tab whose clock is ahead always wins.
 - **A completed parent can be reopened:** if one tab completes a task while another adds a subtask to it, the parent comes back open and the completion is lost.
 - **Concurrent reorders are best effort:** the merged order may differ from both tabs' orders. Nothing is lost or duplicated.
-- **If the stored data is wiped externally** (another tab, or "clear site data"), this tab writes its own copy again on the next change instead of treating the wipe as a deletion of everything. In-app **Reset all data** avoids this by writing a fresh v2 snapshot (with strictly newer `updatedAt`) through the serialized save queue before clearing backups, `themePreference`, and `googleTasksClone.pruningPolicy.v1`, so other open tabs converge cleanly to the empty workspace, `"system"` theme, and `"off"` pruning policy.
+- **If the stored data is wiped externally** (another tab, or "clear site data"), this tab writes its own copy again on the next change instead of treating the wipe as a deletion of everything. In-app **Reset all data** avoids this by writing a fresh v2 snapshot (with strictly newer `updatedAt`) through the serialized save queue before clearing backups, `themePreference`, `googleTasksClone.pruningPolicy.v1`, `googleTasksClone.ai.settings.v1`, and stored AI API keys, so other open tabs converge cleanly to the empty workspace, `"system"` theme, `"off"` pruning policy, and default unconfigured AI settings.
 
 ---
 
@@ -265,9 +285,17 @@ Components are auto-memoized by the native React Compiler (`oxc-transform-react`
 
 ### Security Headers & Deployment
 
-[`public/_headers`](public/_headers) is copied to `dist/` by the build and sets, for every path: `Content-Security-Policy` (`default-src 'self'`; `script-src 'self'` plus the SHA-256 hash of the inline theme script; `object-src`, `base-uri` and `form-action` `'none'`; `frame-ancestors 'none'`), `Strict-Transport-Security: max-age=31536000` (no `includeSubDomains` or `preload`), `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and `Permissions-Policy`. It also sets `Cache-Control` (`/index.html` revalidates, `/assets/*` is immutable). The file format is the one read by Netlify and Cloudflare Pages; the repository has no deploy configuration, so other hosts must set the same headers themselves.
+[`public/_headers`](public/_headers) is copied to `dist/` by the build and sets, for every path: `Content-Security-Policy` (`default-src 'self'`; `script-src 'self'` plus the SHA-256 hash of the inline theme script; `connect-src 'self' https://generativelanguage.googleapis.com`; `object-src`, `base-uri` and `form-action` `'none'`; `frame-ancestors 'none'`), `Strict-Transport-Security: max-age=31536000` (no `includeSubDomains` or `preload`), `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and `Permissions-Policy`. It also sets `Cache-Control` (`/index.html` revalidates, `/assets/*` is immutable). The file format is the one read by Netlify and Cloudflare Pages; the repository has no deploy configuration, so other hosts must set the same headers themselves.
 
 > **If you edit the inline `<script>` in `index.html`** (the anti-FOUC theme script), its hash changes and the browser will block it. Replace the `sha256-…` value in `script-src` of `public/_headers`. `src/deploy/securityHeaders.test.ts` fails with the expected value when the hash is stale. The test hashes the source `index.html`, so it must be pointed at `dist/index.html` if a build step ever rewrites the inline script.
+
+### Release Versioning
+
+- **Single Source of Truth:** `package.json#version` is the canonical application version (starting at `0.7.0` for Milestone M7). Client code under `src/` never imports `package.json`.
+- **Build-Time Injection:** `vite.config.ts` validates `package.json#version` at Node config load time and exports `appBuildDefines` (shared with `vitest.perf.config.ts`) to inject `__APP_VERSION__` and `__APP_COMMIT_SHA__` via Vite `define`.
+- **Commit SHA Precedence:** If `CF_PAGES_COMMIT_SHA` is set and non-blank, it is used directly (resolving to `null` if malformed rather than falling back to `git`). Only when `CF_PAGES_COMMIT_SHA` is unset or blank does the build query `git rev-parse --short=7 HEAD` (falling back to `null` if unavailable). Valid SHAs (`/^[0-9a-f]{7,40}$/i`) are normalized to 7 lowercase hex characters.
+- **Display Location:** The formatted version metadata (`Version vX.Y.Z · <sha>` or `Version vX.Y.Z`) renders in the `SettingsModal` footer only (no `Header` clutter, unmounted when closed).
+- **Release Workflow:** Bump `package.json#version` following SemVer inside the Release PR (`develop` → `main`). Create the annotated Git tag `vX.Y.Z` and corresponding GitHub Release only after the Release PR merges into `main`.
 
 ---
 

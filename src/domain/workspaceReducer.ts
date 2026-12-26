@@ -11,8 +11,9 @@ import {
   type WorkspaceState,
 } from "./types";
 
-export type WorkspaceAction =
-  | { readonly type: "HYDRATE"; readonly snapshot: WorkspaceSnapshotV2 }
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+
+type DomainMutationAction =
   | {
       readonly type: "ADD_LIST";
       readonly id: string;
@@ -111,6 +112,18 @@ export type WorkspaceAction =
       readonly undoId: string;
     }
   | {
+      readonly type: "PRUNE_COMPLETED_TASKS";
+      readonly taskIds: readonly string[];
+      readonly now: number;
+      readonly undoId: string;
+    };
+
+export type BatchableWorkspaceAction = DistributiveOmit<DomainMutationAction, "now" | "undoId">;
+
+export type WorkspaceAction =
+  | DomainMutationAction
+  | { readonly type: "HYDRATE"; readonly snapshot: WorkspaceSnapshotV2 }
+  | {
       readonly type: "REPLACE_WORKSPACE";
       readonly snapshot: WorkspaceSnapshotV2;
       readonly now: number;
@@ -118,13 +131,38 @@ export type WorkspaceAction =
       readonly undoLabel?: string;
     }
   | {
-      readonly type: "PRUNE_COMPLETED_TASKS";
-      readonly taskIds: readonly string[];
+      readonly type: "APPLY_BATCH_ACTIONS";
+      readonly actions: readonly BatchableWorkspaceAction[];
       readonly now: number;
       readonly undoId: string;
+      readonly undoLabel?: string;
     }
   | { readonly type: "UNDO" }
   | { readonly type: "DISMISS_UNDO" };
+
+export type BatchExecutionResult =
+  | {
+      readonly ok: true;
+      readonly snapshot: WorkspaceSnapshotV2;
+      readonly appliedCount: number;
+      readonly skippedCount: number;
+    }
+  | {
+      readonly ok: false;
+      readonly failedIndex: number;
+      readonly reason: string;
+    };
+
+type ExecutionMode = "standalone" | "batch";
+
+type StepExecutionOutcome =
+  | {
+      readonly kind: "applied";
+      readonly snapshot: WorkspaceSnapshotV2;
+      readonly undoLabel?: string;
+    }
+  | { readonly kind: "noop" }
+  | { readonly kind: "invalid"; readonly reason: string };
 
 /**
  * Length cap for an edit of an existing field. Data saved before the limits
@@ -163,6 +201,20 @@ export function createInitialWorkspaceState(snapshot: WorkspaceSnapshotV2): Work
   };
 }
 
+function buildSnapshot(
+  snapshot: WorkspaceSnapshotV2,
+  lists: readonly TaskListEntity[],
+  tasks: readonly TaskEntity[],
+  updatedAt: number,
+): WorkspaceSnapshotV2 {
+  return {
+    schemaVersion: snapshot.schemaVersion,
+    lists,
+    tasks,
+    updatedAt,
+  };
+}
+
 function withUpdatedSnapshot(
   state: WorkspaceState,
   nextLists: readonly TaskListEntity[],
@@ -170,12 +222,7 @@ function withUpdatedSnapshot(
   now: number,
   undo?: { readonly id: string; readonly label: string },
 ): WorkspaceState {
-  const nextSnapshot: WorkspaceSnapshotV2 = {
-    schemaVersion: state.snapshot.schemaVersion,
-    lists: nextLists,
-    tasks: nextTasks,
-    updatedAt: now,
-  };
+  const nextSnapshot = buildSnapshot(state.snapshot, nextLists, nextTasks, now);
 
   return {
     snapshot: nextSnapshot,
@@ -218,108 +265,143 @@ function normalizeSiblingGroups(
   return tasks.map((task) => normalizedById.get(task.id) ?? task);
 }
 
-export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): WorkspaceState {
-  const { lists, tasks } = state.snapshot;
+function executeBatchableAction(
+  snapshot: WorkspaceSnapshotV2,
+  action: BatchableWorkspaceAction,
+  now: number,
+  mode: ExecutionMode,
+): StepExecutionOutcome {
+  const { lists, tasks } = snapshot;
 
   switch (action.type) {
-    case "HYDRATE": {
-      return {
-        snapshot: action.snapshot,
-        undoEntry: null,
-      };
-    }
-
     case "ADD_LIST": {
+      if (mode === "batch" && !action.id.trim()) {
+        return { kind: "invalid", reason: "List id cannot be empty" };
+      }
+
       const title = normalizeTitle(action.title, MAX_LIST_TITLE_LENGTH);
-      if (!title || lists.some((list) => list.id === action.id)) {
-        return state;
+      if (!title) {
+        return { kind: "invalid", reason: "List title cannot be empty" };
+      }
+      if (lists.some((list) => list.id === action.id)) {
+        return { kind: "invalid", reason: `List "${action.id}" already exists` };
       }
 
       const newList: TaskListEntity = {
         id: action.id,
         title,
         sortMode: "manual",
-        createdAt: action.now,
-        updatedAt: action.now,
+        createdAt: now,
+        updatedAt: now,
       };
 
-      return withUpdatedSnapshot(state, [...lists, newList], tasks, action.now);
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, [...lists, newList], tasks, now),
+      };
     }
 
     case "RENAME_LIST": {
       const target = lists.find((list) => list.id === action.listId);
       if (!target) {
-        return state;
+        return { kind: "invalid", reason: `List "${action.listId}" does not exist` };
       }
 
       const title = normalizeTitle(action.title, editLimit(MAX_LIST_TITLE_LENGTH, target.title));
-      if (!title || target.title === title) {
-        return state;
+      if (!title) {
+        return { kind: "invalid", reason: "List title cannot be empty" };
+      }
+      if (target.title === title) {
+        return { kind: "noop" };
       }
 
       const nextLists = lists.map((list) =>
-        list.id === action.listId ? { ...list, title, updatedAt: action.now } : list,
+        list.id === action.listId ? { ...list, title, updatedAt: now } : list,
       );
 
-      return withUpdatedSnapshot(state, nextLists, tasks, action.now);
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, nextLists, tasks, now),
+      };
     }
 
     case "DELETE_LIST": {
-      if (lists.length <= 1) {
-        return state;
-      }
-
       const target = lists.find((list) => list.id === action.listId);
       if (!target) {
-        return state;
+        return { kind: "invalid", reason: `List "${action.listId}" does not exist` };
+      }
+      if (lists.length <= 1) {
+        return { kind: "invalid", reason: "Cannot delete the last remaining list" };
       }
 
       const nextLists = lists.filter((list) => list.id !== action.listId);
       const nextTasks = tasks.filter((task) => task.listId !== action.listId);
 
-      return withUpdatedSnapshot(state, nextLists, nextTasks, action.now, {
-        id: action.undoId,
-        label: `Deleted list "${target.title}"`,
-      });
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, nextLists, nextTasks, now),
+        undoLabel: `Deleted list "${target.title}"`,
+      };
     }
 
     case "SET_LIST_SORT_MODE": {
       const target = lists.find((list) => list.id === action.listId);
-      if (!target || target.sortMode === action.sortMode) {
-        return state;
+      if (!target) {
+        return { kind: "invalid", reason: `List "${action.listId}" does not exist` };
+      }
+      if (target.sortMode === action.sortMode) {
+        return { kind: "noop" };
       }
 
       const nextLists = lists.map((list) =>
-        list.id === action.listId
-          ? { ...list, sortMode: action.sortMode, updatedAt: action.now }
-          : list,
+        list.id === action.listId ? { ...list, sortMode: action.sortMode, updatedAt: now } : list,
       );
 
-      return withUpdatedSnapshot(state, nextLists, tasks, action.now);
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, nextLists, tasks, now),
+      };
     }
 
     case "ADD_TASK": {
+      if (mode === "batch" && !action.id.trim()) {
+        return { kind: "invalid", reason: "Task id cannot be empty" };
+      }
+
       const title = normalizeTitle(action.title, MAX_TASK_TITLE_LENGTH);
       if (!title) {
-        return state;
+        return { kind: "invalid", reason: "Task title cannot be empty" };
       }
       if (!lists.some((list) => list.id === action.listId)) {
-        return state;
+        return { kind: "invalid", reason: `List "${action.listId}" does not exist` };
       }
       if (tasks.some((task) => task.id === action.id)) {
-        return state;
+        return { kind: "invalid", reason: `Task "${action.id}" already exists` };
       }
 
       const parentId = action.parentId ?? null;
       if (parentId !== null) {
         const parent = tasks.find((task) => task.id === parentId);
-        if (
-          !parent ||
-          parent.listId !== action.listId ||
-          parent.parentId !== null ||
-          parent.isCompleted
-        ) {
-          return state;
+        if (!parent) {
+          return { kind: "invalid", reason: `Parent task "${parentId}" does not exist` };
+        }
+        if (parent.listId !== action.listId) {
+          return {
+            kind: "invalid",
+            reason: `Parent task "${parentId}" does not belong to list "${action.listId}"`,
+          };
+        }
+        if (parent.parentId !== null) {
+          return {
+            kind: "invalid",
+            reason: `Cannot add subtask under subtask "${parentId}" (max depth is 1)`,
+          };
+        }
+        if (parent.isCompleted) {
+          return {
+            kind: "invalid",
+            reason: `Cannot add subtask under completed task "${parentId}"`,
+          };
         }
       }
 
@@ -333,19 +415,22 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         isCompleted: false,
         isStarred: action.isStarred ?? false,
         position: parentId === null ? -1 : Number.MAX_SAFE_INTEGER,
-        createdAt: action.now,
-        updatedAt: action.now,
+        createdAt: now,
+        updatedAt: now,
         completedAt: null,
       };
 
       const nextTasks = normalizeSiblingGroups([...tasks, newTask], [newTask]);
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now);
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, lists, nextTasks, now),
+      };
     }
 
     case "UPDATE_TASK": {
       const target = tasks.find((task) => task.id === action.taskId);
       if (!target) {
-        return state;
+        return { kind: "invalid", reason: `Task "${action.taskId}" does not exist` };
       }
 
       let nextTitle = target.title;
@@ -355,7 +440,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           editLimit(MAX_TASK_TITLE_LENGTH, target.title),
         );
         if (!trimmedTitle) {
-          return state;
+          return { kind: "invalid", reason: "Task title cannot be empty" };
         }
         nextTitle = trimmedTitle;
       }
@@ -372,7 +457,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         nextNotes === target.notes &&
         nextDueDate === target.dueDate
       ) {
-        return state;
+        return { kind: "noop" };
       }
 
       const nextTasks = tasks.map((task) =>
@@ -382,18 +467,21 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
               title: nextTitle,
               notes: nextNotes,
               dueDate: nextDueDate,
-              updatedAt: action.now,
+              updatedAt: now,
             }
           : task,
       );
 
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now);
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, lists, nextTasks, now),
+      };
     }
 
     case "TOGGLE_TASK_COMPLETED": {
       const target = tasks.find((task) => task.id === action.taskId);
       if (!target) {
-        return state;
+        return { kind: "invalid", reason: `Task "${action.taskId}" does not exist` };
       }
 
       if (!target.isCompleted) {
@@ -403,25 +491,26 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             return {
               ...task,
               isCompleted: true,
-              completedAt: action.now,
-              updatedAt: action.now,
+              completedAt: now,
+              updatedAt: now,
             };
           }
           if (task.parentId === target.id && !task.isCompleted) {
             return {
               ...task,
               isCompleted: true,
-              completedAt: action.now,
-              updatedAt: action.now,
+              completedAt: now,
+              updatedAt: now,
             };
           }
           return task;
         });
 
-        return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
-          id: action.undoId,
-          label: "Task completed",
-        });
+        return {
+          kind: "applied",
+          snapshot: buildSnapshot(snapshot, lists, nextTasks, now),
+          undoLabel: "Task completed",
+        };
       }
 
       // Reopening a root task reopens only the subtasks closed by the completion
@@ -437,7 +526,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             ...task,
             isCompleted: false,
             completedAt: null,
-            updatedAt: action.now,
+            updatedAt: now,
           };
         }
         if (
@@ -451,7 +540,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             ...task,
             isCompleted: false,
             completedAt: null,
-            updatedAt: action.now,
+            updatedAt: now,
           };
         }
         if (reopenParentId !== null && task.id === reopenParentId && task.isCompleted) {
@@ -459,19 +548,22 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             ...task,
             isCompleted: false,
             completedAt: null,
-            updatedAt: action.now,
+            updatedAt: now,
           };
         }
         return task;
       });
 
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now);
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, lists, nextTasks, now),
+      };
     }
 
     case "TOGGLE_TASK_STARRED": {
       const target = tasks.find((task) => task.id === action.taskId);
       if (!target) {
-        return state;
+        return { kind: "invalid", reason: `Task "${action.taskId}" does not exist` };
       }
 
       const nextTasks = tasks.map((task) =>
@@ -479,18 +571,21 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           ? {
               ...task,
               isStarred: !task.isStarred,
-              updatedAt: action.now,
+              updatedAt: now,
             }
           : task,
       );
 
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now);
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, lists, nextTasks, now),
+      };
     }
 
     case "DELETE_TASK": {
       const target = tasks.find((task) => task.id === action.taskId);
       if (!target) {
-        return state;
+        return { kind: "invalid", reason: `Task "${action.taskId}" does not exist` };
       }
 
       const remaining = tasks.filter(
@@ -498,15 +593,16 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       );
       const nextTasks = normalizeSiblingGroups(remaining, [target]);
 
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
-        id: action.undoId,
-        label: "Task deleted",
-      });
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, lists, nextTasks, now),
+        undoLabel: "Task deleted",
+      };
     }
 
     case "CLEAR_COMPLETED_TASKS": {
       if (!lists.some((list) => list.id === action.listId)) {
-        return state;
+        return { kind: "invalid", reason: `List "${action.listId}" does not exist` };
       }
 
       const removedIds = new Set<string>();
@@ -517,7 +613,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       }
 
       if (removedIds.size === 0) {
-        return state;
+        return { kind: "noop" };
       }
 
       // Also drop any subtask whose parent is being removed to prevent dangling refs.
@@ -532,20 +628,26 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         tasks.filter((task) => !keptIds.has(task.id)),
       );
 
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
-        id: action.undoId,
-        label: `Cleared ${removedCount} completed task${removedCount === 1 ? "" : "s"}`,
-      });
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, lists, nextTasks, now),
+        undoLabel: `Cleared ${removedCount} completed task${removedCount === 1 ? "" : "s"}`,
+      };
     }
 
     case "MOVE_TASK_TO_LIST": {
       const target = tasks.find((task) => task.id === action.taskId);
-      if (
-        !target ||
-        target.listId === action.targetListId ||
-        !lists.some((list) => list.id === action.targetListId)
-      ) {
-        return state;
+      if (!target) {
+        return { kind: "invalid", reason: `Task "${action.taskId}" does not exist` };
+      }
+
+      const targetList = lists.find((list) => list.id === action.targetListId);
+      if (!targetList) {
+        return { kind: "invalid", reason: `Target list "${action.targetListId}" does not exist` };
+      }
+
+      if (target.listId === action.targetListId) {
+        return { kind: "noop" };
       }
 
       const movedTasks = tasks.map((task) => {
@@ -555,14 +657,14 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             listId: action.targetListId,
             parentId: null,
             position: -1,
-            updatedAt: action.now,
+            updatedAt: now,
           };
         }
         if (target.parentId === null && task.parentId === target.id) {
           return {
             ...task,
             listId: action.targetListId,
-            updatedAt: action.now,
+            updatedAt: now,
           };
         }
         return task;
@@ -573,32 +675,65 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         { listId: action.targetListId, parentId: null },
         { listId: action.targetListId, parentId: target.id },
       ]);
-      const targetList = lists.find((list) => list.id === action.targetListId);
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
-        id: action.undoId,
-        label: `Moved to "${targetList?.title ?? ""}"`,
-      });
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, lists, nextTasks, now),
+        undoLabel: `Moved to "${targetList.title}"`,
+      };
     }
 
     case "INDENT_TASK": {
       const target = tasks.find((task) => task.id === action.taskId);
-      const targetParent = tasks.find((task) => task.id === action.targetParentId);
+      if (!target) {
+        return { kind: "invalid", reason: `Task "${action.taskId}" does not exist` };
+      }
 
-      if (
-        !target ||
-        !targetParent ||
-        target.id === targetParent.id ||
-        target.listId !== targetParent.listId ||
-        target.parentId !== null ||
-        targetParent.parentId !== null ||
-        targetParent.isCompleted
-      ) {
-        return state;
+      const targetParent = tasks.find((task) => task.id === action.targetParentId);
+      if (!targetParent) {
+        return {
+          kind: "invalid",
+          reason: `Target parent task "${action.targetParentId}" does not exist`,
+        };
+      }
+      if (target.id === targetParent.id) {
+        return { kind: "invalid", reason: `Cannot indent task "${action.taskId}" under itself` };
+      }
+      if (target.listId !== targetParent.listId) {
+        return {
+          kind: "invalid",
+          reason: `Task "${action.taskId}" and target parent "${action.targetParentId}" are in different lists`,
+        };
+      }
+      if (targetParent.parentId !== null) {
+        return {
+          kind: "invalid",
+          reason: `Cannot indent under subtask "${action.targetParentId}" (max depth is 1)`,
+        };
+      }
+      // Check idempotency after structural validation so re-applying an existing
+      // parent-child link succeeds as a no-op even when both tasks are completed.
+      if (target.parentId === targetParent.id) {
+        return { kind: "noop" };
+      }
+      if (targetParent.isCompleted) {
+        return {
+          kind: "invalid",
+          reason: `Cannot indent under completed task "${action.targetParentId}"`,
+        };
+      }
+      if (target.parentId !== null) {
+        return {
+          kind: "invalid",
+          reason: `Task "${action.taskId}" is already a subtask of "${target.parentId}"`,
+        };
       }
 
       const hasSubtasks = tasks.some((task) => task.parentId === target.id);
       if (hasSubtasks) {
-        return state;
+        return {
+          kind: "invalid",
+          reason: `Cannot indent task "${action.taskId}" because it has subtasks`,
+        };
       }
 
       const indented = tasks.map((task) =>
@@ -607,7 +742,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
               ...task,
               parentId: targetParent.id,
               position: Number.MAX_SAFE_INTEGER,
-              updatedAt: action.now,
+              updatedAt: now,
             }
           : task,
       );
@@ -616,16 +751,20 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         target,
         { listId: target.listId, parentId: targetParent.id },
       ]);
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
-        id: action.undoId,
-        label: `Made subtask of "${targetParent.title}"`,
-      });
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, lists, nextTasks, now),
+        undoLabel: `Made subtask of "${targetParent.title}"`,
+      };
     }
 
     case "OUTDENT_TASK": {
       const target = tasks.find((task) => task.id === action.taskId);
-      if (!target || target.parentId === null) {
-        return state;
+      if (!target) {
+        return { kind: "invalid", reason: `Task "${action.taskId}" does not exist` };
+      }
+      if (target.parentId === null) {
+        return { kind: "noop" };
       }
 
       const parent = tasks.find((task) => task.id === target.parentId);
@@ -637,7 +776,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
               ...task,
               parentId: null,
               position: promotedPosition,
-              updatedAt: action.now,
+              updatedAt: now,
             }
           : task,
       );
@@ -646,16 +785,54 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         target,
         { listId: target.listId, parentId: null },
       ]);
-      return withUpdatedSnapshot(state, lists, nextTasks, action.now, {
-        id: action.undoId,
-        label: "Moved to top level",
-      });
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, lists, nextTasks, now),
+        undoLabel: "Moved to top level",
+      };
     }
 
     case "REORDER_TASKS": {
       const list = lists.find((item) => item.id === action.listId);
       if (!list) {
-        return state;
+        return { kind: "invalid", reason: `List "${action.listId}" does not exist` };
+      }
+
+      if (mode === "batch" && action.parentId !== null) {
+        const parent = tasks.find((task) => task.id === action.parentId);
+        if (!parent) {
+          return { kind: "invalid", reason: `Parent task "${action.parentId}" does not exist` };
+        }
+        if (parent.listId !== action.listId) {
+          return {
+            kind: "invalid",
+            reason: `Parent task "${action.parentId}" does not belong to list "${action.listId}"`,
+          };
+        }
+        if (parent.parentId !== null) {
+          return {
+            kind: "invalid",
+            reason: `Cannot reorder subtasks under subtask "${action.parentId}" (max depth is 1)`,
+          };
+        }
+      }
+
+      const previousById = new Map<string, TaskEntity>();
+      for (const task of tasks) {
+        if (task.listId === action.listId && task.parentId === action.parentId) {
+          previousById.set(task.id, task);
+        }
+      }
+
+      if (mode === "batch") {
+        for (const id of action.orderedTaskIds) {
+          if (!previousById.has(id)) {
+            return {
+              kind: "invalid",
+              reason: `Task "${id}" does not belong to target sibling group`,
+            };
+          }
+        }
       }
 
       const orderIndexById = new Map<string, number>();
@@ -680,38 +857,181 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       // Only siblings whose final position actually changed are touched: bumping
       // `updatedAt` on unmoved tasks would reshuffle Starred and search ordering,
       // which tie-break on it.
-      const previousById = new Map<string, TaskEntity>();
-      for (const task of tasks) {
-        if (task.listId === action.listId && task.parentId === action.parentId) {
-          previousById.set(task.id, task);
-        }
-      }
+      let anyPositionChanged = false;
       const nextTasks = normalizeSiblingGroups(reordered, [
         { listId: action.listId, parentId: action.parentId },
       ]).map((task) => {
         const previous = previousById.get(task.id);
-        return previous && previous.position !== task.position
-          ? { ...task, updatedAt: action.now }
-          : task;
+        if (previous && previous.position !== task.position) {
+          anyPositionChanged = true;
+          return { ...task, updatedAt: now };
+        }
+        return task;
       });
       const switchesToManual = action.parentId === null && list.sortMode !== "manual";
+
+      // In batch mode, only skip when neither task positions nor sortMode changed.
+      // Standalone mode still returns "applied" so a manual reorder clears any stale undoEntry.
+      if (mode === "batch" && !switchesToManual && !anyPositionChanged) {
+        return { kind: "noop" };
+      }
+
       const nextLists = switchesToManual
         ? lists.map((item) =>
             item.id === action.listId
-              ? { ...item, sortMode: "manual" as const, updatedAt: action.now }
+              ? { ...item, sortMode: "manual" as const, updatedAt: now }
               : item,
           )
         : lists;
 
       // A plain manual reorder is visible and trivially redone by dragging again;
       // only the implicit Date/Title -> "My order" switch is surprising enough to undo.
-      return withUpdatedSnapshot(
-        state,
-        nextLists,
-        nextTasks,
-        action.now,
-        switchesToManual ? { id: action.undoId, label: "Sorting changed to My order" } : undefined,
-      );
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, nextLists, nextTasks, now),
+        undoLabel: switchesToManual ? "Sorting changed to My order" : undefined,
+      };
+    }
+
+    case "PRUNE_COMPLETED_TASKS": {
+      if (action.taskIds.length === 0) {
+        return { kind: "noop" };
+      }
+
+      const requestedIds = new Set(action.taskIds);
+      const taskById = new Map<string, TaskEntity>();
+      const rootsWithActiveChild = new Set<string>();
+
+      for (const task of tasks) {
+        taskById.set(task.id, task);
+        if (task.parentId !== null && !task.isCompleted) {
+          rootsWithActiveChild.add(task.parentId);
+        }
+      }
+
+      // Never trust caller IDs: only accept completed root tasks with no active children.
+      // Batch mode fails fast on any invalid ID; standalone mode silently filters them out.
+      const acceptedRootIds = new Set<string>();
+      for (const id of requestedIds) {
+        const task = taskById.get(id);
+        if (mode === "batch") {
+          if (!task) {
+            return { kind: "invalid", reason: `Task "${id}" does not exist` };
+          }
+          if (!task.isCompleted) {
+            return { kind: "invalid", reason: `Task "${id}" is not completed` };
+          }
+          if (task.parentId !== null) {
+            return {
+              kind: "invalid",
+              reason: `Task "${id}" is a subtask and cannot be pruned directly`,
+            };
+          }
+          if (rootsWithActiveChild.has(task.id)) {
+            return {
+              kind: "invalid",
+              reason: `Completed root task "${id}" has active subtasks`,
+            };
+          }
+          acceptedRootIds.add(task.id);
+        } else {
+          if (!task || !task.isCompleted) {
+            continue;
+          }
+          if (task.parentId === null && !rootsWithActiveChild.has(task.id)) {
+            acceptedRootIds.add(task.id);
+          }
+        }
+      }
+
+      if (acceptedRootIds.size === 0) {
+        return { kind: "noop" };
+      }
+
+      // Defensively cascade removal to all children of every accepted pruned root so zero
+      // orphan subtasks can ever survive.
+      const removedIds = new Set<string>(acceptedRootIds);
+      for (const task of tasks) {
+        if (task.parentId !== null && acceptedRootIds.has(task.parentId)) {
+          removedIds.add(task.id);
+        }
+      }
+
+      const remaining = tasks.filter((task) => !removedIds.has(task.id));
+      const removedTasks = tasks.filter((task) => removedIds.has(task.id));
+      const nextTasks = normalizeSiblingGroups(remaining, removedTasks);
+      const removedCount = removedIds.size;
+      // Batch mode reuses the batch-wide monotonic `now` to avoid mid-batch timestamp drift.
+      const effectiveNow =
+        mode === "batch"
+          ? now
+          : Math.max(Number.isFinite(now) ? now : 0, getMaxExistingUpdatedAt(snapshot) + 1);
+
+      return {
+        kind: "applied",
+        snapshot: buildSnapshot(snapshot, lists, nextTasks, effectiveNow),
+        undoLabel: `Pruned ${removedCount} completed task${removedCount === 1 ? "" : "s"}`,
+      };
+    }
+
+    default: {
+      const exhaustive: never = action;
+      return exhaustive;
+    }
+  }
+}
+
+/**
+ * Pure transactional dry-run executor for a sequence of domain mutations.
+ *
+ * Omitting `now` defaults to `0` (clamped monotonically to `getMaxExistingUpdatedAt(snapshot) + 1`)
+ * so dry-run validation remains deterministic without calling `Date.now()`. Callers committing
+ * changes via `APPLY_BATCH_ACTIONS` must supply wall-clock `now`.
+ */
+export function applyBatchActions(
+  snapshot: WorkspaceSnapshotV2,
+  actions: readonly BatchableWorkspaceAction[],
+  now?: number,
+): BatchExecutionResult {
+  if (actions.length === 0) {
+    return { ok: true, snapshot, appliedCount: 0, skippedCount: 0 };
+  }
+
+  const finiteNow = now !== undefined && Number.isFinite(now) ? now : 0;
+  const effectiveNow = Math.max(finiteNow, getMaxExistingUpdatedAt(snapshot) + 1);
+
+  let currentSnapshot = snapshot;
+  let appliedCount = 0;
+  let skippedCount = 0;
+
+  for (let index = 0; index < actions.length; index += 1) {
+    const outcome = executeBatchableAction(currentSnapshot, actions[index], effectiveNow, "batch");
+    if (outcome.kind === "invalid") {
+      return { ok: false, failedIndex: index, reason: outcome.reason };
+    }
+    if (outcome.kind === "noop") {
+      skippedCount += 1;
+      continue;
+    }
+    currentSnapshot = outcome.snapshot;
+    appliedCount += 1;
+  }
+
+  return {
+    ok: true,
+    snapshot: currentSnapshot,
+    appliedCount,
+    skippedCount,
+  };
+}
+
+export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): WorkspaceState {
+  switch (action.type) {
+    case "HYDRATE": {
+      return {
+        snapshot: action.snapshot,
+        undoEntry: null,
+      };
     }
 
     case "REPLACE_WORKSPACE": {
@@ -742,59 +1062,25 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       });
     }
 
-    case "PRUNE_COMPLETED_TASKS": {
-      if (action.taskIds.length === 0) {
+    case "APPLY_BATCH_ACTIONS": {
+      const result = applyBatchActions(state.snapshot, action.actions, action.now);
+      if (!result.ok || result.appliedCount === 0) {
         return state;
       }
 
-      const requestedIds = new Set(action.taskIds);
-      const taskById = new Map<string, TaskEntity>();
-      const rootsWithActiveChild = new Set<string>();
+      const trimmedLabel = action.undoLabel?.trim();
+      const label = trimmedLabel
+        ? trimmedLabel
+        : `Applied ${result.appliedCount} change${result.appliedCount === 1 ? "" : "s"}`;
 
-      for (const task of tasks) {
-        taskById.set(task.id, task);
-        if (task.parentId !== null && !task.isCompleted) {
-          rootsWithActiveChild.add(task.parentId);
-        }
-      }
-
-      // Never trust caller IDs: only accept completed root tasks with no active children.
-      // Completed subtasks under active, missing, or non-excluded completed parents are rejected.
-      const acceptedRootIds = new Set<string>();
-      for (const id of requestedIds) {
-        const task = taskById.get(id);
-        if (!task || !task.isCompleted) {
-          continue;
-        }
-        if (task.parentId === null && !rootsWithActiveChild.has(task.id)) {
-          acceptedRootIds.add(task.id);
-        }
-      }
-
-      if (acceptedRootIds.size === 0) {
-        return state;
-      }
-
-      // Defensively cascade removal to all children of every accepted pruned root so zero
-      // orphan subtasks can ever survive.
-      const removedIds = new Set<string>(acceptedRootIds);
-      for (const task of tasks) {
-        if (task.parentId !== null && acceptedRootIds.has(task.parentId)) {
-          removedIds.add(task.id);
-        }
-      }
-
-      const remaining = tasks.filter((task) => !removedIds.has(task.id));
-      const removedTasks = tasks.filter((task) => removedIds.has(task.id));
-      const nextTasks = normalizeSiblingGroups(remaining, removedTasks);
-      const removedCount = removedIds.size;
-      const finiteNow = Number.isFinite(action.now) ? action.now : 0;
-      const effectiveNow = Math.max(finiteNow, getMaxExistingUpdatedAt(state.snapshot) + 1);
-
-      return withUpdatedSnapshot(state, lists, nextTasks, effectiveNow, {
-        id: action.undoId,
-        label: `Pruned ${removedCount} completed task${removedCount === 1 ? "" : "s"}`,
-      });
+      return {
+        snapshot: result.snapshot,
+        undoEntry: {
+          id: action.undoId,
+          label,
+          previousSnapshot: state.snapshot,
+        },
+      };
     }
 
     case "UNDO": {
@@ -814,6 +1100,26 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       return {
         ...state,
         undoEntry: null,
+      };
+    }
+
+    default: {
+      const outcome = executeBatchableAction(state.snapshot, action, action.now, "standalone");
+      if (outcome.kind !== "applied") {
+        return state;
+      }
+
+      const undoId = "undoId" in action ? action.undoId : undefined;
+      return {
+        snapshot: outcome.snapshot,
+        undoEntry:
+          outcome.undoLabel !== undefined && undoId !== undefined
+            ? {
+                id: undoId,
+                label: outcome.undoLabel,
+                previousSnapshot: state.snapshot,
+              }
+            : null,
       };
     }
   }

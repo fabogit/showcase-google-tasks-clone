@@ -1,5 +1,6 @@
 allowBuilds:
   esbuild: true
+  protobufjs: false
 minimumReleaseAgeExclude:
   - "@oxlint-tsgolint/darwin-arm64@7.0.2009"
   - "@oxlint-tsgolint/darwin-x64@7.0.2009"
