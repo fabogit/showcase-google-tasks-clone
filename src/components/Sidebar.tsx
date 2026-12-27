@@ -12,7 +12,8 @@ import { selectSidebarCounts } from "../domain/selectors";
 import { MAX_LIST_TITLE_LENGTH, type TaskEntity, type TaskListEntity } from "../domain/types";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { MOBILE_DRAWER_MEDIA_QUERY } from "../utils/breakpoints";
-import { EditIcon, ListIcon, PlusIcon, StarIcon, TrashIcon } from "./Icons";
+import { trapFocusTabKey } from "../utils/focusTrap";
+import { CloseIcon, EditIcon, ListIcon, PlusIcon, StarIcon, TrashIcon } from "./Icons";
 
 export type SidebarActiveView =
   | { readonly kind: "list"; readonly listId: string }
@@ -28,8 +29,12 @@ interface SidebarProps {
   readonly onRenameList: (listId: string, title: string) => void;
   readonly onDeleteList: (listId: string) => void;
   readonly onCloseMobile: () => void;
+  /** True when another modal overlay (settings or overlay assistant) covers the sidebar. */
+  readonly isOverlayInert?: boolean;
   /** Element (the menu button) that receives focus when Escape closes the drawer. */
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
+  /** Element (`#main-content`) that receives focus when selecting a view on mobile. */
+  readonly mainContentRef?: RefObject<HTMLElement | null>;
 }
 
 export function Sidebar({
@@ -42,11 +47,18 @@ export function Sidebar({
   onRenameList,
   onDeleteList,
   onCloseMobile,
+  isOverlayInert = false,
   returnFocusRef,
+  mainContentRef,
 }: SidebarProps): ReactElement {
   const isMobile = useMediaQuery(MOBILE_DRAWER_MEDIA_QUERY);
   const isDrawerOpen = isMobile && isOpen;
+  const isDesktopCollapsed = !isMobile && !isOpen;
   const asideRef = useRef<HTMLElement>(null);
+  const createTriggerRef = useRef<HTMLButtonElement>(null);
+  const listButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const shouldRefocusCreateRef = useRef(false);
+  const pendingRenameFocusListIdRef = useRef<string | null>(null);
   const [isCreatingList, setIsCreatingList] = useState(false);
   const [newListTitle, setNewListTitle] = useState("");
   const createInputRef = useRef<HTMLInputElement>(null);
@@ -58,12 +70,19 @@ export function Sidebar({
   useEffect(() => {
     if (isCreatingList) {
       createInputRef.current?.focus();
+    } else if (shouldRefocusCreateRef.current) {
+      shouldRefocusCreateRef.current = false;
+      createTriggerRef.current?.focus();
     }
   }, [isCreatingList]);
 
   useEffect(() => {
     if (renamingListId !== null) {
       renameInputRef.current?.focus();
+    } else if (pendingRenameFocusListIdRef.current !== null) {
+      const targetListId = pendingRenameFocusListIdRef.current;
+      pendingRenameFocusListIdRef.current = null;
+      listButtonRefs.current.get(targetListId)?.focus();
     }
   }, [renamingListId]);
 
@@ -74,15 +93,21 @@ export function Sidebar({
     }
   }, [isDrawerOpen]);
 
-  // Drawer (mobile): Escape closes it and hands focus back to the menu button.
+  // Drawer (mobile): Escape closes it (preventing double-close) and Tab is trapped inside.
   useEffect(() => {
     if (!isDrawerOpen) {
       return;
     }
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
         onCloseMobile();
         returnFocusRef?.current?.focus();
+        return;
+      }
+
+      if (event.key === "Tab" && asideRef.current) {
+        trapFocusTabKey(event, asideRef.current);
       }
     };
     document.addEventListener("keydown", handleKeyDown);
@@ -97,6 +122,20 @@ export function Sidebar({
   );
   const canDeleteList = lists.length > 1;
 
+  const handleSelectView = (view: SidebarActiveView) => {
+    onSelectView(view);
+    if (isMobile) {
+      onCloseMobile();
+      mainContentRef?.current?.focus();
+    }
+  };
+
+  const closeCreateList = () => {
+    shouldRefocusCreateRef.current = true;
+    setNewListTitle("");
+    setIsCreatingList(false);
+  };
+
   const handleCreateSubmit = (event: FormEvent) => {
     event.preventDefault();
     const trimmed = newListTitle.trim();
@@ -104,15 +143,13 @@ export function Sidebar({
       return;
     }
     onCreateList(trimmed);
-    setNewListTitle("");
-    setIsCreatingList(false);
+    closeCreateList();
   };
 
   const handleCreateKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Escape") {
       event.preventDefault();
-      setNewListTitle("");
-      setIsCreatingList(false);
+      closeCreateList();
     }
   };
 
@@ -122,6 +159,9 @@ export function Sidebar({
   };
 
   const cancelRenaming = () => {
+    if (renamingListId !== null) {
+      pendingRenameFocusListIdRef.current = renamingListId;
+    }
     setRenamingListId(null);
     setRenameTitle("");
   };
@@ -145,33 +185,55 @@ export function Sidebar({
     }
   };
 
+  const closeDrawerAndReturnFocus = () => {
+    onCloseMobile();
+    returnFocusRef?.current?.focus();
+  };
+
+  const isSidebarInert = isDrawerOpen ? false : isOverlayInert || !isOpen;
+
   return (
     <>
       {isDrawerOpen ? (
-        <button
-          type="button"
+        <div
           className="sidebar-scrim open"
-          onClick={onCloseMobile}
-          aria-label="Close navigation drawer"
+          role="presentation"
+          aria-hidden="true"
+          onClick={closeDrawerAndReturnFocus}
         />
       ) : null}
 
-      {/* A closed mobile drawer is only translated off-screen: `inert` removes its
-          controls from the tab order and the accessibility tree. */}
+      {/* Closed mobile drawers and collapsed desktop sidebars stay inert so their
+          controls are removed from the tab order and the accessibility tree. */}
       <aside
         ref={asideRef}
-        className={`app-sidebar ${isOpen ? "open" : ""}`}
-        inert={isMobile && !isOpen}
+        id="app-sidebar"
+        className={`app-sidebar ${isOpen ? "open" : isDesktopCollapsed ? "collapsed" : ""}`}
+        role={isDrawerOpen ? "dialog" : undefined}
+        aria-modal={isDrawerOpen ? "true" : undefined}
+        aria-label={isDrawerOpen ? "Task lists navigation" : "Task lists sidebar"}
+        inert={isSidebarInert}
       >
+        {isDrawerOpen ? (
+          <div className="sidebar-mobile-header">
+            <span className="sidebar-mobile-title">Lists</span>
+            <button
+              type="button"
+              className="icon-button icon-button-sm"
+              onClick={closeDrawerAndReturnFocus}
+              aria-label="Close navigation drawer"
+            >
+              <CloseIcon size={18} />
+            </button>
+          </div>
+        ) : null}
+
         <nav className="sidebar-nav" aria-label="Task lists">
           <button
             type="button"
             className={`sidebar-nav-item ${activeView.kind === "starred" ? "active" : ""}`}
             aria-current={activeView.kind === "starred" ? "page" : undefined}
-            onClick={() => {
-              onSelectView({ kind: "starred" });
-              onCloseMobile();
-            }}
+            onClick={() => handleSelectView({ kind: "starred" })}
           >
             <StarIcon filled={activeView.kind === "starred"} />
             <span className="sidebar-item-label">Starred</span>
@@ -196,7 +258,9 @@ export function Sidebar({
                 >
                   <input
                     ref={renameInputRef}
+                    name="renameListTitle"
                     type="text"
+                    autoComplete="off"
                     className="sidebar-inline-input"
                     value={renameTitle}
                     maxLength={MAX_LIST_TITLE_LENGTH}
@@ -219,13 +283,17 @@ export function Sidebar({
             return (
               <div key={list.id} className="sidebar-list-row">
                 <button
+                  ref={(node) => {
+                    if (node) {
+                      listButtonRefs.current.set(list.id, node);
+                    } else {
+                      listButtonRefs.current.delete(list.id);
+                    }
+                  }}
                   type="button"
                   className={`sidebar-nav-item ${isSelected ? "active" : ""}`}
                   aria-current={isSelected ? "page" : undefined}
-                  onClick={() => {
-                    onSelectView({ kind: "list", listId: list.id });
-                    onCloseMobile();
-                  }}
+                  onClick={() => handleSelectView({ kind: "list", listId: list.id })}
                 >
                   <ListIcon />
                   <span className="sidebar-item-label">{list.title}</span>
@@ -261,13 +329,15 @@ export function Sidebar({
             <form
               onSubmit={handleCreateSubmit}
               className="sidebar-inline-form"
-              aria-label="Create new list form"
+              aria-label="Create new list"
             >
               <input
                 ref={createInputRef}
+                name="newListTitle"
                 type="text"
+                autoComplete="off"
                 className="sidebar-inline-input"
-                placeholder="Enter list name..."
+                placeholder="Enter list name…"
                 value={newListTitle}
                 maxLength={MAX_LIST_TITLE_LENGTH}
                 onChange={(event) => setNewListTitle(event.target.value)}
@@ -275,14 +345,7 @@ export function Sidebar({
                 aria-label="New list name"
               />
               <div className="sidebar-inline-actions">
-                <button
-                  type="button"
-                  className="btn-text"
-                  onClick={() => {
-                    setNewListTitle("");
-                    setIsCreatingList(false);
-                  }}
-                >
+                <button type="button" className="btn-text" onClick={closeCreateList}>
                   Cancel
                 </button>
                 <button type="submit" className="btn-primary">
@@ -292,6 +355,7 @@ export function Sidebar({
             </form>
           ) : (
             <button
+              ref={createTriggerRef}
               type="button"
               className="btn-text sidebar-create-trigger"
               onClick={() => setIsCreatingList(true)}

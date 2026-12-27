@@ -7,6 +7,7 @@ interface UndoSnackbarProps {
   readonly onUndo: () => void;
   readonly onDismiss: () => void;
   readonly autoHideDurationMs?: number;
+  readonly inert?: boolean;
 }
 
 interface SnackbarBodyProps extends UndoSnackbarProps {
@@ -18,6 +19,7 @@ function SnackbarBody({
   onUndo,
   onDismiss,
   autoHideDurationMs = 5000,
+  inert = false,
 }: SnackbarBodyProps): ReactElement {
   const onDismissRef = useRef(onDismiss);
   useEffect(() => {
@@ -31,11 +33,11 @@ function SnackbarBody({
   const [isFocusWithin, setIsFocusWithin] = useState(false);
   const isPaused = isHovered || isFocusWithin;
 
-  // Native listeners: `<output>` is a non-interactive element, so JSX handlers
-  // would trip the a11y lint rule, and focusin/focusout bubble like React's focus events.
-  const outputRef = useRef<HTMLOutputElement>(null);
+  // Native listeners: the outer container is a non-interactive region, so JSX
+  // handlers would trip the a11y lint rule, and focusin/focusout bubble.
+  const containerRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const element = outputRef.current;
+    const element = containerRef.current;
     if (!element) {
       return;
     }
@@ -77,8 +79,10 @@ function SnackbarBody({
   }, [entryId, isPaused, autoHideDurationMs]);
 
   return (
-    <output ref={outputRef} className="undo-snackbar" aria-live="polite" aria-atomic="true">
-      <span className="undo-snackbar-label">{undoEntry.label}</span>
+    <div ref={containerRef} className="undo-snackbar" inert={inert}>
+      <output className="undo-snackbar-label" aria-live="polite" aria-atomic="true">
+        {undoEntry.label}
+      </output>
       <div className="undo-snackbar-actions">
         <button type="button" className="undo-snackbar-button" onClick={onUndo}>
           Undo
@@ -92,7 +96,7 @@ function SnackbarBody({
           <CloseIcon size={16} />
         </button>
       </div>
-    </output>
+    </div>
   );
 }
 

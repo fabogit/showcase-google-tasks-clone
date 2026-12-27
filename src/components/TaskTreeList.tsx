@@ -5,7 +5,9 @@ import {
   closestCenter,
   useSensor,
   useSensors,
+  type Announcements,
   type DragEndEvent,
+  type UniqueIdentifier,
 } from "@dnd-kit/core";
 import {
   SortableContext,
@@ -43,7 +45,61 @@ interface TaskTreeListProps {
   readonly onIndentTask: (taskId: string, targetParentId: string) => void;
   readonly onOutdentTask: (taskId: string) => void;
   readonly onReorderTasks: (parentId: string | null, orderedTaskIds: readonly string[]) => void;
+  readonly isManualSort?: boolean;
+  readonly onDraggingChange?: (isDragging: boolean) => void;
   readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
+}
+
+function createDragAnnouncements(
+  tasks: readonly TaskEntity[],
+  itemLabel: "task" | "subtask",
+): Announcements {
+  const capitalized = itemLabel === "task" ? "Task" : "Subtask";
+  const indexById = new Map<string, number>();
+  const titleById = new Map<string, string>();
+  for (let i = 0; i < tasks.length; i += 1) {
+    indexById.set(tasks[i].id, i);
+    titleById.set(tasks[i].id, tasks[i].title);
+  }
+  const describe = (id: UniqueIdentifier) => {
+    const key = String(id);
+    return {
+      title: titleById.get(key) ?? itemLabel,
+      index: indexById.get(key) ?? -1,
+    };
+  };
+  const positionText = (index: number) =>
+    index >= 0 ? `position ${index + 1} of ${tasks.length}` : "unknown position";
+
+  return {
+    onDragStart({ active }) {
+      const info = describe(active.id);
+      return `Picked up ${itemLabel} "${info.title}" at ${positionText(info.index)}.`;
+    },
+    onDragOver({ active, over }) {
+      const activeInfo = describe(active.id);
+      if (!over) {
+        return `${capitalized} "${activeInfo.title}" is no longer over a droppable area.`;
+      }
+      const overInfo = describe(over.id);
+      if (active.id === over.id) {
+        return `${capitalized} "${activeInfo.title}" is at ${positionText(overInfo.index)}.`;
+      }
+      return `${capitalized} "${activeInfo.title}" was moved over "${overInfo.title}" (${positionText(overInfo.index)}).`;
+    },
+    onDragEnd({ active, over }) {
+      const activeInfo = describe(active.id);
+      if (!over) {
+        return `${capitalized} "${activeInfo.title}" was dropped.`;
+      }
+      const overInfo = describe(over.id);
+      return `${capitalized} "${activeInfo.title}" was dropped at ${positionText(overInfo.index)}.`;
+    },
+    onDragCancel({ active }) {
+      const info = describe(active.id);
+      return `Reordering cancelled. ${capitalized} "${info.title}" was returned to ${positionText(info.index)}.`;
+    },
+  };
 }
 
 interface AddSubtaskFormProps {
@@ -85,12 +141,14 @@ function AddSubtaskForm({ parentTitle, onSubmit, onCancel }: AddSubtaskFormProps
     >
       <input
         ref={inputRef}
+        name="subtaskTitle"
         type="text"
+        autoComplete="off"
         value={title}
         maxLength={MAX_TASK_TITLE_LENGTH}
         onChange={(event) => setTitle(event.target.value)}
         onKeyDown={handleKeyDown}
-        placeholder="Add subtask..."
+        placeholder="Add subtask…"
         className="inline-subtask-input"
         aria-label="New subtask text"
       />
@@ -106,6 +164,9 @@ function AddSubtaskForm({ parentTitle, onSubmit, onCancel }: AddSubtaskFormProps
 
 interface SortableSubtaskItemProps {
   readonly subtask: TaskEntity;
+  readonly index: number;
+  readonly totalCount: number;
+  readonly isManualSort: boolean;
   readonly lists: readonly TaskListEntity[];
   readonly isExpanded: boolean;
   readonly onToggleExpand: (taskId: string) => void;
@@ -115,11 +176,15 @@ interface SortableSubtaskItemProps {
   readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
   readonly onDeleteTask: (taskId: string) => void;
   readonly onOutdentTask: (taskId: string) => void;
+  readonly onMoveByOffset: (taskId: string, delta: -1 | 1) => void;
   readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
 }
 
 function SortableSubtaskItem({
   subtask,
+  index,
+  totalCount,
+  isManualSort,
   lists,
   isExpanded,
   onToggleExpand,
@@ -129,6 +194,7 @@ function SortableSubtaskItem({
   onMoveTaskToList,
   onDeleteTask,
   onOutdentTask,
+  onMoveByOffset,
   onRegisterDraftFlusher,
 }: SortableSubtaskItemProps): ReactElement {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
@@ -154,6 +220,10 @@ function SortableSubtaskItem({
         isExpanded={isExpanded}
         canOutdent={!subtask.isCompleted}
         onOutdent={() => onOutdentTask(subtask.id)}
+        canMoveUp={isExpanded && isManualSort && index > 0}
+        onMoveUp={isExpanded && isManualSort ? () => onMoveByOffset(subtask.id, -1) : undefined}
+        canMoveDown={isExpanded && isManualSort && index < totalCount - 1}
+        onMoveDown={isExpanded && isManualSort ? () => onMoveByOffset(subtask.id, 1) : undefined}
         dragHandle={
           <button
             type="button"
@@ -192,6 +262,8 @@ interface SortableSubtaskListProps {
   readonly onDeleteTask: (taskId: string) => void;
   readonly onOutdentTask: (taskId: string) => void;
   readonly onReorderTasks: (parentId: string | null, orderedTaskIds: readonly string[]) => void;
+  readonly isManualSort: boolean;
+  readonly onDraggingChange?: (isDragging: boolean) => void;
   readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
 }
 
@@ -209,6 +281,8 @@ function SortableSubtaskList({
   onDeleteTask,
   onOutdentTask,
   onReorderTasks,
+  isManualSort,
+  onDraggingChange,
   onRegisterDraftFlusher,
 }: SortableSubtaskListProps): ReactElement {
   const sensors = useSensors(
@@ -221,8 +295,27 @@ function SortableSubtaskList({
   );
 
   const subtaskIds = useMemo(() => subtasks.map((subtask) => subtask.id), [subtasks]);
+  const announcements = useMemo(() => createDragAnnouncements(subtasks, "subtask"), [subtasks]);
+
+  const handleMoveSubtaskByOffset = (taskId: string, delta: -1 | 1) => {
+    const oldIndex = subtaskIds.indexOf(taskId);
+    const newIndex = oldIndex + delta;
+    if (oldIndex === -1 || newIndex < 0 || newIndex >= subtaskIds.length) {
+      return;
+    }
+    onReorderTasks(parentId, arrayMove(subtaskIds, oldIndex, newIndex));
+  };
+
+  const handleSubtaskDragStart = () => {
+    onDraggingChange?.(true);
+  };
+
+  const handleSubtaskDragCancel = () => {
+    onDraggingChange?.(false);
+  };
 
   const handleSubtaskDragEnd = (event: DragEndEvent) => {
+    onDraggingChange?.(false);
     const { active, over } = event;
     if (!over || active.id === over.id) {
       return;
@@ -241,14 +334,20 @@ function SortableSubtaskList({
     <DndContext
       sensors={sensors}
       collisionDetection={closestCenter}
+      accessibility={{ announcements }}
+      onDragStart={handleSubtaskDragStart}
       onDragEnd={handleSubtaskDragEnd}
+      onDragCancel={handleSubtaskDragCancel}
     >
       <SortableContext items={subtaskIds} strategy={verticalListSortingStrategy}>
         <ul className="subtask-list" aria-label={`Subtasks for "${parentTitle}"`}>
-          {subtasks.map((subtask) => (
+          {subtasks.map((subtask, index) => (
             <SortableSubtaskItem
               key={subtask.id}
               subtask={subtask}
+              index={index}
+              totalCount={subtasks.length}
+              isManualSort={isManualSort}
               lists={lists}
               isExpanded={expandedSubtaskId === subtask.id}
               onToggleExpand={onToggleExpand}
@@ -258,6 +357,7 @@ function SortableSubtaskList({
               onMoveTaskToList={onMoveTaskToList}
               onDeleteTask={onDeleteTask}
               onOutdentTask={onOutdentTask}
+              onMoveByOffset={handleMoveSubtaskByOffset}
               onRegisterDraftFlusher={onRegisterDraftFlusher}
             />
           ))}
@@ -269,6 +369,9 @@ function SortableSubtaskList({
 
 interface SortableRootGroupProps {
   readonly item: TaskTreeItem;
+  readonly index: number;
+  readonly totalCount: number;
+  readonly isManualSort: boolean;
   readonly previousRootId: string | null;
   readonly lists: readonly TaskListEntity[];
   readonly isRootExpanded: boolean;
@@ -285,12 +388,17 @@ interface SortableRootGroupProps {
   readonly onAddSubtask: (parentId: string, title: string) => void;
   readonly onIndentTask: (taskId: string, targetParentId: string) => void;
   readonly onOutdentTask: (taskId: string) => void;
+  readonly onMoveRootByOffset: (taskId: string, delta: -1 | 1) => void;
   readonly onReorderTasks: (parentId: string | null, orderedTaskIds: readonly string[]) => void;
+  readonly onDraggingChange?: (isDragging: boolean) => void;
   readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
 }
 
 function SortableRootGroup({
   item,
+  index,
+  totalCount,
+  isManualSort,
   previousRootId,
   lists,
   isRootExpanded,
@@ -307,9 +415,12 @@ function SortableRootGroup({
   onAddSubtask,
   onIndentTask,
   onOutdentTask,
+  onMoveRootByOffset,
   onReorderTasks,
+  onDraggingChange,
   onRegisterDraftFlusher,
 }: SortableRootGroupProps): ReactElement {
+  const addSubtaskButtonRef = useRef<HTMLButtonElement>(null);
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: item.task.id,
   });
@@ -324,6 +435,11 @@ function SortableRootGroup({
   const canIndent =
     !item.task.isCompleted && previousRootId !== null && item.totalSubtaskCount === 0;
 
+  const handleCloseAddSubtask = () => {
+    onCancelAddSubtask();
+    addSubtaskButtonRef.current?.focus();
+  };
+
   return (
     <li
       ref={setNodeRef}
@@ -336,9 +452,18 @@ function SortableRootGroup({
         lists={lists}
         isExpanded={isRootExpanded}
         canAddSubtask={!item.task.isCompleted}
+        addSubtaskButtonRef={addSubtaskButtonRef}
         onStartAddSubtask={onStartAddSubtask}
         canIndent={canIndent}
         onIndent={previousRootId ? () => onIndentTask(item.task.id, previousRootId) : undefined}
+        canMoveUp={isRootExpanded && isManualSort && index > 0}
+        onMoveUp={
+          isRootExpanded && isManualSort ? () => onMoveRootByOffset(item.task.id, -1) : undefined
+        }
+        canMoveDown={isRootExpanded && isManualSort && index < totalCount - 1}
+        onMoveDown={
+          isRootExpanded && isManualSort ? () => onMoveRootByOffset(item.task.id, 1) : undefined
+        }
         dragHandle={
           <button
             type="button"
@@ -365,9 +490,9 @@ function SortableRootGroup({
           parentTitle={item.task.title}
           onSubmit={(title) => {
             onAddSubtask(item.task.id, title);
-            onCancelAddSubtask();
+            handleCloseAddSubtask();
           }}
-          onCancel={onCancelAddSubtask}
+          onCancel={handleCloseAddSubtask}
         />
       ) : null}
 
@@ -386,6 +511,8 @@ function SortableRootGroup({
           onDeleteTask={onDeleteTask}
           onOutdentTask={onOutdentTask}
           onReorderTasks={onReorderTasks}
+          isManualSort={isManualSort}
+          onDraggingChange={onDraggingChange}
           onRegisterDraftFlusher={onRegisterDraftFlusher}
         />
       ) : null}
@@ -407,9 +534,17 @@ export function TaskTreeList({
   onIndentTask,
   onOutdentTask,
   onReorderTasks,
+  isManualSort = true,
+  onDraggingChange,
   onRegisterDraftFlusher,
 }: TaskTreeListProps): ReactElement {
   const [addingSubtaskParentId, setAddingSubtaskParentId] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      onDraggingChange?.(false);
+    };
+  }, [onDraggingChange]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -421,8 +556,28 @@ export function TaskTreeList({
   );
 
   const rootIds = useMemo(() => items.map((item) => item.task.id), [items]);
+  const rootTasks = useMemo(() => items.map((item) => item.task), [items]);
+  const announcements = useMemo(() => createDragAnnouncements(rootTasks, "task"), [rootTasks]);
+
+  const handleMoveRootByOffset = (taskId: string, delta: -1 | 1) => {
+    const oldIndex = rootIds.indexOf(taskId);
+    const newIndex = oldIndex + delta;
+    if (oldIndex === -1 || newIndex < 0 || newIndex >= rootIds.length) {
+      return;
+    }
+    onReorderTasks(null, arrayMove(rootIds, oldIndex, newIndex));
+  };
+
+  const handleRootDragStart = () => {
+    onDraggingChange?.(true);
+  };
+
+  const handleRootDragCancel = () => {
+    onDraggingChange?.(false);
+  };
 
   const handleRootDragEnd = (event: DragEndEvent) => {
+    onDraggingChange?.(false);
     const { active, over } = event;
     if (!over || active.id === over.id) {
       return;
@@ -444,13 +599,23 @@ export function TaskTreeList({
   const handleCancelAddSubtask = () => setAddingSubtaskParentId(null);
 
   return (
-    <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleRootDragEnd}>
+    <DndContext
+      sensors={sensors}
+      collisionDetection={closestCenter}
+      accessibility={{ announcements }}
+      onDragStart={handleRootDragStart}
+      onDragEnd={handleRootDragEnd}
+      onDragCancel={handleRootDragCancel}
+    >
       <SortableContext items={rootIds} strategy={verticalListSortingStrategy}>
         <ul className="task-list task-tree-list">
           {items.map((item, index) => (
             <SortableRootGroup
               key={item.task.id}
               item={item}
+              index={index}
+              totalCount={items.length}
+              isManualSort={isManualSort}
               previousRootId={index > 0 ? items[index - 1].task.id : null}
               lists={lists}
               isRootExpanded={expandedTaskId === item.task.id}
@@ -472,7 +637,9 @@ export function TaskTreeList({
               onAddSubtask={onAddSubtask}
               onIndentTask={onIndentTask}
               onOutdentTask={onOutdentTask}
+              onMoveRootByOffset={handleMoveRootByOffset}
               onReorderTasks={onReorderTasks}
+              onDraggingChange={onDraggingChange}
               onRegisterDraftFlusher={onRegisterDraftFlusher}
             />
           ))}

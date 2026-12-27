@@ -50,18 +50,18 @@ export function StorageUsageSection({
       </p>
 
       {isReadOnly && usage.available ? (
-        <output className="settings-notice settings-notice--warning">
+        <p className="settings-notice settings-notice--warning" role="note">
           Storage is in read-only mode for this session. You can still export or inspect JSON
           backups and download existing recovery backups, but applying imports, pruning, deleting
           backups, and resetting data are disabled.
-        </output>
+        </p>
       ) : null}
 
       {!usage.available ? (
-        <output className="settings-notice settings-notice--warning">
+        <p className="settings-notice settings-notice--warning" role="note">
           Browser local storage is unavailable or blocked. Storage inspection and maintenance
           actions are disabled.
-        </output>
+        </p>
       ) : null}
 
       {actionError ? (
@@ -183,7 +183,7 @@ export function StorageUsageSection({
                 onClick={onConfirmReset}
                 disabled={isResetting}
               >
-                {isResetting ? "Resetting..." : "Confirm reset"}
+                {isResetting ? "Resetting…" : "Confirm reset"}
               </button>
             </div>
           </section>

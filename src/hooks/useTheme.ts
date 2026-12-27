@@ -40,6 +40,11 @@ function writeStoredThemePreference(preference: ThemePreference): void {
   }
 }
 
+const THEME_COLOR_BY_MODE: Record<AppliedTheme, string> = {
+  light: "#f0f4f9",
+  dark: "#131314",
+};
+
 function applyTheme(theme: AppliedTheme): void {
   if (typeof document === "undefined") {
     return;
@@ -48,6 +53,11 @@ function applyTheme(theme: AppliedTheme): void {
   root.classList.remove("light", "dark");
   root.classList.add(theme);
   root.style.setProperty("color-scheme", theme);
+
+  const themeColorMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (themeColorMeta) {
+    themeColorMeta.setAttribute("content", THEME_COLOR_BY_MODE[theme]);
+  }
 }
 
 /**

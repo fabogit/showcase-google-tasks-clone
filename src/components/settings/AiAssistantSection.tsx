@@ -166,10 +166,10 @@ export function AiAssistantSection({
               <option value="30d">30 days</option>
             </select>
           </div>
-          <output className="settings-notice settings-notice--warning">
+          <p className="settings-notice settings-notice--warning" role="note">
             Security note: Client-side TTL is operational hygiene to limit accidental persistence on
             shared machines, not protection against XSS attacks.
-          </output>
+          </p>
         </>
       ) : null}
 
