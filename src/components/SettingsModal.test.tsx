@@ -349,11 +349,12 @@ describe("SettingsModal", () => {
     expect(fileInput.value).toBe("");
 
     // Oversize file must be rejected before calling file.text().
+    expect(screen.getByText(/max 4 MB, up to 200 lists and 10,000 tasks/i)).toBeInTheDocument();
     const oversizedFile = new File(["{}"], "huge.json", { type: "application/json" });
     Object.defineProperty(oversizedFile, "size", { value: MAX_IMPORT_BYTES + 1 });
     const textSpy = vi.spyOn(oversizedFile, "text");
     fireEvent.change(fileInput, { target: { files: [oversizedFile] } });
-    expect(screen.getByRole("alert")).toHaveTextContent(/10 MB/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/4 MB/i);
     expect(textSpy).not.toHaveBeenCalled();
 
     // File read rejection.
@@ -977,5 +978,29 @@ describe("SettingsModal", () => {
       <ModalHarness storage={createMemoryStorage()} appVersion="0.7.0" appCommitSha={null} />,
     );
     expect(footer.textContent).toBe("Version v0.7.0");
+  });
+
+  it("does not instantiate a fallback KeyStore when keyStore and keyStoreState props are supplied", () => {
+    const providedStore = createKeyStore({
+      sessionStorage: createMemoryStorage(),
+      localStorage: createMemoryStorage(),
+    });
+    const sessionGetSpy = vi.spyOn(Storage.prototype, "getItem");
+    sessionGetSpy.mockClear();
+
+    render(
+      <ModalHarness
+        storage={createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" })}
+        aiKeyStore={providedStore}
+      />,
+    );
+
+    const readKeyCalls = sessionGetSpy.mock.calls.filter(
+      ([key]) =>
+        key === "googleTasksClone.ai.apiKey.session.v1" ||
+        key === "googleTasksClone.ai.apiKey.local.v1",
+    );
+    expect(readKeyCalls).toEqual([]);
+    sessionGetSpy.mockRestore();
   });
 });

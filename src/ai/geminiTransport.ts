@@ -1,3 +1,4 @@
+import type { Interactions as GenAiInteractions } from "@google/genai/web";
 import { isRecord } from "../utils/isRecord";
 import {
   AgentTransportError,
@@ -13,6 +14,11 @@ import {
 } from "./transport";
 
 export const DEFAULT_GEMINI_TIMEOUT_MS = 60_000;
+export const MAX_STREAM_STEPS = 64;
+export const MAX_STEP_TEXT_CHARS = 256 * 1024;
+export const MAX_STEP_ARGUMENTS_CHARS = 512 * 1024;
+export const MAX_STEP_SUMMARY_CHARS = 64 * 1024;
+export const MAX_STEP_SIGNATURE_CHARS = 64 * 1024;
 
 interface SdkUsage {
   readonly total_input_tokens?: number;
@@ -105,7 +111,7 @@ interface StepBuilder {
   hasArgumentsDelta: boolean;
   signature?: string;
   summaryParts: string[];
-  rawStep?: unknown;
+  summaryLength: number;
   finalized: boolean;
 }
 
@@ -116,10 +122,163 @@ function defaultIsOnline(): boolean {
   return globalThis.navigator.onLine !== false;
 }
 
+function toSdkTextContentArray(raw: unknown): GenAiInteractions.TextContent[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const contents: GenAiInteractions.TextContent[] = [];
+  for (const item of raw) {
+    if (isRecord(item) && item.type === "text" && typeof item.text === "string") {
+      contents.push({ type: "text", text: item.text });
+    }
+  }
+  return contents;
+}
+
+export function toSdkSteps(rawInput: unknown): GenAiInteractions.Step[] {
+  if (!Array.isArray(rawInput)) {
+    return [];
+  }
+  const steps: GenAiInteractions.Step[] = [];
+  for (const item of rawInput) {
+    if (!isRecord(item) || typeof item.type !== "string") {
+      continue;
+    }
+    switch (item.type) {
+      case "user_input":
+        steps.push({
+          type: "user_input",
+          content: toSdkTextContentArray(item.content),
+        });
+        break;
+      case "model_output":
+        steps.push({
+          type: "model_output",
+          content: toSdkTextContentArray(item.content),
+        });
+        break;
+      case "thought": {
+        const summary = toSdkTextContentArray(item.summary);
+        steps.push({
+          type: "thought",
+          ...(typeof item.signature === "string" ? { signature: item.signature } : {}),
+          ...(summary.length > 0 ? { summary } : {}),
+        });
+        break;
+      }
+      case "function_call":
+        if (
+          typeof item.id === "string" &&
+          typeof item.name === "string" &&
+          isRecord(item.arguments)
+        ) {
+          steps.push({
+            type: "function_call",
+            id: item.id,
+            name: item.name,
+            arguments: item.arguments,
+          });
+        }
+        break;
+      case "function_result":
+        if (typeof item.call_id === "string") {
+          let result: string | Record<string, unknown>;
+          if (typeof item.result === "string" || isRecord(item.result)) {
+            result = item.result;
+          } else {
+            throw new AgentTransportError(
+              "INVALID_RESPONSE",
+              "Function result step has an invalid result payload.",
+              { retryable: false },
+            );
+          }
+          steps.push({
+            type: "function_result",
+            call_id: item.call_id,
+            ...(typeof item.name === "string" ? { name: item.name } : {}),
+            result,
+            ...(item.is_error === true ? { is_error: true } : {}),
+          });
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return steps;
+}
+
+function toSdkTools(rawTools: unknown): GenAiInteractions.Tool[] {
+  if (!Array.isArray(rawTools)) {
+    return [];
+  }
+  const tools: GenAiInteractions.Tool[] = [];
+  for (const item of rawTools) {
+    if (!isRecord(item) || item.type !== "function") {
+      continue;
+    }
+    tools.push({
+      type: "function",
+      ...(typeof item.name === "string" ? { name: item.name } : {}),
+      ...(typeof item.description === "string" ? { description: item.description } : {}),
+      ...(item.parameters !== undefined ? { parameters: item.parameters } : {}),
+    });
+  }
+  return tools;
+}
+
+function toSdkCreateParams(
+  params: Record<string, unknown>,
+): GenAiInteractions.InteractionCreateParams.CreateModelInteractionParamsStreaming {
+  if (typeof params.model !== "string" || params.model.length === 0) {
+    throw new AgentTransportError("INVALID_RESPONSE", "Interaction request is missing model.", {
+      retryable: false,
+    });
+  }
+
+  const generationConfig =
+    isRecord(params.generation_config) &&
+    typeof params.generation_config.thinking_level === "string"
+      ? { thinking_level: params.generation_config.thinking_level }
+      : undefined;
+
+  const tools = toSdkTools(params.tools);
+
+  return {
+    model: params.model,
+    store: false,
+    stream: true,
+    ...(typeof params.system_instruction === "string"
+      ? { system_instruction: params.system_instruction }
+      : {}),
+    input: toSdkSteps(params.input),
+    ...(tools.length > 0 ? { tools } : {}),
+    ...(generationConfig !== undefined ? { generation_config: generationConfig } : {}),
+  };
+}
+
 async function defaultSdkLoader(): Promise<GeminiSdkModule> {
   // Keep the SDK strictly behind a dynamic import so the initial app bundle excludes @google/genai.
   const sdk = await import("@google/genai/web");
-  return sdk as unknown as GeminiSdkModule;
+
+  class GeminiClientAdapter implements GeminiClientLike {
+    readonly interactions: GeminiClientLike["interactions"];
+
+    constructor(options: { readonly apiKey: string }) {
+      const client = new sdk.GoogleGenAI({ apiKey: options.apiKey });
+      this.interactions = {
+        create: async (params, requestOptions) => {
+          const stream = await client.interactions.create(
+            toSdkCreateParams(params),
+            requestOptions?.signal ? { signal: requestOptions.signal } : undefined,
+          );
+          return stream;
+        },
+      };
+    }
+  }
+
+  return { GoogleGenAI: GeminiClientAdapter };
 }
 
 function serializeStepForWire(step: AgentStep): Record<string, unknown> {
@@ -252,8 +411,55 @@ function createEmptyBuilder(kind: BuilderKind): StepBuilder {
     argumentsBuffer: "",
     hasArgumentsDelta: false,
     summaryParts: [],
+    summaryLength: 0,
     finalized: false,
   };
+}
+
+function setBoundedSignature(builder: StepBuilder, signature: string): void {
+  if (signature.length > MAX_STEP_SIGNATURE_CHARS) {
+    throw new AgentTransportError(
+      "INVALID_RESPONSE",
+      `Stream thought signature exceeded maximum of ${MAX_STEP_SIGNATURE_CHARS} characters.`,
+      { retryable: false },
+    );
+  }
+  builder.signature = signature;
+}
+
+function appendBoundedSummary(builder: StepBuilder, chunk: string): void {
+  if (chunk.length === 0) {
+    return;
+  }
+  if (builder.summaryLength + chunk.length > MAX_STEP_SUMMARY_CHARS) {
+    throw new AgentTransportError(
+      "INVALID_RESPONSE",
+      `Stream thought summary exceeded maximum of ${MAX_STEP_SUMMARY_CHARS} characters.`,
+      { retryable: false },
+    );
+  }
+  builder.summaryParts.push(chunk);
+  builder.summaryLength += chunk.length;
+}
+
+function measureDirectArguments(rawArgs: Record<string, unknown>): void {
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(rawArgs);
+  } catch {
+    throw new AgentTransportError(
+      "INVALID_RESPONSE",
+      "Stream function_call arguments could not be serialized.",
+      { retryable: false },
+    );
+  }
+  if (serialized === undefined || serialized.length > MAX_STEP_ARGUMENTS_CHARS) {
+    throw new AgentTransportError(
+      "INVALID_RESPONSE",
+      `Streamed function arguments exceeded maximum of ${MAX_STEP_ARGUMENTS_CHARS} characters.`,
+      { retryable: false },
+    );
+  }
 }
 
 function getOrCreateBuilder(
@@ -264,6 +470,13 @@ function getOrCreateBuilder(
   const existing = builders.get(index);
   if (existing) {
     return existing;
+  }
+  if (builders.size >= MAX_STREAM_STEPS) {
+    throw new AgentTransportError(
+      "INVALID_RESPONSE",
+      `Stream exceeded maximum of ${MAX_STREAM_STEPS} steps.`,
+      { retryable: false },
+    );
   }
   const created = createEmptyBuilder(defaultKind);
   builders.set(index, created);
@@ -324,11 +537,17 @@ function applyStepStart(
 
   const builder = getOrCreateBuilder(builders, event.index, kind);
   builder.kind = kind;
-  builder.rawStep = rawStep;
 
   if (kind === "model_output") {
     const initialText = extractTextContentArray(rawStep.content);
     if (initialText.length > 0) {
+      if (builder.text.length + initialText.length > MAX_STEP_TEXT_CHARS) {
+        throw new AgentTransportError(
+          "INVALID_RESPONSE",
+          `Stream step text exceeded maximum of ${MAX_STEP_TEXT_CHARS} characters.`,
+          { retryable: false },
+        );
+      }
       builder.text += initialText;
       onTextDelta?.(initialText);
     }
@@ -337,12 +556,10 @@ function applyStepStart(
 
   if (kind === "thought") {
     if (typeof rawStep.signature === "string") {
-      builder.signature = rawStep.signature;
+      setBoundedSignature(builder, rawStep.signature);
     }
     const initialSummary = extractTextContentArray(rawStep.summary);
-    if (initialSummary.length > 0) {
-      builder.summaryParts.push(initialSummary);
-    }
+    appendBoundedSummary(builder, initialSummary);
     return;
   }
 
@@ -354,6 +571,7 @@ function applyStepStart(
       builder.name = rawStep.name;
     }
     if (isRecord(rawStep.arguments)) {
+      measureDirectArguments(rawStep.arguments);
       builder.directArguments = rawStep.arguments;
     }
   }
@@ -377,6 +595,13 @@ function applyStepDelta(
         if (builder.kind === "other") {
           builder.kind = "model_output";
         }
+        if (builder.text.length + delta.text.length > MAX_STEP_TEXT_CHARS) {
+          throw new AgentTransportError(
+            "INVALID_RESPONSE",
+            `Stream step text exceeded maximum of ${MAX_STEP_TEXT_CHARS} characters.`,
+            { retryable: false },
+          );
+        }
         builder.text += delta.text;
         onTextDelta?.(delta.text);
       }
@@ -388,6 +613,13 @@ function applyStepDelta(
         builder.kind = "function_call";
       }
       if (typeof delta.arguments === "string") {
+        if (builder.argumentsBuffer.length + delta.arguments.length > MAX_STEP_ARGUMENTS_CHARS) {
+          throw new AgentTransportError(
+            "INVALID_RESPONSE",
+            `Streamed function arguments exceeded maximum of ${MAX_STEP_ARGUMENTS_CHARS} characters.`,
+            { retryable: false },
+          );
+        }
         builder.argumentsBuffer += delta.arguments;
         builder.hasArgumentsDelta = true;
       }
@@ -399,7 +631,7 @@ function applyStepDelta(
         builder.kind = "thought";
       }
       if (typeof delta.signature === "string") {
-        builder.signature = delta.signature;
+        setBoundedSignature(builder, delta.signature);
       }
       return;
     }
@@ -409,9 +641,9 @@ function applyStepDelta(
         builder.kind = "thought";
       }
       if (isRecord(delta.content) && typeof delta.content.text === "string") {
-        builder.summaryParts.push(delta.content.text);
+        appendBoundedSummary(builder, delta.content.text);
       } else if (typeof delta.content === "string") {
-        builder.summaryParts.push(delta.content);
+        appendBoundedSummary(builder, delta.content);
       }
       return;
     }
@@ -477,9 +709,7 @@ function finalizeBuilder(builder: StepBuilder): {
 
   if (builder.kind === "thought") {
     const summary = builder.summaryParts.length > 0 ? builder.summaryParts.join("") : undefined;
-    const raw: Record<string, unknown> = isRecord(builder.rawStep)
-      ? { ...builder.rawStep, type: "thought" }
-      : { type: "thought" };
+    const raw: Record<string, unknown> = { type: "thought" };
 
     if (builder.signature !== undefined) {
       raw.signature = builder.signature;

@@ -166,6 +166,7 @@ interface HarnessProps {
   ) => ApplyChangePlanResult;
   readonly onOpenAiSettings?: () => void;
   readonly onClose?: () => void;
+  readonly sessionEpoch?: number;
 }
 
 function DrawerHarness({
@@ -180,6 +181,7 @@ function DrawerHarness({
   onApplyChangePlan = (actions) => ({ ok: true, appliedCount: actions.length }),
   onOpenAiSettings = () => {},
   onClose = () => {},
+  sessionEpoch = 0,
 }: HarnessProps) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [messages, setMessages] = useState<readonly AssistantChatMessage[]>(initialMessages);
@@ -211,6 +213,7 @@ function DrawerHarness({
         onClose={onClose}
         returnFocusRef={triggerRef}
         isSettingsOpen={isSettingsOpen}
+        sessionEpoch={sessionEpoch}
       />
     </>
   );
@@ -765,5 +768,44 @@ describe("AssistantDrawer", () => {
       configurable: true,
       value: originalMatchMedia,
     });
+  });
+
+  it("aborts in-flight turn and discards late results when sessionEpoch advances", async () => {
+    const user = userEvent.setup();
+    let capturedSignal: AbortSignal | undefined;
+    let resolveLate: ((value: AgentTransportResponse) => void) | null = null;
+    const transport = new FakeTransport([
+      async (req) => {
+        capturedSignal = req.signal;
+        return new Promise<AgentTransportResponse>((resolve) => {
+          resolveLate = resolve;
+        });
+      },
+    ]);
+
+    const keyStore = createConfiguredKeyStore();
+    const { rerender } = render(
+      <DrawerHarness keyStore={keyStore} transport={transport} sessionEpoch={0} />,
+    );
+
+    await user.type(screen.getByLabelText("Ask AI Assistant"), "Secret query");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    expect(screen.getByText("Thinking…")).toBeInTheDocument();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    rerender(<DrawerHarness keyStore={keyStore} transport={transport} sessionEpoch={1} />);
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(screen.queryByText("Thinking…")).not.toBeInTheDocument();
+
+    const finishLate = resolveLate as ((value: AgentTransportResponse) => void) | null;
+    finishLate?.({
+      steps: [{ type: "model_text", text: "Leaked pre-reset response" }],
+      outputText: "Leaked pre-reset response",
+      functionCalls: [],
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByText("Leaked pre-reset response")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

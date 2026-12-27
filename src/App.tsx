@@ -39,7 +39,11 @@ import { readStoredAiSettings, useAiSettings } from "./hooks/useAiSettings";
 import { usePruningPolicy } from "./hooks/usePruningPolicy";
 import { useTheme } from "./hooks/useTheme";
 import { useWorkspace } from "./hooks/useWorkspace";
-import { AI_API_KEY_LOCAL_STORAGE_KEY, AI_SETTINGS_STORAGE_KEY } from "./storage/storageKeys";
+import {
+  AI_API_KEY_LOCAL_STORAGE_KEY,
+  AI_API_KEY_SESSION_STORAGE_KEY,
+  AI_SETTINGS_STORAGE_KEY,
+} from "./storage/storageKeys";
 import { deleteAllBackups } from "./storage/storageMaintenance";
 import type { TaskRepository } from "./storage/TaskRepository";
 import { createId } from "./utils/id";
@@ -53,6 +57,14 @@ interface AppProps {
   readonly repository?: TaskRepository;
   readonly aiTransport?: AgentTransport;
   readonly aiKeyStore?: KeyStore;
+}
+
+function safeWipeSessionApiKey(): void {
+  try {
+    window.sessionStorage.removeItem(AI_API_KEY_SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage SecurityError when sessionStorage is unavailable.
+  }
 }
 
 /**
@@ -104,6 +116,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] = useState<"ai" | null>(null);
   const [isAssistantOpen, setIsAssistantOpen] = useState(false);
+  const [assistantSessionEpoch, setAssistantSessionEpoch] = useState(0);
   const [assistantMessages, setAssistantMessages] = useState<readonly AssistantChatMessage[]>([]);
   const [assistantHistory, setAssistantHistory] = useState<readonly AgentStep[]>([]);
   const [stagedPlan, setStagedPlan] = useState<ChangePlan | null>(null);
@@ -111,11 +124,23 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
   const assistantButtonRef = useRef<HTMLButtonElement>(null);
   const settingsButtonRef = useRef<HTMLButtonElement>(null);
   const isResettingRef = useRef(false);
+  const prevHasKeyRef = useRef<boolean>(keyStoreState.hasKey);
+  const prevKeyVersionRef = useRef<number>(keyStore.getKeyVersion());
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const activeDraftFlusherRef = useRef<(() => void) | null>(null);
 
   const handleKeyStoreStateSync = useCallback(() => {
-    setKeyStoreState(keyStore.getState());
+    const nextState = keyStore.getState();
+    const nextKeyVersion = keyStore.getKeyVersion();
+    if (
+      prevHasKeyRef.current &&
+      (!nextState.hasKey || nextKeyVersion !== prevKeyVersionRef.current)
+    ) {
+      setAssistantSessionEpoch((epoch) => epoch + 1);
+    }
+    prevHasKeyRef.current = nextState.hasKey;
+    prevKeyVersionRef.current = nextKeyVersion;
+    setKeyStoreState(nextState);
   }, [keyStore]);
 
   useEffect(() => {
@@ -131,12 +156,40 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
         return;
       }
 
-      if (
-        aiKeyStore === undefined &&
-        (event.key === null || event.key === AI_SETTINGS_STORAGE_KEY)
-      ) {
-        const nextSettings = readStoredAiSettings();
+      const isCrossTabReset =
+        event.key === null || (event.key === AI_SETTINGS_STORAGE_KEY && event.newValue === null);
+
+      if (isCrossTabReset) {
+        safeWipeSessionApiKey();
+        if (aiKeyStore === undefined) {
+          const nextSettings = readStoredAiSettings();
+          const nextStore = createKeyStore({
+            initialMode: nextSettings.storageMode,
+            initialTtl: nextSettings.localTtl,
+          });
+          const nextState = nextStore.getState();
+          prevHasKeyRef.current = nextState.hasKey;
+          prevKeyVersionRef.current = nextStore.getKeyVersion();
+          setDefaultKeyStore(nextStore);
+          setKeyStoreState(nextState);
+        } else {
+          aiKeyStore.clearKey();
+          const nextState = aiKeyStore.getState();
+          prevHasKeyRef.current = nextState.hasKey;
+          prevKeyVersionRef.current = aiKeyStore.getKeyVersion();
+          setKeyStoreState(nextState);
+        }
+        setAssistantSessionEpoch((epoch) => epoch + 1);
+        return;
+      }
+
+      if (aiKeyStore === undefined && event.key === AI_SETTINGS_STORAGE_KEY) {
         const currentState = defaultKeyStore.getState();
+        // Protect an active tab-local RAM key from unrelated settings changes in another tab.
+        if (currentState.mode === "memory" && currentState.hasKey) {
+          return;
+        }
+        const nextSettings = readStoredAiSettings();
         if (
           currentState.mode !== nextSettings.storageMode ||
           currentState.ttl !== nextSettings.localTtl
@@ -147,13 +200,30 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
             initialMode: nextSettings.storageMode,
             initialTtl: nextSettings.localTtl,
           });
+          const nextState = nextStore.getState();
+          if (prevHasKeyRef.current && !nextState.hasKey) {
+            setAssistantSessionEpoch((epoch) => epoch + 1);
+          }
+          prevHasKeyRef.current = nextState.hasKey;
+          prevKeyVersionRef.current = nextStore.getKeyVersion();
           setDefaultKeyStore(nextStore);
-          setKeyStoreState(nextStore.getState());
+          setKeyStoreState(nextState);
           return;
         }
       }
 
-      setKeyStoreState((aiKeyStore ?? defaultKeyStore).getState());
+      const activeStore = aiKeyStore ?? defaultKeyStore;
+      const nextState = activeStore.getState();
+      const nextKeyVersion = activeStore.getKeyVersion();
+      if (
+        prevHasKeyRef.current &&
+        (!nextState.hasKey || nextKeyVersion !== prevKeyVersionRef.current)
+      ) {
+        setAssistantSessionEpoch((epoch) => epoch + 1);
+      }
+      prevHasKeyRef.current = nextState.hasKey;
+      prevKeyVersionRef.current = nextKeyVersion;
+      setKeyStoreState(nextState);
     };
     window.addEventListener("storage", handleKeyStorageChange);
     return () => {
@@ -568,7 +638,11 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
       resetAiSettings();
       keyStore.clearKey();
       keyStore.setMode(DEFAULT_KEY_STORAGE_MODE, { ttl: DEFAULT_LOCAL_KEY_TTL });
+      prevHasKeyRef.current = false;
+      prevKeyVersionRef.current = keyStore.getKeyVersion();
       setKeyStoreState(keyStore.getState());
+      setAssistantSessionEpoch((epoch) => epoch + 1);
+      setIsAssistantOpen(false);
       setAssistantMessages([]);
       setAssistantHistory([]);
       setStagedPlan(null);
@@ -791,6 +865,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
               onClose={handleCloseAssistant}
               returnFocusRef={assistantButtonRef}
               isSettingsOpen={isSettingsOpen}
+              sessionEpoch={assistantSessionEpoch}
             />
           </Suspense>
         ) : null}

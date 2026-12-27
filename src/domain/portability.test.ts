@@ -3,6 +3,8 @@ import { calendarDate } from "./calendarDate";
 import {
   BACKUP_ENVELOPE_FORMAT,
   MAX_IMPORT_BYTES,
+  MAX_IMPORT_LISTS,
+  MAX_IMPORT_TASKS,
   exportWorkspaceBackup,
   formatBackupExportFilename,
   importWorkspaceBackup,
@@ -116,13 +118,13 @@ describe("portability", () => {
       expect(malformed.error).toMatch(/invalid json/i);
     });
 
-    it("rejects inputs exceeding 10 MB via both string length pre-check and UTF-8 byte length", () => {
+    it("rejects inputs exceeding 4 MB via both string length pre-check and UTF-8 byte length", () => {
       const oversizedAscii = " ".repeat(MAX_IMPORT_BYTES + 1);
       const asciiResult = importWorkspaceBackup(oversizedAscii);
       if (asciiResult.ok) {
         throw new Error("Expected oversized ASCII string to fail");
       }
-      expect(asciiResult.error).toMatch(/10 MB/i);
+      expect(asciiResult.error).toMatch(/4 MB/i);
 
       // Each euro sign is 1 UTF-16 code unit but 3 UTF-8 bytes.
       const multiByteCount = Math.floor(MAX_IMPORT_BYTES / 2);
@@ -134,7 +136,33 @@ describe("portability", () => {
       if (utf8Result.ok) {
         throw new Error("Expected oversized UTF-8 payload to fail");
       }
-      expect(utf8Result.error).toMatch(/10 MB/i);
+      expect(utf8Result.error).toMatch(/4 MB/i);
+    });
+
+    it("rejects backups exceeding MAX_IMPORT_LISTS or MAX_IMPORT_TASKS before full parsing", () => {
+      const tooManyLists = JSON.stringify({
+        schemaVersion: WORKSPACE_SCHEMA_VERSION,
+        lists: Array.from({ length: MAX_IMPORT_LISTS + 1 }, () => null),
+        tasks: [],
+        updatedAt: 100,
+      });
+      const listResult = importWorkspaceBackup(tooManyLists);
+      if (listResult.ok) {
+        throw new Error("Expected oversized lists array to fail");
+      }
+      expect(listResult.error).toContain(`${MAX_IMPORT_LISTS}`);
+
+      const tooManyTasks = JSON.stringify({
+        schemaVersion: WORKSPACE_SCHEMA_VERSION,
+        lists: [makeList()],
+        tasks: Array.from({ length: MAX_IMPORT_TASKS + 1 }, () => null),
+        updatedAt: 100,
+      });
+      const taskResult = importWorkspaceBackup(tooManyTasks);
+      if (taskResult.ok) {
+        throw new Error("Expected oversized tasks array to fail");
+      }
+      expect(taskResult.error).toContain(`${MAX_IMPORT_TASKS}`);
     });
 
     it("rejects legacy v1 top-level arrays and non-object JSON values", () => {

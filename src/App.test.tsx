@@ -10,6 +10,7 @@ import { WORKSPACE_SCHEMA_VERSION } from "./domain/types";
 import { THEME_STORAGE_KEY } from "./hooks/useTheme";
 import {
   AI_API_KEY_LOCAL_STORAGE_KEY,
+  AI_API_KEY_SESSION_STORAGE_KEY,
   AI_SETTINGS_STORAGE_KEY,
   PRUNING_POLICY_STORAGE_KEY,
 } from "./storage/storageKeys";
@@ -1502,6 +1503,174 @@ describe("App Google Tasks core workflows", () => {
       );
       expect(within(dialog).getByText(/Saved locally · expires/i)).toBeInTheDocument();
       expect(localStorage.getItem(AI_API_KEY_LOCAL_STORAGE_KEY)).toBe(localKeyPayload);
+    });
+
+    it("closes AssistantDrawer and aborts an in-flight turn on Reset all data", async () => {
+      const user = userEvent.setup();
+      let capturedSignal: AbortSignal | undefined;
+      let resolveTurn: ((value: AgentTransportResponse) => void) | null = null;
+      const transport: AgentTransport = {
+        async createTurn(request: AgentTransportRequest): Promise<AgentTransportResponse> {
+          capturedSignal = request.signal;
+          return new Promise<AgentTransportResponse>((resolve) => {
+            resolveTurn = resolve;
+          });
+        },
+      };
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaResetAbortKey123456", { mode: "session" });
+
+      render(
+        <App
+          repository={new LocalStorageTaskRepository()}
+          aiKeyStore={keyStore}
+          aiTransport={transport}
+        />,
+      );
+      await screen.findByText("No tasks yet. Add one!");
+
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      const composer = await screen.findByLabelText("Ask AI Assistant");
+      await user.type(composer, "In-flight prompt");
+      await user.click(screen.getByRole("button", { name: "Send message" }));
+      expect(capturedSignal?.aborted).toBe(false);
+
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      await user.click(within(dialog).getByRole("button", { name: "Reset all data" }));
+      await user.click(within(dialog).getByRole("button", { name: "Confirm reset" }));
+
+      await waitFor(() => expect(capturedSignal?.aborted).toBe(true));
+      expect(screen.queryByRole("dialog", { name: "AI Assistant" })).not.toBeInTheDocument();
+      expect(keyStore.getKey()).toBeNull();
+
+      const finish = resolveTurn as ((value: AgentTransportResponse) => void) | null;
+      finish?.({
+        steps: [{ type: "model_text", text: "Resurrected reply" }],
+        outputText: "Resurrected reply",
+        functionCalls: [],
+      });
+
+      await user.click(within(dialog).getByRole("button", { name: "Close settings" }));
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      expect(await screen.findByText(/Connect your Gemini API key/i)).toBeInTheDocument();
+      expect(screen.queryByText("Resurrected reply")).not.toBeInTheDocument();
+    });
+
+    it("wipes orphaned sessionStorage key on cross-tab reset and preserves tab-local memory key on non-reset updates", async () => {
+      const user = userEvent.setup();
+      localStorage.removeItem(AI_SETTINGS_STORAGE_KEY);
+      localStorage.removeItem(AI_API_KEY_LOCAL_STORAGE_KEY);
+      sessionStorage.removeItem(AI_API_KEY_SESSION_STORAGE_KEY);
+
+      render(<App repository={new LocalStorageTaskRepository()} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      // Configure a tab-local memory key through Settings.
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      await user.selectOptions(within(dialog).getByLabelText("Key storage mode"), "memory");
+      await user.type(within(dialog).getByLabelText("Gemini API key"), "AIzaMemoryOnlyKey12345");
+      await user.click(within(dialog).getByRole("button", { name: "Save key" }));
+      expect(within(dialog).getByText("Memory only")).toBeInTheDocument();
+
+      // Non-reset cross-tab settings update must NOT destroy the active memory key.
+      const remoteSettings = JSON.stringify({
+        model: "gemini-3.5-flash-lite",
+        storageMode: "local",
+        localTtl: "30d",
+        maxHistoryTurns: 10,
+      });
+      act(() => {
+        localStorage.setItem(AI_SETTINGS_STORAGE_KEY, remoteSettings);
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: AI_SETTINGS_STORAGE_KEY,
+            newValue: remoteSettings,
+          }),
+        );
+      });
+      expect(within(dialog).getByText("Memory only")).toBeInTheDocument();
+
+      // Cross-tab reset must wipe any orphaned sessionStorage key and clear active state.
+      sessionStorage.setItem(
+        AI_API_KEY_SESSION_STORAGE_KEY,
+        JSON.stringify({ v: 1, apiKey: "AIzaOrphanedSessionKey" }),
+      );
+      act(() => {
+        localStorage.removeItem(AI_SETTINGS_STORAGE_KEY);
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: AI_SETTINGS_STORAGE_KEY,
+            newValue: null,
+          }),
+        );
+      });
+      expect(sessionStorage.getItem(AI_API_KEY_SESSION_STORAGE_KEY)).toBeNull();
+      expect(within(dialog).getByText("Not configured")).toBeInTheDocument();
+    });
+
+    it("aborts in-flight AI turn when overwriting an active API key directly", async () => {
+      const user = userEvent.setup();
+      let capturedSignal: AbortSignal | undefined;
+      const transport: AgentTransport = {
+        async createTurn(request: AgentTransportRequest): Promise<AgentTransportResponse> {
+          capturedSignal = request.signal;
+          return new Promise<AgentTransportResponse>(() => {});
+        },
+      };
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaInitialKey123456", { mode: "session" });
+
+      render(
+        <App
+          repository={new LocalStorageTaskRepository()}
+          aiKeyStore={keyStore}
+          aiTransport={transport}
+        />,
+      );
+      await screen.findByText("No tasks yet. Add one!");
+
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      await user.type(await screen.findByLabelText("Ask AI Assistant"), "Start turn");
+      await user.click(screen.getByRole("button", { name: "Send message" }));
+      expect(capturedSignal?.aborted).toBe(false);
+
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      await user.type(within(dialog).getByLabelText("Gemini API key"), "AIzaReplacementKey999");
+      await user.click(within(dialog).getByRole("button", { name: "Save key" }));
+
+      await waitFor(() => expect(capturedSignal?.aborted).toBe(true));
+      expect(keyStore.getKey()).toBe("AIzaReplacementKey999");
+    });
+
+    it("clears injected aiKeyStore on cross-tab reset", async () => {
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaEmbeddedKey123456", { mode: "memory" });
+
+      render(<App repository={new LocalStorageTaskRepository()} aiKeyStore={keyStore} />);
+      await screen.findByText("No tasks yet. Add one!");
+      expect(keyStore.getKey()).toBe("AIzaEmbeddedKey123456");
+
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: AI_SETTINGS_STORAGE_KEY,
+            newValue: null,
+          }),
+        );
+      });
+      expect(keyStore.getKey()).toBeNull();
     });
   });
 });

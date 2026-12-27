@@ -332,14 +332,22 @@ export function SettingsModal({
   const usageStore = useMemo(() => createStorageUsageStore(storage), [storage]);
   const usage = useSyncExternalStore(usageStore.subscribe, usageStore.getSnapshot);
 
-  const [fallbackKeyStore] = useState<KeyStore>(() => createKeyStore());
+  const [fallbackKeyStore] = useState<KeyStore | null>(() => (keyStore ? null : createKeyStore()));
   const effectiveKeyStore = keyStore ?? fallbackKeyStore;
-  const [fallbackKeyStoreState, setFallbackKeyStoreState] = useState<KeyStoreState>(() =>
-    effectiveKeyStore.getState(),
+  const [fallbackKeyStoreState, setFallbackKeyStoreState] = useState<KeyStoreState | null>(() =>
+    keyStoreState ? null : (effectiveKeyStore?.getState() ?? null),
   );
-  const [fallbackAiSettings, setFallbackAiSettings] = useState<AiSettings>(DEFAULT_AI_SETTINGS);
-  const effectiveAiSettings = aiSettings ?? fallbackAiSettings;
-  const effectiveKeyState = keyStoreState ?? fallbackKeyStoreState;
+  const [fallbackAiSettings, setFallbackAiSettings] = useState<AiSettings | null>(() =>
+    aiSettings ? null : DEFAULT_AI_SETTINGS,
+  );
+  const effectiveAiSettings = aiSettings ?? fallbackAiSettings ?? DEFAULT_AI_SETTINGS;
+  const effectiveKeyState = keyStoreState ??
+    fallbackKeyStoreState ?? {
+      mode: DEFAULT_AI_SETTINGS.storageMode,
+      hasKey: false,
+      ttl: DEFAULT_AI_SETTINGS.localTtl,
+      expiresAt: null,
+    };
 
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
@@ -542,7 +550,7 @@ export function SettingsModal({
       return;
     }
     if (file.size > MAX_IMPORT_BYTES) {
-      setDataError("Backup file exceeds the 10 MB size limit.");
+      setDataError("Backup file exceeds the 4 MB size limit.");
       return;
     }
 
@@ -658,20 +666,23 @@ export function SettingsModal({
     if (onUpdateAiSettings) {
       onUpdateAiSettings(patch);
     } else {
-      setFallbackAiSettings((prev) => ({ ...prev, ...patch }));
+      setFallbackAiSettings((prev) => ({ ...(prev ?? DEFAULT_AI_SETTINGS), ...patch }));
     }
   };
 
   const notifyKeyStoreChange = () => {
     if (onKeyStoreChange) {
       onKeyStoreChange();
-    } else {
+    } else if (effectiveKeyStore) {
       setFallbackKeyStoreState(effectiveKeyStore.getState());
     }
   };
 
   const handleSaveApiKey = (event: FormEvent) => {
     event.preventDefault();
+    if (!effectiveKeyStore) {
+      return;
+    }
     setAiKeyError(null);
     setAiKeyFeedback(null);
     const result = effectiveKeyStore.saveKey(apiKeyDraft, {
@@ -693,6 +704,9 @@ export function SettingsModal({
   };
 
   const handleClearApiKey = () => {
+    if (!effectiveKeyStore) {
+      return;
+    }
     setAiKeyError(null);
     // Move focus proactively before the button becomes disabled so neither browsers nor jsdom
     // focusFixup can drop focus to document.body asynchronously.
@@ -705,7 +719,7 @@ export function SettingsModal({
   };
 
   const handleAiStorageModeChange = (rawMode: string) => {
-    if (!isApiKeyStorageMode(rawMode)) {
+    if (!isApiKeyStorageMode(rawMode) || !effectiveKeyStore) {
       return;
     }
     setAiKeyError(null);
@@ -716,7 +730,7 @@ export function SettingsModal({
   };
 
   const handleAiLocalTtlChange = (rawTtl: string) => {
-    if (!isLocalKeyTtl(rawTtl)) {
+    if (!isLocalKeyTtl(rawTtl) || !effectiveKeyStore) {
       return;
     }
     setAiKeyError(null);
@@ -844,9 +858,9 @@ export function SettingsModal({
           >
             <h3 id="settings-data-backup-heading">Data &amp; Backup</h3>
             <p className="settings-section-note">
-              Export your workspace as a schema v2 JSON backup, or import a backup file (max 10 MB;
-              legacy v1 arrays are not supported). Importing replaces the current workspace with
-              one-click Undo.
+              Export your workspace as a schema v2 JSON backup, or import a backup file (max 4 MB,
+              up to 200 lists and 10,000 tasks; legacy v1 arrays are not supported). Importing
+              replaces the current workspace with one-click Undo.
             </p>
 
             <div className="settings-actions-row">

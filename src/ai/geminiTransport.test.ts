@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   createGeminiTransport,
+  MAX_STEP_ARGUMENTS_CHARS,
+  MAX_STEP_SIGNATURE_CHARS,
+  MAX_STEP_SUMMARY_CHARS,
+  MAX_STEP_TEXT_CHARS,
+  MAX_STREAM_STEPS,
+  toSdkSteps,
   type GeminiSdkLoader,
   type GeminiSdkModule,
   type GeminiStreamEvent,
@@ -565,5 +571,252 @@ describe("createGeminiTransport audit regressions", () => {
     expect(response.outputText).toBe("ok");
     expect(setTimeoutSpy).not.toHaveBeenCalled();
     setTimeoutSpy.mockRestore();
+  });
+
+  it("rejects oversized thought summaries, signatures, direct arguments, and drops unmeasured rawStep fields", async () => {
+    const oversizedStartSummary = createGeminiTransport({
+      sdkLoader: async () =>
+        createFakeSdk(async () =>
+          toAsyncIterable([
+            {
+              event_type: "step.start",
+              index: 0,
+              step: {
+                type: "thought",
+                summary: [{ type: "text", text: "s".repeat(MAX_STEP_SUMMARY_CHARS + 1) }],
+              },
+            },
+          ]),
+        ).module,
+    });
+    await expect(
+      oversizedStartSummary.createTurn({
+        apiKey: "valid-key",
+        model: "gemini-helium",
+        systemInstruction: "sys",
+        steps: [],
+        tools: [],
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE", retryable: false });
+
+    const oversizedDeltaSummary = createGeminiTransport({
+      sdkLoader: async () =>
+        createFakeSdk(async () =>
+          toAsyncIterable([
+            { event_type: "step.start", index: 0, step: { type: "thought" } },
+            {
+              event_type: "step.delta",
+              index: 0,
+              delta: {
+                type: "thought_summary",
+                content: { text: "d".repeat(MAX_STEP_SUMMARY_CHARS + 1) },
+              },
+            },
+          ]),
+        ).module,
+    });
+    await expect(
+      oversizedDeltaSummary.createTurn({
+        apiKey: "valid-key",
+        model: "gemini-helium",
+        systemInstruction: "sys",
+        steps: [],
+        tools: [],
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE", retryable: false });
+
+    const oversizedSignature = createGeminiTransport({
+      sdkLoader: async () =>
+        createFakeSdk(async () =>
+          toAsyncIterable([
+            {
+              event_type: "step.start",
+              index: 0,
+              step: { type: "thought", signature: "k".repeat(MAX_STEP_SIGNATURE_CHARS + 1) },
+            },
+          ]),
+        ).module,
+    });
+    await expect(
+      oversizedSignature.createTurn({
+        apiKey: "valid-key",
+        model: "gemini-helium",
+        systemInstruction: "sys",
+        steps: [],
+        tools: [],
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE", retryable: false });
+
+    const oversizedDeltaSignature = createGeminiTransport({
+      sdkLoader: async () =>
+        createFakeSdk(async () =>
+          toAsyncIterable([
+            { event_type: "step.start", index: 0, step: { type: "thought" } },
+            {
+              event_type: "step.delta",
+              index: 0,
+              delta: {
+                type: "thought_signature",
+                signature: "k".repeat(MAX_STEP_SIGNATURE_CHARS + 1),
+              },
+            },
+          ]),
+        ).module,
+    });
+    await expect(
+      oversizedDeltaSignature.createTurn({
+        apiKey: "valid-key",
+        model: "gemini-helium",
+        systemInstruction: "sys",
+        steps: [],
+        tools: [],
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE", retryable: false });
+
+    const oversizedDirectArgs = createGeminiTransport({
+      sdkLoader: async () =>
+        createFakeSdk(async () =>
+          toAsyncIterable([
+            {
+              event_type: "step.start",
+              index: 0,
+              step: {
+                type: "function_call",
+                id: "fc-1",
+                name: "list_lists",
+                arguments: { blob: "x".repeat(MAX_STEP_ARGUMENTS_CHARS) },
+              },
+            },
+          ]),
+        ).module,
+    });
+    await expect(
+      oversizedDirectArgs.createTurn({
+        apiKey: "valid-key",
+        model: "gemini-helium",
+        systemInstruction: "sys",
+        steps: [],
+        tools: [],
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE", retryable: false });
+
+    // Unmeasured extra fields on streamed thought step.start must not be retained in thought.raw.
+    const cleanThoughtTransport = createGeminiTransport({
+      sdkLoader: async () =>
+        createFakeSdk(async () =>
+          toAsyncIterable([
+            {
+              event_type: "step.start",
+              index: 0,
+              step: {
+                type: "thought",
+                signature: "sig-ok",
+                summary: [{ type: "text", text: "ok" }],
+                unboundedBlob: "drop-me",
+              },
+            },
+            { event_type: "step.stop", index: 0 },
+          ]),
+        ).module,
+    });
+    const thoughtResp = await cleanThoughtTransport.createTurn({
+      apiKey: "valid-key",
+      model: "gemini-helium",
+      systemInstruction: "sys",
+      steps: [],
+      tools: [],
+    });
+    expect(thoughtResp.steps[0]).toEqual({
+      type: "thought",
+      signature: "sig-ok",
+      summary: "ok",
+      raw: {
+        type: "thought",
+        signature: "sig-ok",
+        summary: [{ type: "text", text: "ok" }],
+      },
+    });
+  });
+
+  it("rejects non-string/non-record function_result payloads in toSdkSteps", () => {
+    expect(() =>
+      toSdkSteps([{ type: "function_result", call_id: "c1", name: "list_lists", result: 42 }]),
+    ).toThrowError(AgentTransportError);
+    expect(() =>
+      toSdkSteps([{ type: "function_result", call_id: "c1", name: "list_lists", result: null }]),
+    ).toThrowError(AgentTransportError);
+  });
+
+  it("rejects streams exceeding MAX_STREAM_STEPS, MAX_STEP_TEXT_CHARS, or MAX_STEP_ARGUMENTS_CHARS", async () => {
+    const tooManySteps = Array.from({ length: MAX_STREAM_STEPS + 1 }, (_, index) => ({
+      event_type: "step.start" as const,
+      index,
+      step: { type: "model_output" },
+    }));
+    const stepsTransport = createGeminiTransport({
+      sdkLoader: async () => createFakeSdk(async () => toAsyncIterable(tooManySteps)).module,
+    });
+    await expect(
+      stepsTransport.createTurn({
+        apiKey: "valid-key",
+        model: "gemini-helium",
+        systemInstruction: "sys",
+        steps: [],
+        tools: [],
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE", retryable: false });
+
+    const textTransport = createGeminiTransport({
+      sdkLoader: async () =>
+        createFakeSdk(async () =>
+          toAsyncIterable([
+            { event_type: "step.start", index: 0, step: { type: "model_output" } },
+            {
+              event_type: "step.delta",
+              index: 0,
+              delta: { type: "text", text: "a".repeat(MAX_STEP_TEXT_CHARS + 1) },
+            },
+          ]),
+        ).module,
+    });
+    await expect(
+      textTransport.createTurn({
+        apiKey: "valid-key",
+        model: "gemini-helium",
+        systemInstruction: "sys",
+        steps: [],
+        tools: [],
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE", retryable: false });
+
+    const argsTransport = createGeminiTransport({
+      sdkLoader: async () =>
+        createFakeSdk(async () =>
+          toAsyncIterable([
+            {
+              event_type: "step.start",
+              index: 0,
+              step: { type: "function_call", id: "c1", name: "list_lists" },
+            },
+            {
+              event_type: "step.delta",
+              index: 0,
+              delta: {
+                type: "arguments_delta",
+                arguments: "x".repeat(MAX_STEP_ARGUMENTS_CHARS + 1),
+              },
+            },
+          ]),
+        ).module,
+    });
+    await expect(
+      argsTransport.createTurn({
+        apiKey: "valid-key",
+        model: "gemini-helium",
+        systemInstruction: "sys",
+        steps: [],
+        tools: [],
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE", retryable: false });
   });
 });

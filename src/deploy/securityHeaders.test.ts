@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import {
+  computeSha256Source,
+  extractInlineScripts,
+  verifyDistCspContents,
+} from "../../scripts/verify-dist-csp.mjs";
 import indexHtml from "../../index.html?raw";
 import headersFile from "../../public/_headers?raw";
 
@@ -75,10 +80,50 @@ describe("public/_headers", () => {
     expect(csp.get("object-src")).toEqual(["'none'"]);
     expect(csp.get("base-uri")).toEqual(["'none'"]);
     expect(csp.get("frame-ancestors")).toEqual(["'none'"]);
+    expect(csp.get("frame-src")).toEqual(["'none'"]);
+    expect(csp.get("worker-src")).toEqual(["'none'"]);
     expect(csp.get("form-action")).toEqual(["'none'"]);
+  });
+
+  it("sets Cross-Origin-Opener-Policy to same-origin", () => {
+    expect(headerValue("Cross-Origin-Opener-Policy")).toBe("same-origin");
   });
 
   it("sends HSTS for one year without includeSubDomains or preload", () => {
     expect(headerValue("Strict-Transport-Security")).toBe("max-age=31536000");
+  });
+});
+
+describe("verify-dist-csp helpers", () => {
+  it("extracts uppercase <SCRIPT> and ignores quoted src= inside other attributes", () => {
+    const html = [
+      '<SCRIPT data-note="foo src=bar">window.__ok = true;</SCRIPT>',
+      '<script src="/app.js"></script>',
+      "<SCRIPT SRC='/vendor.js'></SCRIPT>",
+    ].join("\n");
+
+    expect(extractInlineScripts(html)).toEqual(["window.__ok = true;"]);
+  });
+
+  it("scopes CSP lookup strictly to the /* path section", () => {
+    const scriptBody = "window.__theme = 'dark';";
+    const hash = computeSha256Source(scriptBody);
+    const html = `<html><head><SCRIPT data-info="x src=y">${scriptBody}</SCRIPT></head></html>`;
+
+    const scopedOnlyElsewhere = [
+      "/other/*",
+      `  Content-Security-Policy: default-src 'self'; script-src 'self' ${hash}`,
+      "/*",
+      "  X-Content-Type-Options: nosniff",
+    ].join("\n");
+    expect(verifyDistCspContents(html, scopedOnlyElsewhere).ok).toBe(false);
+
+    const validHeaders = [
+      "/other/*",
+      "  Content-Security-Policy: default-src 'none'",
+      "/*",
+      `  Content-Security-Policy: default-src 'self'; script-src 'self' ${hash}`,
+    ].join("\n");
+    expect(verifyDistCspContents(html, validHeaders)).toEqual({ ok: true, hash });
   });
 });

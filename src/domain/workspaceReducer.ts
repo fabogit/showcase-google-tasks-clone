@@ -241,9 +241,6 @@ function withUpdatedSnapshot(
 
 type SiblingGroup = Pick<TaskEntity, "listId" | "parentId">;
 
-const siblingGroupKey = ({ listId, parentId }: SiblingGroup): string =>
-  `${listId}::${parentId ?? "__root__"}`;
-
 /**
  * Renumbers `position` only inside the given sibling groups. Tasks of every other group are
  * returned untouched (same object identity), so a structural action costs a sort of the
@@ -253,11 +250,20 @@ function normalizeSiblingGroups(
   tasks: readonly TaskEntity[],
   groups: readonly SiblingGroup[],
 ): TaskEntity[] {
-  const keys = new Set(groups.map(siblingGroupKey));
+  const parentsByList = new Map<string, Set<string | null>>();
+  for (const group of groups) {
+    let parents = parentsByList.get(group.listId);
+    if (!parents) {
+      parents = new Set<string | null>();
+      parentsByList.set(group.listId, parents);
+    }
+    parents.add(group.parentId);
+  }
+
   const normalizedById = new Map<string, TaskEntity>();
 
   for (const task of normalizeTaskPositions(
-    tasks.filter((task) => keys.has(siblingGroupKey(task))),
+    tasks.filter((task) => parentsByList.get(task.listId)?.has(task.parentId) ?? false),
   )) {
     normalizedById.set(task.id, task);
   }
