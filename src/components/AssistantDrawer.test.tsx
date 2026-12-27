@@ -735,7 +735,7 @@ describe("AssistantDrawer", () => {
     ).toHaveTextContent(/Stopped after reaching the tool-call limit for this turn/i);
   });
 
-  it("renders overlay scrim below 1100px, sets aria-modal='true', traps focus, and restores focus on scrim dismiss", async () => {
+  it("renders overlay scrim at or below 68.75rem (1100px), sets aria-modal='true', traps focus, and restores focus on scrim dismiss", async () => {
     const user = userEvent.setup();
     const originalMatchMedia = window.matchMedia;
     Object.defineProperty(window, "matchMedia", {
