@@ -40,7 +40,12 @@ export interface TaskUpdatePatch {
   readonly dueDate?: CalendarDate | null;
 }
 
-export type RegisterDraftFlusher = (flusher: () => void) => () => void;
+export interface DraftFlusherHandle {
+  readonly flush: () => void;
+  readonly peekPatch: () => { readonly taskId: string; readonly patch: TaskUpdatePatch } | null;
+}
+
+export type RegisterDraftFlusher = (handle: DraftFlusherHandle) => () => void;
 
 interface TaskItemProps {
   readonly task: TaskEntity;
@@ -210,7 +215,18 @@ function TaskDetailsEditor({
     if (!onRegisterDraftFlusher) {
       return;
     }
-    return onRegisterDraftFlusher(() => flushDraft(true));
+    const handle: DraftFlusherHandle = {
+      flush: () => flushDraft(true),
+      peekPatch: () => {
+        const latest = latestRef.current;
+        const patch = buildDraftPatch(latest.baseline, latest.titleDraft, latest.notesDraft);
+        if (!patch) {
+          return null;
+        }
+        return { taskId: latest.task.id, patch };
+      },
+    };
+    return onRegisterDraftFlusher(handle);
   }, [flushDraft, onRegisterDraftFlusher]);
 
   const today = useToday();

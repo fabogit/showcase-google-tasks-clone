@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { TaskListEntity } from "../domain/types";
+import { MOBILE_DRAWER_MEDIA_QUERY } from "../utils/breakpoints";
 import { Sidebar } from "./Sidebar";
 
 const LISTS: readonly TaskListEntity[] = [
@@ -10,7 +11,7 @@ const LISTS: readonly TaskListEntity[] = [
 
 function mockViewport(isMobile: boolean) {
   vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
-    matches: isMobile && query === "(max-width: 840px)",
+    matches: isMobile && query === MOBILE_DRAWER_MEDIA_QUERY,
     media: query,
     onchange: null,
     addListener: vi.fn<() => void>(),
@@ -121,5 +122,40 @@ describe("Sidebar mobile drawer accessibility", () => {
     fireEvent.keyDown(document.body, { key: "Escape" });
     expect(onCloseMobile).not.toHaveBeenCalled();
     expect(menuButton).not.toHaveFocus();
+  });
+
+  it("renders sidebar-scrim only when the mobile drawer is open", () => {
+    mockViewport(false);
+    const { rerender } = render(
+      <Sidebar
+        lists={LISTS}
+        tasks={[]}
+        activeView={{ kind: "list", listId: "l1" }}
+        isOpen
+        onSelectView={vi.fn<() => void>()}
+        onCreateList={vi.fn<() => void>()}
+        onRenameList={vi.fn<() => void>()}
+        onDeleteList={vi.fn<() => void>()}
+        onCloseMobile={vi.fn<() => void>()}
+      />,
+    );
+    expect(document.querySelector(".sidebar-scrim")).not.toBeInTheDocument();
+
+    vi.restoreAllMocks();
+    mockViewport(true);
+    rerender(
+      <Sidebar
+        lists={LISTS}
+        tasks={[]}
+        activeView={{ kind: "list", listId: "l1" }}
+        isOpen
+        onSelectView={vi.fn<() => void>()}
+        onCreateList={vi.fn<() => void>()}
+        onRenameList={vi.fn<() => void>()}
+        onDeleteList={vi.fn<() => void>()}
+        onCloseMobile={vi.fn<() => void>()}
+      />,
+    );
+    expect(document.querySelector(".sidebar-scrim")).toBeInTheDocument();
   });
 });

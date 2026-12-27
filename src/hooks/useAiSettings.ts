@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { DEFAULT_MAX_HISTORY_TURNS } from "../ai/constants";
 import {
   DEFAULT_KEY_STORAGE_MODE,
   DEFAULT_LOCAL_KEY_TTL,
+  isLocalKeyTtl,
   type ApiKeyStorageMode,
   type LocalKeyTtl,
 } from "../ai/keyStore";
@@ -9,9 +11,11 @@ import { DEFAULT_GEMINI_MODEL, isGeminiModelId, type GeminiModelId } from "../ai
 import { AI_SETTINGS_STORAGE_KEY } from "../storage/storageKeys";
 import { isRecord } from "../utils/isRecord";
 
+export { isLocalKeyTtl };
+
 export const MIN_AI_HISTORY_TURNS = 1;
 export const MAX_AI_HISTORY_TURNS = 20;
-export const DEFAULT_AI_HISTORY_TURNS = 10;
+export const DEFAULT_AI_HISTORY_TURNS = DEFAULT_MAX_HISTORY_TURNS;
 
 export interface AiSettings {
   readonly model: GeminiModelId;
@@ -31,10 +35,6 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
 
 export function isApiKeyStorageMode(value: unknown): value is ApiKeyStorageMode {
   return value === "session" || value === "memory" || value === "local";
-}
-
-export function isLocalKeyTtl(value: unknown): value is LocalKeyTtl {
-  return value === "24h" || value === "7d" || value === "30d";
 }
 
 export function clampHistoryTurns(value: number): number {
@@ -116,24 +116,35 @@ function mergeAiSettingsPatch(current: AiSettings, patch: AiSettingsPatch): AiSe
   let localTtl = current.localTtl;
   let maxHistoryTurns = current.maxHistoryTurns;
 
-  if (patch.model !== undefined && isGeminiModelId(patch.model)) {
+  if (patch.model !== undefined && isGeminiModelId(patch.model) && patch.model !== current.model) {
     model = patch.model;
     changed = true;
   }
 
-  if (patch.storageMode !== undefined && isApiKeyStorageMode(patch.storageMode)) {
+  if (
+    patch.storageMode !== undefined &&
+    isApiKeyStorageMode(patch.storageMode) &&
+    patch.storageMode !== current.storageMode
+  ) {
     storageMode = patch.storageMode;
     changed = true;
   }
 
-  if (patch.localTtl !== undefined && isLocalKeyTtl(patch.localTtl)) {
+  if (
+    patch.localTtl !== undefined &&
+    isLocalKeyTtl(patch.localTtl) &&
+    patch.localTtl !== current.localTtl
+  ) {
     localTtl = patch.localTtl;
     changed = true;
   }
 
   if (typeof patch.maxHistoryTurns === "number" && Number.isFinite(patch.maxHistoryTurns)) {
-    maxHistoryTurns = clampHistoryTurns(patch.maxHistoryTurns);
-    changed = true;
+    const clamped = clampHistoryTurns(patch.maxHistoryTurns);
+    if (clamped !== current.maxHistoryTurns) {
+      maxHistoryTurns = clamped;
+      changed = true;
+    }
   }
 
   if (!changed) {
@@ -154,19 +165,24 @@ function mergeAiSettingsPatch(current: AiSettings, patch: AiSettingsPatch): AiSe
  */
 export function useAiSettings(): [AiSettings, (patch: AiSettingsPatch) => void, () => void] {
   const [aiSettings, setAiSettingsState] = useState<AiSettings>(() => readStoredAiSettings());
+  const latestSettingsRef = useRef<AiSettings>(aiSettings);
+
+  useLayoutEffect(() => {
+    latestSettingsRef.current = aiSettings;
+  }, [aiSettings]);
 
   const updateAiSettings = useCallback((patch: AiSettingsPatch) => {
-    setAiSettingsState((prev) => {
-      const next = mergeAiSettingsPatch(prev, patch);
-      if (next === null) {
-        return prev;
-      }
-      writeStoredAiSettings(next);
-      return next;
-    });
+    const next = mergeAiSettingsPatch(latestSettingsRef.current, patch);
+    if (next === null) {
+      return;
+    }
+    latestSettingsRef.current = next;
+    writeStoredAiSettings(next);
+    setAiSettingsState(next);
   }, []);
 
   const resetAiSettings = useCallback(() => {
+    latestSettingsRef.current = DEFAULT_AI_SETTINGS;
     clearStoredAiSettings();
     setAiSettingsState(DEFAULT_AI_SETTINGS);
   }, []);
@@ -178,13 +194,16 @@ export function useAiSettings(): [AiSettings, (patch: AiSettingsPatch) => void, 
 
     const handleStorageChange = (event: StorageEvent) => {
       if (event.key === null) {
+        latestSettingsRef.current = DEFAULT_AI_SETTINGS;
         setAiSettingsState(DEFAULT_AI_SETTINGS);
         return;
       }
       if (event.key !== AI_SETTINGS_STORAGE_KEY) {
         return;
       }
-      setAiSettingsState(parseAiSettingsPayload(event.newValue));
+      const next = parseAiSettingsPayload(event.newValue);
+      latestSettingsRef.current = next;
+      setAiSettingsState(next);
     };
 
     window.addEventListener("storage", handleStorageChange);

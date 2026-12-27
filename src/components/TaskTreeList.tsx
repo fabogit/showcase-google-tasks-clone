@@ -107,7 +107,7 @@ function AddSubtaskForm({ parentTitle, onSubmit, onCancel }: AddSubtaskFormProps
 interface SortableSubtaskItemProps {
   readonly subtask: TaskEntity;
   readonly lists: readonly TaskListEntity[];
-  readonly expandedTaskId: string | null;
+  readonly isExpanded: boolean;
   readonly onToggleExpand: (taskId: string) => void;
   readonly onToggleComplete: (taskId: string) => void;
   readonly onToggleStarred: (taskId: string) => void;
@@ -121,7 +121,7 @@ interface SortableSubtaskItemProps {
 function SortableSubtaskItem({
   subtask,
   lists,
-  expandedTaskId,
+  isExpanded,
   onToggleExpand,
   onToggleComplete,
   onToggleStarred,
@@ -151,7 +151,7 @@ function SortableSubtaskItem({
         isSubtask
         task={subtask}
         lists={lists}
-        isExpanded={expandedTaskId === subtask.id}
+        isExpanded={isExpanded}
         canOutdent={!subtask.isCompleted}
         onOutdent={() => onOutdentTask(subtask.id)}
         dragHandle={
@@ -178,11 +178,101 @@ function SortableSubtaskItem({
   );
 }
 
+interface SortableSubtaskListProps {
+  readonly parentId: string;
+  readonly parentTitle: string;
+  readonly subtasks: readonly TaskEntity[];
+  readonly lists: readonly TaskListEntity[];
+  readonly expandedSubtaskId: string | null;
+  readonly onToggleExpand: (taskId: string) => void;
+  readonly onToggleComplete: (taskId: string) => void;
+  readonly onToggleStarred: (taskId: string) => void;
+  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch) => void;
+  readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
+  readonly onDeleteTask: (taskId: string) => void;
+  readonly onOutdentTask: (taskId: string) => void;
+  readonly onReorderTasks: (parentId: string | null, orderedTaskIds: readonly string[]) => void;
+  readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
+}
+
+function SortableSubtaskList({
+  parentId,
+  parentTitle,
+  subtasks,
+  lists,
+  expandedSubtaskId,
+  onToggleExpand,
+  onToggleComplete,
+  onToggleStarred,
+  onUpdateTask,
+  onMoveTaskToList,
+  onDeleteTask,
+  onOutdentTask,
+  onReorderTasks,
+  onRegisterDraftFlusher,
+}: SortableSubtaskListProps): ReactElement {
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: { distance: 6 },
+    }),
+    useSensor(KeyboardSensor, {
+      coordinateGetter: sortableKeyboardCoordinates,
+    }),
+  );
+
+  const subtaskIds = useMemo(() => subtasks.map((subtask) => subtask.id), [subtasks]);
+
+  const handleSubtaskDragEnd = (event: DragEndEvent) => {
+    const { active, over } = event;
+    if (!over || active.id === over.id) {
+      return;
+    }
+
+    const oldIndex = subtaskIds.indexOf(String(active.id));
+    const newIndex = subtaskIds.indexOf(String(over.id));
+    if (oldIndex === -1 || newIndex === -1) {
+      return;
+    }
+
+    onReorderTasks(parentId, arrayMove(subtaskIds, oldIndex, newIndex));
+  };
+
+  return (
+    <DndContext
+      sensors={sensors}
+      collisionDetection={closestCenter}
+      onDragEnd={handleSubtaskDragEnd}
+    >
+      <SortableContext items={subtaskIds} strategy={verticalListSortingStrategy}>
+        <ul className="subtask-list" aria-label={`Subtasks for "${parentTitle}"`}>
+          {subtasks.map((subtask) => (
+            <SortableSubtaskItem
+              key={subtask.id}
+              subtask={subtask}
+              lists={lists}
+              isExpanded={expandedSubtaskId === subtask.id}
+              onToggleExpand={onToggleExpand}
+              onToggleComplete={onToggleComplete}
+              onToggleStarred={onToggleStarred}
+              onUpdateTask={onUpdateTask}
+              onMoveTaskToList={onMoveTaskToList}
+              onDeleteTask={onDeleteTask}
+              onOutdentTask={onOutdentTask}
+              onRegisterDraftFlusher={onRegisterDraftFlusher}
+            />
+          ))}
+        </ul>
+      </SortableContext>
+    </DndContext>
+  );
+}
+
 interface SortableRootGroupProps {
   readonly item: TaskTreeItem;
   readonly previousRootId: string | null;
   readonly lists: readonly TaskListEntity[];
-  readonly expandedTaskId: string | null;
+  readonly isRootExpanded: boolean;
+  readonly expandedSubtaskId: string | null;
   readonly isAddingSubtask: boolean;
   readonly onStartAddSubtask: (taskId: string) => void;
   readonly onCancelAddSubtask: () => void;
@@ -203,7 +293,8 @@ function SortableRootGroup({
   item,
   previousRootId,
   lists,
-  expandedTaskId,
+  isRootExpanded,
+  expandedSubtaskId,
   isAddingSubtask,
   onStartAddSubtask,
   onCancelAddSubtask,
@@ -222,32 +313,6 @@ function SortableRootGroup({
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: item.task.id,
   });
-
-  const sensors = useSensors(
-    useSensor(PointerSensor, {
-      activationConstraint: { distance: 6 },
-    }),
-    useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
-    }),
-  );
-
-  const subtaskIds = useMemo(() => item.subtasks.map((subtask) => subtask.id), [item.subtasks]);
-
-  const handleSubtaskDragEnd = (event: DragEndEvent) => {
-    const { active, over } = event;
-    if (!over || active.id === over.id) {
-      return;
-    }
-
-    const oldIndex = subtaskIds.indexOf(String(active.id));
-    const newIndex = subtaskIds.indexOf(String(over.id));
-    if (oldIndex === -1 || newIndex === -1) {
-      return;
-    }
-
-    onReorderTasks(item.task.id, arrayMove(subtaskIds, oldIndex, newIndex));
-  };
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -269,7 +334,7 @@ function SortableRootGroup({
         as="div"
         task={item.task}
         lists={lists}
-        isExpanded={expandedTaskId === item.task.id}
+        isExpanded={isRootExpanded}
         canAddSubtask={!item.task.isCompleted}
         onStartAddSubtask={onStartAddSubtask}
         canIndent={canIndent}
@@ -307,32 +372,22 @@ function SortableRootGroup({
       ) : null}
 
       {item.subtasks.length > 0 ? (
-        <DndContext
-          sensors={sensors}
-          collisionDetection={closestCenter}
-          onDragEnd={handleSubtaskDragEnd}
-        >
-          <SortableContext items={subtaskIds} strategy={verticalListSortingStrategy}>
-            <ul className="subtask-list" aria-label={`Subtasks for "${item.task.title}"`}>
-              {item.subtasks.map((subtask) => (
-                <SortableSubtaskItem
-                  key={subtask.id}
-                  subtask={subtask}
-                  lists={lists}
-                  expandedTaskId={expandedTaskId}
-                  onToggleExpand={onToggleExpand}
-                  onToggleComplete={onToggleComplete}
-                  onToggleStarred={onToggleStarred}
-                  onUpdateTask={onUpdateTask}
-                  onMoveTaskToList={onMoveTaskToList}
-                  onDeleteTask={onDeleteTask}
-                  onOutdentTask={onOutdentTask}
-                  onRegisterDraftFlusher={onRegisterDraftFlusher}
-                />
-              ))}
-            </ul>
-          </SortableContext>
-        </DndContext>
+        <SortableSubtaskList
+          parentId={item.task.id}
+          parentTitle={item.task.title}
+          subtasks={item.subtasks}
+          lists={lists}
+          expandedSubtaskId={expandedSubtaskId}
+          onToggleExpand={onToggleExpand}
+          onToggleComplete={onToggleComplete}
+          onToggleStarred={onToggleStarred}
+          onUpdateTask={onUpdateTask}
+          onMoveTaskToList={onMoveTaskToList}
+          onDeleteTask={onDeleteTask}
+          onOutdentTask={onOutdentTask}
+          onReorderTasks={onReorderTasks}
+          onRegisterDraftFlusher={onRegisterDraftFlusher}
+        />
       ) : null}
     </li>
   );
@@ -398,7 +453,13 @@ export function TaskTreeList({
               item={item}
               previousRootId={index > 0 ? items[index - 1].task.id : null}
               lists={lists}
-              expandedTaskId={expandedTaskId}
+              isRootExpanded={expandedTaskId === item.task.id}
+              expandedSubtaskId={
+                expandedTaskId !== null &&
+                item.subtasks.some((subtask) => subtask.id === expandedTaskId)
+                  ? expandedTaskId
+                  : null
+              }
               isAddingSubtask={addingSubtaskParentId === item.task.id}
               onStartAddSubtask={handleStartAddSubtask}
               onCancelAddSubtask={handleCancelAddSubtask}

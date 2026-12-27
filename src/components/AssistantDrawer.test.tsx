@@ -14,6 +14,7 @@ import {
 import { WORKSPACE_SCHEMA_VERSION, type WorkspaceSnapshotV2 } from "../domain/types";
 import type { BatchableWorkspaceAction } from "../domain/workspaceReducer";
 import { DEFAULT_AI_SETTINGS } from "../hooks/useAiSettings";
+import { MOBILE_DRAWER_MEDIA_QUERY } from "../utils/breakpoints";
 import {
   AssistantDrawer,
   QUICK_ACTIONS,
@@ -736,7 +737,7 @@ describe("AssistantDrawer", () => {
       writable: true,
       configurable: true,
       value: vi.fn<(query: string) => MediaQueryList>((query: string) => ({
-        matches: query === "(max-width: 840px)",
+        matches: query === MOBILE_DRAWER_MEDIA_QUERY,
         media: query,
         onchange: null,
         addListener: vi.fn<(listener: (ev: MediaQueryListEvent) => void) => void>(),
@@ -807,5 +808,112 @@ describe("AssistantDrawer", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(screen.queryByText("Leaked pre-reset response")).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("ignores same-tick double-submit on quick action chips", async () => {
+    let callCount = 0;
+    const signals: AbortSignal[] = [];
+    const resolvers: Array<(value: AgentTransportResponse) => void> = [];
+    const transport = new FakeTransport([
+      async (req) => {
+        callCount += 1;
+        if (req.signal) {
+          signals.push(req.signal);
+        }
+        return new Promise<AgentTransportResponse>((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+    ]);
+
+    render(<DrawerHarness keyStore={createConfiguredKeyStore()} transport={transport} />);
+
+    const chip = screen.getByRole("button", { name: QUICK_ACTIONS[3].label });
+    chip.click();
+    chip.click();
+
+    await waitFor(() => expect(callCount).toBe(1));
+    expect(signals).toHaveLength(1);
+    expect(screen.getAllByText(QUICK_ACTIONS[3].prompt)).toHaveLength(1);
+
+    resolvers[0]?.({
+      steps: [{ type: "model_text", text: "Single reply" }],
+      outputText: "Single reply",
+      functionCalls: [],
+    });
+    expect(await screen.findByText("Single reply")).toBeInTheDocument();
+  });
+
+  it("batches streaming deltas per animation frame and preserves manual scroll position when not pinned", async () => {
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    const cancelRafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    let resolveTurn: ((value: AgentTransportResponse) => void) | null = null;
+    let emitDelta: ((delta: string) => void) | null = null;
+    const transport = new FakeTransport([
+      async (req) => {
+        emitDelta = req.onTextDelta ?? null;
+        return new Promise<AgentTransportResponse>((resolve) => {
+          resolveTurn = resolve;
+        });
+      },
+    ]);
+
+    const scrollIntoViewMock = vi.fn<Element["scrollIntoView"]>();
+    const originalDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: scrollIntoViewMock,
+    });
+
+    try {
+      const user = userEvent.setup();
+      render(<DrawerHarness keyStore={createConfiguredKeyStore()} transport={transport} />);
+
+      await user.type(screen.getByLabelText("Ask AI Assistant"), "Stream test");
+      await user.click(screen.getByRole("button", { name: "Send message" }));
+      await waitFor(() => expect(emitDelta).not.toBeNull());
+
+      scrollIntoViewMock.mockClear();
+      const feed = screen.getByLabelText("Conversation");
+      Object.defineProperty(feed, "scrollHeight", { value: 1000, configurable: true });
+      Object.defineProperty(feed, "clientHeight", { value: 200, configurable: true });
+      Object.defineProperty(feed, "scrollTop", { value: 100, writable: true, configurable: true });
+      feed.dispatchEvent(new Event("scroll"));
+
+      const pushDelta = emitDelta as ((delta: string) => void) | null;
+      pushDelta?.("Hello ");
+      pushDelta?.("world");
+      // Multiple deltas in the same frame coalesce into a single rAF callback.
+      expect(rafQueue).toHaveLength(1);
+      expect(screen.queryByText("Hello world")).not.toBeInTheDocument();
+
+      const cb = rafQueue.shift();
+      cb?.(0);
+      expect(await screen.findByText("Hello world")).toBeInTheDocument();
+      // User scrolled up (700px from bottom > 80px threshold): auto-scroll must NOT yank.
+      expect(scrollIntoViewMock).not.toHaveBeenCalled();
+
+      const finish = resolveTurn as ((value: AgentTransportResponse) => void) | null;
+      finish?.({
+        steps: [{ type: "model_text", text: "Hello world!" }],
+        outputText: "Hello world!",
+        functionCalls: [],
+      });
+      expect(await screen.findByText("Hello world!")).toBeInTheDocument();
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(Element.prototype, "scrollIntoView", originalDescriptor);
+      } else {
+        Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+      }
+      rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
+    }
   });
 });

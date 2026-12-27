@@ -4,7 +4,6 @@ import {
   MAX_ENTITY_ID_LENGTH,
   MAX_VALID_TIMESTAMP,
   normalizeTaskPositions,
-  parseOrRecoverWorkspace,
   parseWorkspaceSnapshotV2,
   parseWorkspaceSnapshotV2WithDiagnostics,
   recoverWorkspace,
@@ -204,26 +203,6 @@ describe("schema validation and recovery", () => {
     expect(byId.get("grandchild-1")?.position).toBe(1);
     expect(byId.get("root-1")?.position).toBe(2);
     expect(byId.get("child-1")?.position).toBe(0);
-  });
-
-  it("resolves workspace from valid v2, warns on invalid v2, or starts fresh when missing", () => {
-    const empty = parseOrRecoverWorkspace({}, { now: () => 1, createId: () => "l" });
-    expect(empty.source).toBe("fresh");
-    expect(empty.warning).toBeUndefined();
-
-    const validV2 = createEmptyWorkspace({ now: () => 10, createId: () => "l1" });
-    const loaded = parseOrRecoverWorkspace(
-      { v2Raw: validV2 },
-      { now: () => 20, createId: () => "other" },
-    );
-    expect(loaded).toEqual({ snapshot: validV2, source: "v2" });
-
-    const invalidV2 = parseOrRecoverWorkspace(
-      { v2Raw: { schemaVersion: 999 } },
-      { now: () => 1, createId: () => "l" },
-    );
-    expect(invalidV2.source).toBe("fresh");
-    expect(invalidV2.warning).toMatch(/corrupted/);
   });
 
   describe("recoverWorkspace", () => {

@@ -77,7 +77,7 @@ interface ParsedLocalRecord {
   readonly ttl: LocalKeyTtl;
 }
 
-function isLocalKeyTtl(value: unknown): value is LocalKeyTtl {
+export function isLocalKeyTtl(value: unknown): value is LocalKeyTtl {
   return value === "24h" || value === "7d" || value === "30d";
 }
 

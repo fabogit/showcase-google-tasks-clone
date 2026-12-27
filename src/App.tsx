@@ -4,52 +4,48 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactElement,
 } from "react";
 import type { ChangePlan } from "./ai/changePlan";
-import {
-  DEFAULT_KEY_STORAGE_MODE,
-  DEFAULT_LOCAL_KEY_TTL,
-  createKeyStore,
-  type KeyStore,
-  type KeyStoreState,
-} from "./ai/keyStore";
+import type { KeyStore } from "./ai/keyStore";
 import type { AgentStep, AgentTransport } from "./ai/transport";
 import AddTaskForm from "./components/AddTaskForm";
 import type { ApplyChangePlanResult, AssistantChatMessage } from "./components/AssistantDrawer";
 import { CompletedSection } from "./components/CompletedSection";
 import { Header } from "./components/Header";
 import { SortIcon } from "./components/Icons";
-import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar, type SidebarActiveView } from "./components/Sidebar";
 import { StorageBanner } from "./components/StorageBanner";
-import type { TaskUpdatePatch } from "./components/TaskItem";
+import type { DraftFlusherHandle, TaskUpdatePatch } from "./components/TaskItem";
 import TaskList from "./components/TaskList";
 import { TaskTreeList } from "./components/TaskTreeList";
 import { UndoSnackbar } from "./components/UndoSnackbar";
 import { isSortMode } from "./domain/schema";
-import { selectGlobalSearchResults, selectStarredTasks } from "./domain/selectors";
+import { selectGlobalSearchTasks, selectStarredTasks } from "./domain/selectors";
 import { createStableListGroupsSelector } from "./domain/stableListGroups";
 import type { SortMode, WorkspaceSnapshotV2 } from "./domain/types";
-import { applyBatchActions, type BatchableWorkspaceAction } from "./domain/workspaceReducer";
-import { readStoredAiSettings, useAiSettings } from "./hooks/useAiSettings";
+import {
+  applyBatchActions,
+  createInitialWorkspaceState,
+  workspaceReducer,
+  type BatchableWorkspaceAction,
+} from "./domain/workspaceReducer";
+import { useAiSettings } from "./hooks/useAiSettings";
+import { useKeyStore } from "./hooks/useKeyStore";
 import { usePruningPolicy } from "./hooks/usePruningPolicy";
 import { useTheme } from "./hooks/useTheme";
 import { useWorkspace } from "./hooks/useWorkspace";
-import {
-  AI_API_KEY_LOCAL_STORAGE_KEY,
-  AI_API_KEY_SESSION_STORAGE_KEY,
-  AI_SETTINGS_STORAGE_KEY,
-} from "./storage/storageKeys";
 import { deleteAllBackups } from "./storage/storageMaintenance";
 import type { TaskRepository } from "./storage/TaskRepository";
 import { createId } from "./utils/id";
 import "./App.css";
 
 const LazyAssistantDrawer = lazy(() => import("./components/AssistantDrawer"));
+const LazySettingsModal = lazy(() => import("./components/SettingsModal"));
 
 export type ActiveView = SidebarActiveView;
 
@@ -57,14 +53,6 @@ interface AppProps {
   readonly repository?: TaskRepository;
   readonly aiTransport?: AgentTransport;
   readonly aiKeyStore?: KeyStore;
-}
-
-function safeWipeSessionApiKey(): void {
-  try {
-    window.sessionStorage.removeItem(AI_API_KEY_SESSION_STORAGE_KEY);
-  } catch {
-    // Ignore storage SecurityError when sessionStorage is unavailable.
-  }
 }
 
 /**
@@ -87,14 +75,20 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
   const [themePreference, setThemePreference, resetThemePreference] = useTheme();
   const [pruningPolicy, setPruningPolicy, resetPruningPolicy] = usePruningPolicy();
   const [aiSettings, updateAiSettings, resetAiSettings] = useAiSettings();
-  const [defaultKeyStore, setDefaultKeyStore] = useState<KeyStore>(() =>
-    createKeyStore({
-      initialMode: aiSettings.storageMode,
-      initialTtl: aiSettings.localTtl,
-    }),
-  );
-  const keyStore = aiKeyStore ?? defaultKeyStore;
-  const [keyStoreState, setKeyStoreState] = useState<KeyStoreState>(() => keyStore.getState());
+  const [assistantSessionEpoch, setAssistantSessionEpoch] = useState(0);
+  const invalidateAssistantSession = useCallback(() => {
+    setAssistantSessionEpoch((epoch) => epoch + 1);
+  }, []);
+  const {
+    keyStore,
+    keyStoreState,
+    syncKeyStoreState: handleKeyStoreStateSync,
+    resetKeyStore,
+  } = useKeyStore({
+    aiKeyStore,
+    initialSettings: aiSettings,
+    onSessionInvalidated: invalidateAssistantSession,
+  });
   const {
     state,
     dispatch,
@@ -116,7 +110,6 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] = useState<"ai" | null>(null);
   const [isAssistantOpen, setIsAssistantOpen] = useState(false);
-  const [assistantSessionEpoch, setAssistantSessionEpoch] = useState(0);
   const [assistantMessages, setAssistantMessages] = useState<readonly AssistantChatMessage[]>([]);
   const [assistantHistory, setAssistantHistory] = useState<readonly AgentStep[]>([]);
   const [stagedPlan, setStagedPlan] = useState<ChangePlan | null>(null);
@@ -124,112 +117,13 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
   const assistantButtonRef = useRef<HTMLButtonElement>(null);
   const settingsButtonRef = useRef<HTMLButtonElement>(null);
   const isResettingRef = useRef(false);
-  const prevHasKeyRef = useRef<boolean>(keyStoreState.hasKey);
-  const prevKeyVersionRef = useRef<number>(keyStore.getKeyVersion());
+  const isAssistantOpenRef = useRef(isAssistantOpen);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
-  const activeDraftFlusherRef = useRef<(() => void) | null>(null);
+  const activeDraftFlusherRef = useRef<DraftFlusherHandle | null>(null);
 
-  const handleKeyStoreStateSync = useCallback(() => {
-    const nextState = keyStore.getState();
-    const nextKeyVersion = keyStore.getKeyVersion();
-    if (
-      prevHasKeyRef.current &&
-      (!nextState.hasKey || nextKeyVersion !== prevKeyVersionRef.current)
-    ) {
-      setAssistantSessionEpoch((epoch) => epoch + 1);
-    }
-    prevHasKeyRef.current = nextState.hasKey;
-    prevKeyVersionRef.current = nextKeyVersion;
-    setKeyStoreState(nextState);
-  }, [keyStore]);
-
-  useEffect(() => {
-    if (typeof window === "undefined") {
-      return;
-    }
-    const handleKeyStorageChange = (event: StorageEvent) => {
-      if (
-        event.key !== null &&
-        event.key !== AI_API_KEY_LOCAL_STORAGE_KEY &&
-        event.key !== AI_SETTINGS_STORAGE_KEY
-      ) {
-        return;
-      }
-
-      const isCrossTabReset =
-        event.key === null || (event.key === AI_SETTINGS_STORAGE_KEY && event.newValue === null);
-
-      if (isCrossTabReset) {
-        safeWipeSessionApiKey();
-        if (aiKeyStore === undefined) {
-          const nextSettings = readStoredAiSettings();
-          const nextStore = createKeyStore({
-            initialMode: nextSettings.storageMode,
-            initialTtl: nextSettings.localTtl,
-          });
-          const nextState = nextStore.getState();
-          prevHasKeyRef.current = nextState.hasKey;
-          prevKeyVersionRef.current = nextStore.getKeyVersion();
-          setDefaultKeyStore(nextStore);
-          setKeyStoreState(nextState);
-        } else {
-          aiKeyStore.clearKey();
-          const nextState = aiKeyStore.getState();
-          prevHasKeyRef.current = nextState.hasKey;
-          prevKeyVersionRef.current = aiKeyStore.getKeyVersion();
-          setKeyStoreState(nextState);
-        }
-        setAssistantSessionEpoch((epoch) => epoch + 1);
-        return;
-      }
-
-      if (aiKeyStore === undefined && event.key === AI_SETTINGS_STORAGE_KEY) {
-        const currentState = defaultKeyStore.getState();
-        // Protect an active tab-local RAM key from unrelated settings changes in another tab.
-        if (currentState.mode === "memory" && currentState.hasKey) {
-          return;
-        }
-        const nextSettings = readStoredAiSettings();
-        if (
-          currentState.mode !== nextSettings.storageMode ||
-          currentState.ttl !== nextSettings.localTtl
-        ) {
-          // Construct a fresh KeyStore initialized from storage rather than calling setMode(),
-          // so another tab's persisted local key is never wiped or rewritten during sync.
-          const nextStore = createKeyStore({
-            initialMode: nextSettings.storageMode,
-            initialTtl: nextSettings.localTtl,
-          });
-          const nextState = nextStore.getState();
-          if (prevHasKeyRef.current && !nextState.hasKey) {
-            setAssistantSessionEpoch((epoch) => epoch + 1);
-          }
-          prevHasKeyRef.current = nextState.hasKey;
-          prevKeyVersionRef.current = nextStore.getKeyVersion();
-          setDefaultKeyStore(nextStore);
-          setKeyStoreState(nextState);
-          return;
-        }
-      }
-
-      const activeStore = aiKeyStore ?? defaultKeyStore;
-      const nextState = activeStore.getState();
-      const nextKeyVersion = activeStore.getKeyVersion();
-      if (
-        prevHasKeyRef.current &&
-        (!nextState.hasKey || nextKeyVersion !== prevKeyVersionRef.current)
-      ) {
-        setAssistantSessionEpoch((epoch) => epoch + 1);
-      }
-      prevHasKeyRef.current = nextState.hasKey;
-      prevKeyVersionRef.current = nextKeyVersion;
-      setKeyStoreState(nextState);
-    };
-    window.addEventListener("storage", handleKeyStorageChange);
-    return () => {
-      window.removeEventListener("storage", handleKeyStorageChange);
-    };
-  }, [aiKeyStore, defaultKeyStore]);
+  useLayoutEffect(() => {
+    isAssistantOpenRef.current = isAssistantOpen;
+  }, [isAssistantOpen]);
 
   useEffect(() => {
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
@@ -243,10 +137,12 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
         event.key.toLowerCase() === "j"
       ) {
         event.preventDefault();
-        if (isAssistantOpen) {
+        if (isAssistantOpenRef.current) {
+          isAssistantOpenRef.current = false;
           setIsAssistantOpen(false);
           assistantButtonRef.current?.focus();
         } else {
+          isAssistantOpenRef.current = true;
           setIsAssistantOpen(true);
         }
       }
@@ -255,19 +151,19 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
     return () => {
       document.removeEventListener("keydown", handleGlobalKeyDown);
     };
-  }, [isSettingsOpen, isAssistantOpen]);
+  }, [isSettingsOpen]);
 
-  const handleRegisterDraftFlusher = useCallback((flusher: () => void) => {
-    activeDraftFlusherRef.current = flusher;
+  const handleRegisterDraftFlusher = useCallback((handle: DraftFlusherHandle) => {
+    activeDraftFlusherRef.current = handle;
     return () => {
-      if (activeDraftFlusherRef.current === flusher) {
+      if (activeDraftFlusherRef.current === handle) {
         activeDraftFlusherRef.current = null;
       }
     };
   }, []);
 
   const flushActiveEditorDraft = () => {
-    activeDraftFlusherRef.current?.();
+    activeDraftFlusherRef.current?.flush();
   };
 
   const { lists, tasks } = state.snapshot;
@@ -298,9 +194,9 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
   const trimmedSearch = deferredSearchQuery.trim();
   const isSearching = trimmedSearch.length > 0;
 
-  const globalSearchResults = useMemo(
-    () => (isSearching ? selectGlobalSearchResults(tasks, lists, trimmedSearch) : []),
-    [isSearching, lists, tasks, trimmedSearch],
+  const globalSearchTasks = useMemo(
+    () => (isSearching ? selectGlobalSearchTasks(tasks, trimmedSearch) : []),
+    [isSearching, tasks, trimmedSearch],
   );
 
   const starredTasks = useMemo(
@@ -311,8 +207,8 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
   // Keeps the previous result so unchanged items keep their identity and memoized children skip.
   const [selectListGroups] = useState(createStableListGroupsSelector);
   const listGroups = useMemo(
-    () => selectListGroups(tasks, activeList),
-    [activeList, selectListGroups, tasks],
+    () => (!isSearching && activeView.kind === "list" ? selectListGroups(tasks, activeList) : null),
+    [activeList, activeView.kind, isSearching, selectListGroups, tasks],
   );
 
   const handleSelectView = (view: ActiveView) => {
@@ -527,7 +423,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
   };
 
   const handleOpenAiSettings = useCallback(() => {
-    activeDraftFlusherRef.current?.();
+    activeDraftFlusherRef.current?.flush();
     setExpandedTaskId(null);
     setIsSidebarOpen(false);
     setSettingsInitialSection("ai");
@@ -571,7 +467,17 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
       return { ok: false, reason: "Select at least one change to apply." };
     }
     const now = Date.now();
-    const dryRun = applyBatchActions(state.snapshot, actions, now);
+    const pendingDraft = activeDraftFlusherRef.current?.peekPatch() ?? null;
+    const dryRunSnapshot =
+      pendingDraft === null
+        ? state.snapshot
+        : workspaceReducer(createInitialWorkspaceState(state.snapshot), {
+            type: "UPDATE_TASK",
+            taskId: pendingDraft.taskId,
+            patch: pendingDraft.patch,
+            now,
+          }).snapshot;
+    const dryRun = applyBatchActions(dryRunSnapshot, actions, now);
     if (!dryRun.ok) {
       return { ok: false, reason: dryRun.reason };
     }
@@ -636,11 +542,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
       resetThemePreference();
       resetPruningPolicy();
       resetAiSettings();
-      keyStore.clearKey();
-      keyStore.setMode(DEFAULT_KEY_STORAGE_MODE, { ttl: DEFAULT_LOCAL_KEY_TTL });
-      prevHasKeyRef.current = false;
-      prevKeyVersionRef.current = keyStore.getKeyVersion();
-      setKeyStoreState(keyStore.getState());
+      resetKeyStore();
       setAssistantSessionEpoch((epoch) => epoch + 1);
       setIsAssistantOpen(false);
       setAssistantMessages([]);
@@ -665,15 +567,15 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
           <div className="tasks-card-header">
             <h2>Search results</h2>
             <span className="tasks-card-subtitle">
-              {globalSearchResults.length} match
-              {globalSearchResults.length === 1 ? "" : "es"}
+              {globalSearchTasks.length} match
+              {globalSearchTasks.length === 1 ? "" : "es"}
             </span>
           </div>
-          {globalSearchResults.length === 0 ? (
+          {globalSearchTasks.length === 0 ? (
             <p className="empty-state">No matching tasks found.</p>
           ) : (
             <TaskList
-              tasks={globalSearchResults.map((entry) => entry.task)}
+              tasks={globalSearchTasks}
               lists={lists}
               listTitleById={listTitleById}
               expandedTaskId={expandedTaskId}
@@ -690,7 +592,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
       );
     }
 
-    if (activeView.kind === "starred") {
+    if (activeView.kind === "starred" || listGroups === null) {
       return (
         <>
           <div className="tasks-card-header">
@@ -874,27 +776,44 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
       <UndoSnackbar undoEntry={state.undoEntry} onUndo={handleUndo} onDismiss={handleDismissUndo} />
 
       {isSettingsOpen ? (
-        <SettingsModal
-          themePreference={themePreference}
-          onThemePreferenceChange={setThemePreference}
-          workspaceSnapshot={state.snapshot}
-          persistVersion={persistVersion}
-          onImportWorkspace={handleImportWorkspace}
-          pruningPolicy={pruningPolicy}
-          onPruningPolicyChange={setPruningPolicy}
-          onPruneCompleted={handlePruneCompleted}
-          persistence={persistence}
-          isHydrating={isHydrating}
-          onResetAllData={handleResetAllData}
-          onClose={handleCloseSettings}
-          returnFocusRef={settingsInitialSection === "ai" ? assistantButtonRef : settingsButtonRef}
-          aiSettings={aiSettings}
-          onUpdateAiSettings={updateAiSettings}
-          keyStore={keyStore}
-          keyStoreState={keyStoreState}
-          onKeyStoreChange={handleKeyStoreStateSync}
-          initialFocusSection={settingsInitialSection ?? undefined}
-        />
+        <Suspense
+          fallback={
+            <div className="settings-modal-backdrop" role="presentation">
+              <dialog
+                open
+                className="settings-modal-dialog"
+                aria-modal="true"
+                aria-label="Settings"
+              >
+                <p className="settings-section-note">Loading settings…</p>
+              </dialog>
+            </div>
+          }
+        >
+          <LazySettingsModal
+            themePreference={themePreference}
+            onThemePreferenceChange={setThemePreference}
+            workspaceSnapshot={state.snapshot}
+            persistVersion={persistVersion}
+            onImportWorkspace={handleImportWorkspace}
+            pruningPolicy={pruningPolicy}
+            onPruningPolicyChange={setPruningPolicy}
+            onPruneCompleted={handlePruneCompleted}
+            persistence={persistence}
+            isHydrating={isHydrating}
+            onResetAllData={handleResetAllData}
+            onClose={handleCloseSettings}
+            returnFocusRef={
+              settingsInitialSection === "ai" ? assistantButtonRef : settingsButtonRef
+            }
+            aiSettings={aiSettings}
+            onUpdateAiSettings={updateAiSettings}
+            keyStore={keyStore}
+            keyStoreState={keyStoreState}
+            onKeyStoreChange={handleKeyStoreStateSync}
+            initialFocusSection={settingsInitialSection ?? undefined}
+          />
+        </Suspense>
       ) : null}
     </div>
   );

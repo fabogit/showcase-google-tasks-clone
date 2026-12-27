@@ -1003,4 +1003,34 @@ describe("SettingsModal", () => {
     expect(readKeyCalls).toEqual([]);
     sessionGetSpy.mockRestore();
   });
+
+  it("ignores reset completion without warnings when unmounted mid-reset", async () => {
+    const user = userEvent.setup();
+    let resolveReset: ((value: boolean) => void) | null = null;
+    const onResetAllData = vi.fn<() => Promise<boolean>>(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveReset = resolve;
+        }),
+    );
+
+    const { unmount } = render(
+      <ModalHarness
+        storage={createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" })}
+        onResetAllData={onResetAllData}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Reset all data" }));
+    await user.click(screen.getByRole("button", { name: "Confirm reset" }));
+    expect(onResetAllData).toHaveBeenCalledTimes(1);
+
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    unmount();
+    const finish = resolveReset as ((value: boolean) => void) | null;
+    finish?.(true);
+    await Promise.resolve();
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+    consoleErrorSpy.mockRestore();
+  });
 });
