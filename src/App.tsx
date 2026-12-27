@@ -125,15 +125,21 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
   const settingsButtonRef = useRef<HTMLButtonElement>(null);
   const isResettingRef = useRef(false);
   const prevHasKeyRef = useRef<boolean>(keyStoreState.hasKey);
+  const prevKeyVersionRef = useRef<number>(keyStore.getKeyVersion());
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const activeDraftFlusherRef = useRef<(() => void) | null>(null);
 
   const handleKeyStoreStateSync = useCallback(() => {
     const nextState = keyStore.getState();
-    if (prevHasKeyRef.current && !nextState.hasKey) {
+    const nextKeyVersion = keyStore.getKeyVersion();
+    if (
+      prevHasKeyRef.current &&
+      (!nextState.hasKey || nextKeyVersion !== prevKeyVersionRef.current)
+    ) {
       setAssistantSessionEpoch((epoch) => epoch + 1);
     }
     prevHasKeyRef.current = nextState.hasKey;
+    prevKeyVersionRef.current = nextKeyVersion;
     setKeyStoreState(nextState);
   }, [keyStore]);
 
@@ -163,11 +169,14 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
           });
           const nextState = nextStore.getState();
           prevHasKeyRef.current = nextState.hasKey;
+          prevKeyVersionRef.current = nextStore.getKeyVersion();
           setDefaultKeyStore(nextStore);
           setKeyStoreState(nextState);
         } else {
+          aiKeyStore.clearKey();
           const nextState = aiKeyStore.getState();
           prevHasKeyRef.current = nextState.hasKey;
+          prevKeyVersionRef.current = aiKeyStore.getKeyVersion();
           setKeyStoreState(nextState);
         }
         setAssistantSessionEpoch((epoch) => epoch + 1);
@@ -196,17 +205,24 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
             setAssistantSessionEpoch((epoch) => epoch + 1);
           }
           prevHasKeyRef.current = nextState.hasKey;
+          prevKeyVersionRef.current = nextStore.getKeyVersion();
           setDefaultKeyStore(nextStore);
           setKeyStoreState(nextState);
           return;
         }
       }
 
-      const nextState = (aiKeyStore ?? defaultKeyStore).getState();
-      if (prevHasKeyRef.current && !nextState.hasKey) {
+      const activeStore = aiKeyStore ?? defaultKeyStore;
+      const nextState = activeStore.getState();
+      const nextKeyVersion = activeStore.getKeyVersion();
+      if (
+        prevHasKeyRef.current &&
+        (!nextState.hasKey || nextKeyVersion !== prevKeyVersionRef.current)
+      ) {
         setAssistantSessionEpoch((epoch) => epoch + 1);
       }
       prevHasKeyRef.current = nextState.hasKey;
+      prevKeyVersionRef.current = nextKeyVersion;
       setKeyStoreState(nextState);
     };
     window.addEventListener("storage", handleKeyStorageChange);
@@ -623,6 +639,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
       keyStore.clearKey();
       keyStore.setMode(DEFAULT_KEY_STORAGE_MODE, { ttl: DEFAULT_LOCAL_KEY_TTL });
       prevHasKeyRef.current = false;
+      prevKeyVersionRef.current = keyStore.getKeyVersion();
       setKeyStoreState(keyStore.getState());
       setAssistantSessionEpoch((epoch) => epoch + 1);
       setIsAssistantOpen(false);

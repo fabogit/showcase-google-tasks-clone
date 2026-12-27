@@ -349,6 +349,7 @@ describe("SettingsModal", () => {
     expect(fileInput.value).toBe("");
 
     // Oversize file must be rejected before calling file.text().
+    expect(screen.getByText(/max 4 MB, up to 200 lists and 10,000 tasks/i)).toBeInTheDocument();
     const oversizedFile = new File(["{}"], "huge.json", { type: "application/json" });
     Object.defineProperty(oversizedFile, "size", { value: MAX_IMPORT_BYTES + 1 });
     const textSpy = vi.spyOn(oversizedFile, "text");

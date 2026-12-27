@@ -1612,5 +1612,65 @@ describe("App Google Tasks core workflows", () => {
       expect(sessionStorage.getItem(AI_API_KEY_SESSION_STORAGE_KEY)).toBeNull();
       expect(within(dialog).getByText("Not configured")).toBeInTheDocument();
     });
+
+    it("aborts in-flight AI turn when overwriting an active API key directly", async () => {
+      const user = userEvent.setup();
+      let capturedSignal: AbortSignal | undefined;
+      const transport: AgentTransport = {
+        async createTurn(request: AgentTransportRequest): Promise<AgentTransportResponse> {
+          capturedSignal = request.signal;
+          return new Promise<AgentTransportResponse>(() => {});
+        },
+      };
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaInitialKey123456", { mode: "session" });
+
+      render(
+        <App
+          repository={new LocalStorageTaskRepository()}
+          aiKeyStore={keyStore}
+          aiTransport={transport}
+        />,
+      );
+      await screen.findByText("No tasks yet. Add one!");
+
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      await user.type(await screen.findByLabelText("Ask AI Assistant"), "Start turn");
+      await user.click(screen.getByRole("button", { name: "Send message" }));
+      expect(capturedSignal?.aborted).toBe(false);
+
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      await user.type(within(dialog).getByLabelText("Gemini API key"), "AIzaReplacementKey999");
+      await user.click(within(dialog).getByRole("button", { name: "Save key" }));
+
+      await waitFor(() => expect(capturedSignal?.aborted).toBe(true));
+      expect(keyStore.getKey()).toBe("AIzaReplacementKey999");
+    });
+
+    it("clears injected aiKeyStore on cross-tab reset", async () => {
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaEmbeddedKey123456", { mode: "memory" });
+
+      render(<App repository={new LocalStorageTaskRepository()} aiKeyStore={keyStore} />);
+      await screen.findByText("No tasks yet. Add one!");
+      expect(keyStore.getKey()).toBe("AIzaEmbeddedKey123456");
+
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: AI_SETTINGS_STORAGE_KEY,
+            newValue: null,
+          }),
+        );
+      });
+      expect(keyStore.getKey()).toBeNull();
+    });
   });
 });

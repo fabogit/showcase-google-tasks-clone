@@ -436,11 +436,56 @@ describe("compileProposedChangePlan", () => {
     }
 
     expect(compiled.plan.items.map((item) => item.description)).toEqual([
-      'Update task "Root task" (due date -> 2026-12-30, notes -> updated)',
+      'Update task "Root task" (due date -> 2026-12-30, notes -> updated (15 chars: "new secret note"))',
       'Update task "Root task" (due date -> cleared, notes -> cleared)',
       'Clear 2 completed tasks in list "Work"',
       'Delete list "Work" (2 tasks)',
     ]);
+  });
+
+  it("truncates long multi-line notes previews and includes subtask cascade counts on delete_task", () => {
+    const snapshot = createSnapshot();
+    const longNotes =
+      "Line one\n\n   line two with extra spacing that definitely exceeds sixty characters in total";
+    const compiled = compileProposedChangePlan(
+      {
+        summary: "Update notes and delete parent",
+        operations: [
+          { type: "update_task", taskId: "task-1", notes: longNotes },
+          { type: "delete_task", taskId: "sub-1" },
+          { type: "delete_task", taskId: "task-1" },
+        ],
+      },
+      snapshot,
+      { createId: makeSeqId(), now: () => 20 },
+    );
+
+    if (!compiled.ok) {
+      throw new Error(`Expected compilation to succeed, got: ${compiled.error}`);
+    }
+
+    const expectedCollapsed = longNotes.replace(/\s+/g, " ").trim();
+    const expectedPreview = `${expectedCollapsed.slice(0, 57)}...`;
+    expect(compiled.plan.items.map((item) => item.description)).toEqual([
+      `Update task "Root task" (notes -> updated (${longNotes.length} chars: "${expectedPreview}"))`,
+      'Delete task "Subtask"',
+      'Delete task "Root task"',
+    ]);
+
+    const deleteWithSubtask = compileProposedChangePlan(
+      {
+        summary: "Delete parent with subtask",
+        operations: [{ type: "delete_task", taskId: "task-1" }],
+      },
+      snapshot,
+      { createId: makeSeqId(), now: () => 20 },
+    );
+    if (!deleteWithSubtask.ok) {
+      throw new Error(`Expected compilation to succeed, got: ${deleteWithSubtask.error}`);
+    }
+    expect(deleteWithSubtask.plan.items[0].description).toBe(
+      'Delete task "Root task" (+ 1 subtask)',
+    );
   });
 
   it("omits task count when deleting an empty list", () => {
@@ -680,5 +725,68 @@ describe("validateChangePlan", () => {
     }
     expect(partialStale.isStale).toBe(true);
     expect(partialStale.failedItemId).toBe(compiled.plan.items[1].id);
+  });
+
+  it("blocks stale parent TOGGLE_TASK_COMPLETED when subtasks were added or flipped remotely", () => {
+    const baseSnapshot = createSnapshot();
+    const compiled = compileProposedChangePlan(
+      {
+        summary: "Complete root task",
+        operations: [{ type: "toggle_task_completed", taskId: "task-1" }],
+      },
+      baseSnapshot,
+      { createId: makeSeqId(), now: () => 1_000 },
+    );
+    if (!compiled.ok) {
+      throw new Error(`Expected compilation to succeed, got: ${compiled.error}`);
+    }
+
+    expect(compiled.plan.items[0].expectedSubtaskStates).toEqual([
+      { taskId: "sub-1", isCompleted: false },
+    ]);
+
+    const flippedSubtaskSnapshot: WorkspaceSnapshotV2 = {
+      ...baseSnapshot,
+      updatedAt: 999,
+      tasks: baseSnapshot.tasks.map((t) =>
+        t.id === "sub-1" ? { ...t, isCompleted: true, completedAt: 900 } : t,
+      ),
+    };
+    const flippedCheck = validateChangePlan(compiled.plan, flippedSubtaskSnapshot);
+    if (flippedCheck.ok) {
+      throw new Error("Expected stale subtask completion flip to conflict");
+    }
+    expect(flippedCheck.isStale).toBe(true);
+    expect(flippedCheck.failedItemId).toBe(compiled.plan.items[0].id);
+    expect(flippedCheck.reason).toMatch(/subtasks/i);
+
+    const addedSubtaskSnapshot: WorkspaceSnapshotV2 = {
+      ...baseSnapshot,
+      updatedAt: 999,
+      tasks: [
+        ...baseSnapshot.tasks,
+        {
+          id: "sub-2",
+          listId: "list-1",
+          parentId: "task-1",
+          title: "New subtask",
+          notes: "",
+          dueDate: null,
+          isCompleted: false,
+          isStarred: false,
+          position: 1,
+          createdAt: 900,
+          updatedAt: 900,
+          completedAt: null,
+        },
+      ],
+    };
+    const addedCheck = validateChangePlan(compiled.plan, addedSubtaskSnapshot);
+    if (addedCheck.ok) {
+      throw new Error("Expected stale added subtask to conflict");
+    }
+    expect(addedCheck.isStale).toBe(true);
+    expect(addedCheck.failedItemId).toBe(compiled.plan.items[0].id);
+    expect(addedCheck.reason).toMatch(/subtasks/i);
   });
 });

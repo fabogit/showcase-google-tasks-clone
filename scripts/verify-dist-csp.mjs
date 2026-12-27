@@ -3,14 +3,25 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+function hasSrcAttribute(attributes) {
+  // Strip quoted attribute values so text like data-note="foo src=bar" is not mistaken for src=.
+  const stripped = attributes.replace(/"[^"]*"|'[^']*'/g, "");
+  return /(?:^|\s)src(?:\s*=|\s|$)/i.test(stripped);
+}
+
 /**
  * Extracts inline `<script>` bodies (those without a `src` attribute) from an HTML document,
  * matching how browsers compute CSP SHA-256 hashes.
  */
 export function extractInlineScripts(html) {
-  return [...html.matchAll(/<script(?![^>]*\ssrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(
-    (match) => match[1] ?? "",
-  );
+  const scripts = [];
+  for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    const attributes = match[1] ?? "";
+    if (!hasSrcAttribute(attributes)) {
+      scripts.push(match[2] ?? "");
+    }
+  }
+  return scripts;
 }
 
 /**
@@ -21,12 +32,32 @@ export function computeSha256Source(content) {
   return `'sha256-${hash}'`;
 }
 
-function readHeaderValue(headersContent, name) {
+function parseHeaderSections(headersContent) {
+  const sections = new Map();
+  let currentPath = null;
+  for (const rawLine of headersContent.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("#")) {
+      continue;
+    }
+    if (trimmed.startsWith("/")) {
+      currentPath = trimmed;
+      if (!sections.has(currentPath)) {
+        sections.set(currentPath, []);
+      }
+      continue;
+    }
+    if (currentPath !== null) {
+      sections.get(currentPath).push(trimmed);
+    }
+  }
+  return sections;
+}
+
+function readHeaderValue(headersContent, name, path = "/*") {
+  const lines = parseHeaderSections(headersContent).get(path) ?? [];
   const prefix = `${name.toLowerCase()}:`;
-  const line = headersContent
-    .split(/\r?\n/)
-    .map((entry) => entry.trim())
-    .find((entry) => entry.toLowerCase().startsWith(prefix));
+  const line = lines.find((entry) => entry.toLowerCase().startsWith(prefix));
   if (line === undefined) {
     return null;
   }

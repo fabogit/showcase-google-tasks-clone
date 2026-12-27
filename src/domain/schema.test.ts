@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   createEmptyWorkspace,
   MAX_ENTITY_ID_LENGTH,
+  MAX_VALID_TIMESTAMP,
   normalizeTaskPositions,
   parseOrRecoverWorkspace,
   parseWorkspaceSnapshotV2,
@@ -478,8 +479,14 @@ describe("schema validation and recovery", () => {
       expect(byId.get("t2")?.position).toBe(0);
     });
 
-    it("rejects negative, float, and unsafe-integer timestamps", () => {
-      for (const badTs of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    it("rejects negative, float, unsafe-integer, and saturating timestamps", () => {
+      for (const badTs of [
+        -1,
+        1.5,
+        MAX_VALID_TIMESTAMP + 1,
+        Number.MAX_SAFE_INTEGER,
+        Number.MAX_SAFE_INTEGER + 1,
+      ]) {
         expect(parse({ lists: [{ ...validList, createdAt: badTs }] })).toBeNull();
         expect(parse({ lists: [{ ...validList, updatedAt: badTs }] })).toBeNull();
         const badTaskCreated = parse({ tasks: [{ ...validTask, createdAt: badTs }] });
@@ -491,18 +498,27 @@ describe("schema validation and recovery", () => {
         });
         expect(badCompleted?.tasks).toEqual([]);
       }
+      expect(parse({ lists: [{ ...validList, updatedAt: MAX_VALID_TIMESTAMP }] })).not.toBeNull();
     });
 
-    it("rejects entity IDs with whitespace or exceeding MAX_ENTITY_ID_LENGTH under strict import", () => {
+    it("rejects entity IDs with whitespace, control chars, or exceeding MAX_ENTITY_ID_LENGTH under strict import", () => {
       const longId = "x".repeat(MAX_ENTITY_ID_LENGTH + 1);
       const result = parseWorkspaceSnapshotV2WithDiagnostics(
         {
           schemaVersion: WORKSPACE_SCHEMA_VERSION,
           updatedAt: 100,
-          lists: [validList, { ...validList, id: " list-ws " }, { ...validList, id: longId }],
+          lists: [
+            validList,
+            { ...validList, id: " list-ws " },
+            { ...validList, id: "list inner" },
+            { ...validList, id: "list\u0000ctl" },
+            { ...validList, id: longId },
+          ],
           tasks: [
             validTask,
             { ...validTask, id: " task-ws " },
+            { ...validTask, id: "task\tinner" },
+            { ...validTask, id: "task\u007fctl" },
             { ...validTask, id: longId },
             { ...validTask, id: "child-bad-parent", parentId: " parent-ws " },
             { ...validTask, id: "child-long-parent", parentId: longId },
@@ -513,8 +529,8 @@ describe("schema validation and recovery", () => {
 
       expect(result.snapshot?.lists.map((l) => l.id)).toEqual([validList.id]);
       expect(result.snapshot?.tasks.map((t) => t.id)).toEqual([validTask.id]);
-      expect(result.warnings.some((w) => /invalid ID/i.test(w) && /2 lists/i.test(w))).toBe(true);
-      expect(result.warnings.some((w) => /invalid ID/i.test(w) && /4 tasks/i.test(w))).toBe(true);
+      expect(result.warnings.some((w) => /invalid ID/i.test(w) && /4 lists/i.test(w))).toBe(true);
+      expect(result.warnings.some((w) => /invalid ID/i.test(w) && /6 tasks/i.test(w))).toBe(true);
     });
   });
 });

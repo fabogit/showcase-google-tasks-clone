@@ -17,6 +17,8 @@ export const DEFAULT_GEMINI_TIMEOUT_MS = 60_000;
 export const MAX_STREAM_STEPS = 64;
 export const MAX_STEP_TEXT_CHARS = 256 * 1024;
 export const MAX_STEP_ARGUMENTS_CHARS = 512 * 1024;
+export const MAX_STEP_SUMMARY_CHARS = 64 * 1024;
+export const MAX_STEP_SIGNATURE_CHARS = 64 * 1024;
 
 interface SdkUsage {
   readonly total_input_tokens?: number;
@@ -109,7 +111,7 @@ interface StepBuilder {
   hasArgumentsDelta: boolean;
   signature?: string;
   summaryParts: string[];
-  rawStep?: unknown;
+  summaryLength: number;
   finalized: boolean;
 }
 
@@ -133,7 +135,7 @@ function toSdkTextContentArray(raw: unknown): GenAiInteractions.TextContent[] {
   return contents;
 }
 
-function toSdkSteps(rawInput: unknown): GenAiInteractions.Step[] {
+export function toSdkSteps(rawInput: unknown): GenAiInteractions.Step[] {
   if (!Array.isArray(rawInput)) {
     return [];
   }
@@ -180,16 +182,21 @@ function toSdkSteps(rawInput: unknown): GenAiInteractions.Step[] {
         break;
       case "function_result":
         if (typeof item.call_id === "string") {
+          let result: string | Record<string, unknown>;
+          if (typeof item.result === "string" || isRecord(item.result)) {
+            result = item.result;
+          } else {
+            throw new AgentTransportError(
+              "INVALID_RESPONSE",
+              "Function result step has an invalid result payload.",
+              { retryable: false },
+            );
+          }
           steps.push({
             type: "function_result",
             call_id: item.call_id,
             ...(typeof item.name === "string" ? { name: item.name } : {}),
-            result:
-              typeof item.result === "string"
-                ? item.result
-                : isRecord(item.result)
-                  ? item.result
-                  : {},
+            result,
             ...(item.is_error === true ? { is_error: true } : {}),
           });
         }
@@ -404,8 +411,55 @@ function createEmptyBuilder(kind: BuilderKind): StepBuilder {
     argumentsBuffer: "",
     hasArgumentsDelta: false,
     summaryParts: [],
+    summaryLength: 0,
     finalized: false,
   };
+}
+
+function setBoundedSignature(builder: StepBuilder, signature: string): void {
+  if (signature.length > MAX_STEP_SIGNATURE_CHARS) {
+    throw new AgentTransportError(
+      "INVALID_RESPONSE",
+      `Stream thought signature exceeded maximum of ${MAX_STEP_SIGNATURE_CHARS} characters.`,
+      { retryable: false },
+    );
+  }
+  builder.signature = signature;
+}
+
+function appendBoundedSummary(builder: StepBuilder, chunk: string): void {
+  if (chunk.length === 0) {
+    return;
+  }
+  if (builder.summaryLength + chunk.length > MAX_STEP_SUMMARY_CHARS) {
+    throw new AgentTransportError(
+      "INVALID_RESPONSE",
+      `Stream thought summary exceeded maximum of ${MAX_STEP_SUMMARY_CHARS} characters.`,
+      { retryable: false },
+    );
+  }
+  builder.summaryParts.push(chunk);
+  builder.summaryLength += chunk.length;
+}
+
+function measureDirectArguments(rawArgs: Record<string, unknown>): void {
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(rawArgs);
+  } catch {
+    throw new AgentTransportError(
+      "INVALID_RESPONSE",
+      "Stream function_call arguments could not be serialized.",
+      { retryable: false },
+    );
+  }
+  if (serialized === undefined || serialized.length > MAX_STEP_ARGUMENTS_CHARS) {
+    throw new AgentTransportError(
+      "INVALID_RESPONSE",
+      `Streamed function arguments exceeded maximum of ${MAX_STEP_ARGUMENTS_CHARS} characters.`,
+      { retryable: false },
+    );
+  }
 }
 
 function getOrCreateBuilder(
@@ -483,7 +537,6 @@ function applyStepStart(
 
   const builder = getOrCreateBuilder(builders, event.index, kind);
   builder.kind = kind;
-  builder.rawStep = rawStep;
 
   if (kind === "model_output") {
     const initialText = extractTextContentArray(rawStep.content);
@@ -503,12 +556,10 @@ function applyStepStart(
 
   if (kind === "thought") {
     if (typeof rawStep.signature === "string") {
-      builder.signature = rawStep.signature;
+      setBoundedSignature(builder, rawStep.signature);
     }
     const initialSummary = extractTextContentArray(rawStep.summary);
-    if (initialSummary.length > 0) {
-      builder.summaryParts.push(initialSummary);
-    }
+    appendBoundedSummary(builder, initialSummary);
     return;
   }
 
@@ -520,6 +571,7 @@ function applyStepStart(
       builder.name = rawStep.name;
     }
     if (isRecord(rawStep.arguments)) {
+      measureDirectArguments(rawStep.arguments);
       builder.directArguments = rawStep.arguments;
     }
   }
@@ -579,7 +631,7 @@ function applyStepDelta(
         builder.kind = "thought";
       }
       if (typeof delta.signature === "string") {
-        builder.signature = delta.signature;
+        setBoundedSignature(builder, delta.signature);
       }
       return;
     }
@@ -589,9 +641,9 @@ function applyStepDelta(
         builder.kind = "thought";
       }
       if (isRecord(delta.content) && typeof delta.content.text === "string") {
-        builder.summaryParts.push(delta.content.text);
+        appendBoundedSummary(builder, delta.content.text);
       } else if (typeof delta.content === "string") {
-        builder.summaryParts.push(delta.content);
+        appendBoundedSummary(builder, delta.content);
       }
       return;
     }
@@ -657,9 +709,7 @@ function finalizeBuilder(builder: StepBuilder): {
 
   if (builder.kind === "thought") {
     const summary = builder.summaryParts.length > 0 ? builder.summaryParts.join("") : undefined;
-    const raw: Record<string, unknown> = isRecord(builder.rawStep)
-      ? { ...builder.rawStep, type: "thought" }
-      : { type: "thought" };
+    const raw: Record<string, unknown> = { type: "thought" };
 
     if (builder.signature !== undefined) {
       raw.signature = builder.signature;

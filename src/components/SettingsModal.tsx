@@ -858,9 +858,9 @@ export function SettingsModal({
           >
             <h3 id="settings-data-backup-heading">Data &amp; Backup</h3>
             <p className="settings-section-note">
-              Export your workspace as a schema v2 JSON backup, or import a backup file (max 4 MB;
-              legacy v1 arrays are not supported). Importing replaces the current workspace with
-              one-click Undo.
+              Export your workspace as a schema v2 JSON backup, or import a backup file (max 4 MB,
+              up to 200 lists and 10,000 tasks; legacy v1 arrays are not supported). Importing
+              replaces the current workspace with one-click Undo.
             </p>
 
             <div className="settings-actions-row">

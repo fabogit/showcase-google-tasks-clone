@@ -22,6 +22,11 @@ const RISK_SEVERITY: Readonly<Record<RiskTier, number>> = {
   DESTRUCTIVE: 2,
 };
 
+export interface SubtaskStateSnapshot {
+  readonly taskId: string;
+  readonly isCompleted: boolean;
+}
+
 export interface ChangePlanItem {
   readonly id: string;
   readonly description: string;
@@ -29,6 +34,7 @@ export interface ChangePlanItem {
   readonly action: BatchableWorkspaceAction;
   readonly selectedByDefault: true;
   readonly expectedCompleted?: boolean;
+  readonly expectedSubtaskStates?: readonly SubtaskStateSnapshot[];
   readonly expectedStarred?: boolean;
 }
 
@@ -151,10 +157,14 @@ export function validateChangePlan(
     for (let index = 0; index < selectedItems.length; index += 1) {
       const item = selectedItems[index];
 
-      if (item.action.type === "TOGGLE_TASK_COMPLETED" && item.expectedCompleted !== undefined) {
+      if (item.action.type === "TOGGLE_TASK_COMPLETED") {
         const { taskId } = item.action;
         const liveTask = currentSnapshot.tasks.find((task) => task.id === taskId);
-        if (liveTask && liveTask.isCompleted !== item.expectedCompleted) {
+        if (
+          item.expectedCompleted !== undefined &&
+          liveTask &&
+          liveTask.isCompleted !== item.expectedCompleted
+        ) {
           return {
             ok: false,
             isStale: true,
@@ -162,6 +172,29 @@ export function validateChangePlan(
             failedIndex: index,
             reason: `Task "${liveTask.title}" completion state changed since this plan was drafted. Refresh and review before applying.`,
           };
+        }
+        if (item.expectedSubtaskStates !== undefined && liveTask) {
+          const liveSubtasks = currentSnapshot.tasks
+            .filter((task) => task.parentId === taskId)
+            .map((task) => ({ taskId: task.id, isCompleted: task.isCompleted }))
+            .sort((a, b) => (a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0));
+          const expected = item.expectedSubtaskStates;
+          const subtasksChanged =
+            liveSubtasks.length !== expected.length ||
+            liveSubtasks.some(
+              (sub, subIndex) =>
+                sub.taskId !== expected[subIndex].taskId ||
+                sub.isCompleted !== expected[subIndex].isCompleted,
+            );
+          if (subtasksChanged) {
+            return {
+              ok: false,
+              isStale: true,
+              failedItemId: item.id,
+              failedIndex: index,
+              reason: `Subtasks of "${liveTask.title}" changed since this plan was drafted. Refresh and review before applying.`,
+            };
+          }
         }
       }
 
@@ -470,7 +503,13 @@ function describeAction(
         changes.push(`due date -> ${action.patch.dueDate ?? "cleared"}`);
       }
       if (action.patch.notes !== undefined) {
-        changes.push(`notes -> ${action.patch.notes.length === 0 ? "cleared" : "updated"}`);
+        if (action.patch.notes.length === 0) {
+          changes.push("notes -> cleared");
+        } else {
+          const collapsed = action.patch.notes.replace(/\s+/g, " ").trim();
+          const preview = collapsed.length > 60 ? `${collapsed.slice(0, 57)}...` : collapsed;
+          changes.push(`notes -> updated (${action.patch.notes.length} chars: "${preview}")`);
+        }
       }
       return changes.length > 0
         ? `Update task "${taskLabel(action.taskId)}" (${changes.join(", ")})`
@@ -480,8 +519,18 @@ function describeAction(
       return `Toggle completion on task "${taskLabel(action.taskId)}"`;
     case "TOGGLE_TASK_STARRED":
       return `Toggle star on task "${taskLabel(action.taskId)}"`;
-    case "DELETE_TASK":
+    case "DELETE_TASK": {
+      let subtaskCount = 0;
+      for (const task of snapshot.tasks) {
+        if (task.parentId === action.taskId) {
+          subtaskCount += 1;
+        }
+      }
+      if (subtaskCount > 0) {
+        return `Delete task "${taskLabel(action.taskId)}" (+ ${subtaskCount} subtask${subtaskCount === 1 ? "" : "s"})`;
+      }
       return `Delete task "${taskLabel(action.taskId)}"`;
+    }
     case "CLEAR_COMPLETED_TASKS": {
       const completedCount = countCompletedTargetsInList(snapshot, action.listId);
       return `Clear ${completedCount} completed task${completedCount === 1 ? "" : "s"} in list "${listLabel(action.listId)}"`;
@@ -869,12 +918,17 @@ export function compileProposedChangePlan(
 
     const action = parsed.value.action;
     let expectedCompleted: boolean | undefined;
+    let expectedSubtaskStates: readonly SubtaskStateSnapshot[] | undefined;
     let expectedStarred: boolean | undefined;
 
     if (action.type === "TOGGLE_TASK_COMPLETED") {
       const target = draftSnapshot.tasks.find((task) => task.id === action.taskId);
       if (target) {
         expectedCompleted = target.isCompleted;
+        expectedSubtaskStates = draftSnapshot.tasks
+          .filter((task) => task.parentId === action.taskId)
+          .map((task) => ({ taskId: task.id, isCompleted: task.isCompleted }))
+          .sort((a, b) => (a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0));
       }
     } else if (action.type === "TOGGLE_TASK_STARRED") {
       const target = draftSnapshot.tasks.find((task) => task.id === action.taskId);
@@ -903,6 +957,7 @@ export function compileProposedChangePlan(
       action,
       selectedByDefault: true,
       ...(expectedCompleted !== undefined ? { expectedCompleted } : {}),
+      ...(expectedSubtaskStates !== undefined ? { expectedSubtaskStates } : {}),
       ...(expectedStarred !== undefined ? { expectedStarred } : {}),
     });
   }

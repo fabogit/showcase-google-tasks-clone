@@ -27,17 +27,33 @@ export interface ResolvedWorkspace {
 }
 
 export const MAX_ENTITY_ID_LENGTH = 128;
+export const MAX_VALID_TIMESTAMP = Number.MAX_SAFE_INTEGER - 1_000_000;
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
 function isSafeNonNegativeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= MAX_VALID_TIMESTAMP
+  );
 }
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
+}
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isValidEntityId(value: unknown, enforceLengthLimits: boolean): value is string {
@@ -45,7 +61,7 @@ function isValidEntityId(value: unknown, enforceLengthLimits: boolean): value is
     return false;
   }
   if (enforceLengthLimits) {
-    return value === value.trim() && value.length <= MAX_ENTITY_ID_LENGTH;
+    return value.length <= MAX_ENTITY_ID_LENGTH && !/\s/.test(value) && !hasControlChar(value);
   }
   return true;
 }
@@ -397,7 +413,7 @@ export function parseWorkspaceSnapshotV2WithDiagnostics(
 
   if (droppedInvalidListIds > 0) {
     warnings.push(
-      `Dropped ${droppedInvalidListIds} ${pluralize(droppedInvalidListIds, "list")} with invalid ID (leading/trailing whitespace or exceeds ${MAX_ENTITY_ID_LENGTH} characters).`,
+      `Dropped ${droppedInvalidListIds} ${pluralize(droppedInvalidListIds, "list")} with invalid ID (whitespace, control characters, or exceeds ${MAX_ENTITY_ID_LENGTH} characters).`,
     );
   }
   if (droppedInvalidLists > 0) {
@@ -457,7 +473,7 @@ export function parseWorkspaceSnapshotV2WithDiagnostics(
 
   if (droppedInvalidTaskIds > 0) {
     warnings.push(
-      `Dropped ${droppedInvalidTaskIds} ${pluralize(droppedInvalidTaskIds, "task")} with invalid ID (leading/trailing whitespace or exceeds ${MAX_ENTITY_ID_LENGTH} characters).`,
+      `Dropped ${droppedInvalidTaskIds} ${pluralize(droppedInvalidTaskIds, "task")} with invalid ID (whitespace, control characters, or exceeds ${MAX_ENTITY_ID_LENGTH} characters).`,
     );
   }
   if (droppedInvalidTasks > 0) {
