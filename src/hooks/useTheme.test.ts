@@ -67,7 +67,13 @@ describe("useTheme", () => {
           changeHandler = listener as (event: MediaQueryListEvent) => void;
         }
       }),
-      removeEventListener: vi.fn<MediaQueryList["removeEventListener"]>(),
+      removeEventListener: vi.fn<
+        (_type: string, listener: EventListenerOrEventListenerObject | null) => void
+      >((_type, listener) => {
+        if (listener === changeHandler) {
+          changeHandler = undefined;
+        }
+      }),
       dispatchEvent: vi.fn<MediaQueryList["dispatchEvent"]>(() => false),
     }));
 
@@ -112,7 +118,13 @@ describe("useTheme", () => {
           changeHandler = listener as (event: MediaQueryListEvent) => void;
         }
       }),
-      removeEventListener: vi.fn<MediaQueryList["removeEventListener"]>(),
+      removeEventListener: vi.fn<
+        (_type: string, listener: EventListenerOrEventListenerObject | null) => void
+      >((_type, listener) => {
+        if (listener === changeHandler) {
+          changeHandler = undefined;
+        }
+      }),
       dispatchEvent: vi.fn<MediaQueryList["dispatchEvent"]>(() => false),
     }));
 
@@ -225,6 +237,28 @@ describe("useTheme", () => {
     expect(document.documentElement.style.getPropertyValue("color-scheme")).toBe("light");
   });
 
+  it("syncs meta[name='theme-color'] content between light and dark themes", () => {
+    const meta = document.createElement("meta");
+    meta.name = "theme-color";
+    meta.content = "#f0f4f9";
+    document.head.append(meta);
+
+    try {
+      const { result } = renderHook(() => useTheme());
+      act(() => {
+        result.current[1]("dark");
+      });
+      expect(meta.getAttribute("content")).toBe("#131314");
+
+      act(() => {
+        result.current[1]("light");
+      });
+      expect(meta.getAttribute("content")).toBe("#f0f4f9");
+    } finally {
+      meta.remove();
+    }
+  });
+
   it("removes its storage listener on unmount", () => {
     const removeSpy = vi.spyOn(window, "removeEventListener");
     const { unmount } = renderHook(() => useTheme());
@@ -232,5 +266,47 @@ describe("useTheme", () => {
     unmount();
 
     expect(removeSpy).toHaveBeenCalledWith("storage", expect.any(Function));
+  });
+
+  it("subscribes to matchMedia only in system mode without rebinding the storage listener", () => {
+    const addWindowListener = vi.spyOn(window, "addEventListener");
+    const addMediaListener = vi.fn<MediaQueryList["addEventListener"]>();
+    const removeMediaListener = vi.fn<MediaQueryList["removeEventListener"]>();
+    vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn<() => void>(),
+      removeListener: vi.fn<() => void>(),
+      addEventListener: addMediaListener,
+      removeEventListener: removeMediaListener,
+      dispatchEvent: vi.fn<MediaQueryList["dispatchEvent"]>(() => false),
+    }));
+
+    const { result, unmount } = renderHook(() => useTheme());
+    expect(addWindowListener).toHaveBeenCalledTimes(1);
+    expect(addMediaListener).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      result.current[1]("dark");
+    });
+    expect(removeMediaListener).toHaveBeenCalledTimes(1);
+    expect(addMediaListener).toHaveBeenCalledTimes(1);
+    expect(addWindowListener).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      result.current[1]("light");
+    });
+    expect(addMediaListener).toHaveBeenCalledTimes(1);
+    expect(addWindowListener).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      result.current[1]("system");
+    });
+    expect(addMediaListener).toHaveBeenCalledTimes(2);
+    expect(addWindowListener).toHaveBeenCalledTimes(1);
+
+    unmount();
+    expect(removeMediaListener).toHaveBeenCalledTimes(2);
   });
 });

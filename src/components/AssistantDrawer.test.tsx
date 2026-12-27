@@ -1,6 +1,6 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { ChangePlan } from "../ai/changePlan";
 import { createKeyStore, type KeyStore } from "../ai/keyStore";
@@ -14,6 +14,7 @@ import {
 import { WORKSPACE_SCHEMA_VERSION, type WorkspaceSnapshotV2 } from "../domain/types";
 import type { BatchableWorkspaceAction } from "../domain/workspaceReducer";
 import { DEFAULT_AI_SETTINGS } from "../hooks/useAiSettings";
+import { ASSISTANT_OVERLAY_MEDIA_QUERY } from "../utils/breakpoints";
 import {
   AssistantDrawer,
   QUICK_ACTIONS,
@@ -166,6 +167,7 @@ interface HarnessProps {
   ) => ApplyChangePlanResult;
   readonly onOpenAiSettings?: () => void;
   readonly onClose?: () => void;
+  readonly sessionEpoch?: number;
 }
 
 function DrawerHarness({
@@ -180,6 +182,7 @@ function DrawerHarness({
   onApplyChangePlan = (actions) => ({ ok: true, appliedCount: actions.length }),
   onOpenAiSettings = () => {},
   onClose = () => {},
+  sessionEpoch = 0,
 }: HarnessProps) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [messages, setMessages] = useState<readonly AssistantChatMessage[]>(initialMessages);
@@ -211,6 +214,7 @@ function DrawerHarness({
         onClose={onClose}
         returnFocusRef={triggerRef}
         isSettingsOpen={isSettingsOpen}
+        sessionEpoch={sessionEpoch}
       />
     </>
   );
@@ -722,18 +726,23 @@ describe("AssistantDrawer", () => {
     await user.click(screen.getByRole("button", { name: "Send message" }));
 
     expect(
-      await screen.findByText(/Stopped after reaching the tool-call limit for this turn/i),
+      await within(screen.getByRole("log", { name: "Conversation" })).findByText(
+        /Stopped after reaching the tool-call limit for this turn/i,
+      ),
     ).toBeInTheDocument();
+    expect(
+      document.querySelector('#assistant-drawer .sr-only[aria-live="polite"]'),
+    ).toHaveTextContent(/Stopped after reaching the tool-call limit for this turn/i);
   });
 
-  it("renders mobile overlay scrim, sets aria-modal='true', and restores focus on scrim dismiss", async () => {
+  it("renders overlay scrim at or below 68.75rem (1100px), sets aria-modal='true', traps focus, and restores focus on scrim dismiss", async () => {
     const user = userEvent.setup();
     const originalMatchMedia = window.matchMedia;
     Object.defineProperty(window, "matchMedia", {
       writable: true,
       configurable: true,
       value: vi.fn<(query: string) => MediaQueryList>((query: string) => ({
-        matches: query === "(max-width: 840px)",
+        matches: query === ASSISTANT_OVERLAY_MEDIA_QUERY,
         media: query,
         onchange: null,
         addListener: vi.fn<(listener: (ev: MediaQueryListEvent) => void) => void>(),
@@ -744,26 +753,371 @@ describe("AssistantDrawer", () => {
       })),
     });
 
+    try {
+      const onClose = vi.fn<() => void>();
+      render(
+        <DrawerHarness
+          keyStore={createConfiguredKeyStore()}
+          transport={new FakeTransport([])}
+          onClose={onClose}
+        />,
+      );
+
+      const dialog = screen.getByRole("dialog", { name: "AI Assistant" });
+      expect(dialog).toHaveAttribute("id", "assistant-drawer");
+      expect(dialog).toHaveAttribute("aria-modal", "true");
+      expect(screen.getByRole("group", { name: "Quick actions" })).toBeInTheDocument();
+      expect(screen.getByRole("log", { name: "Conversation" })).toBeInTheDocument();
+
+      const scrim = document.querySelector(".assistant-scrim");
+      expect(scrim).toHaveAttribute("aria-hidden", "true");
+      expect(scrim?.tagName).toBe("DIV");
+
+      // Tab wraps inside the overlay drawer.
+      const focusables = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          "button:not(:disabled), textarea:not(:disabled), a[href]",
+        ),
+      );
+      focusables[focusables.length - 1].focus();
+      const tabEvent = new KeyboardEvent("keydown", {
+        key: "Tab",
+        bubbles: true,
+        cancelable: true,
+      });
+      document.dispatchEvent(tabEvent);
+      expect(tabEvent.defaultPrevented).toBe(true);
+      expect(focusables[0]).toHaveFocus();
+
+      if (!scrim) {
+        throw new Error("Missing .assistant-scrim");
+      }
+      await user.click(scrim);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: "Toggle AI Assistant" })).toHaveFocus();
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        writable: true,
+        configurable: true,
+        value: originalMatchMedia,
+      });
+    }
+  });
+
+  it("aborts in-flight turn and discards late results when sessionEpoch advances", async () => {
+    const user = userEvent.setup();
+    let capturedSignal: AbortSignal | undefined;
+    let resolveLate: ((value: AgentTransportResponse) => void) | null = null;
+    const transport = new FakeTransport([
+      async (req) => {
+        capturedSignal = req.signal;
+        return new Promise<AgentTransportResponse>((resolve) => {
+          resolveLate = resolve;
+        });
+      },
+    ]);
+
+    const keyStore = createConfiguredKeyStore();
+    const { rerender } = render(
+      <DrawerHarness keyStore={keyStore} transport={transport} sessionEpoch={0} />,
+    );
+
+    await user.type(screen.getByLabelText("Ask AI Assistant"), "Secret query");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    expect(screen.getByText("Thinking…")).toBeInTheDocument();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    rerender(<DrawerHarness keyStore={keyStore} transport={transport} sessionEpoch={1} />);
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(screen.queryByText("Thinking…")).not.toBeInTheDocument();
+
+    const finishLate = resolveLate as ((value: AgentTransportResponse) => void) | null;
+    finishLate?.({
+      steps: [{ type: "model_text", text: "Leaked pre-reset response" }],
+      outputText: "Leaked pre-reset response",
+      functionCalls: [],
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByText("Leaked pre-reset response")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("ignores same-tick double-submit on quick action chips", async () => {
+    let callCount = 0;
+    const signals: AbortSignal[] = [];
+    const resolvers: Array<(value: AgentTransportResponse) => void> = [];
+    const transport = new FakeTransport([
+      async (req) => {
+        callCount += 1;
+        if (req.signal) {
+          signals.push(req.signal);
+        }
+        return new Promise<AgentTransportResponse>((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+    ]);
+
+    render(<DrawerHarness keyStore={createConfiguredKeyStore()} transport={transport} />);
+
+    const chip = screen.getByRole("button", { name: QUICK_ACTIONS[3].label });
+    chip.click();
+    chip.click();
+
+    await waitFor(() => expect(callCount).toBe(1));
+    expect(signals).toHaveLength(1);
+    expect(screen.getAllByText(QUICK_ACTIONS[3].prompt)).toHaveLength(1);
+
+    resolvers[0]?.({
+      steps: [{ type: "model_text", text: "Single reply" }],
+      outputText: "Single reply",
+      functionCalls: [],
+    });
+    expect(await screen.findByText("Single reply")).toBeInTheDocument();
+  });
+
+  it("batches streaming deltas per animation frame and preserves manual scroll position when not pinned", async () => {
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    const cancelRafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    let resolveTurn: ((value: AgentTransportResponse) => void) | null = null;
+    let emitDelta: ((delta: string) => void) | null = null;
+    const transport = new FakeTransport([
+      async (req) => {
+        emitDelta = req.onTextDelta ?? null;
+        return new Promise<AgentTransportResponse>((resolve) => {
+          resolveTurn = resolve;
+        });
+      },
+    ]);
+
+    const scrollIntoViewMock = vi.fn<Element["scrollIntoView"]>();
+    const originalDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: scrollIntoViewMock,
+    });
+
+    try {
+      const user = userEvent.setup();
+      render(<DrawerHarness keyStore={createConfiguredKeyStore()} transport={transport} />);
+
+      await user.type(screen.getByLabelText("Ask AI Assistant"), "Stream test");
+      await user.click(screen.getByRole("button", { name: "Send message" }));
+      await waitFor(() => expect(emitDelta).not.toBeNull());
+
+      scrollIntoViewMock.mockClear();
+      const feed = screen.getByLabelText("Conversation");
+      Object.defineProperty(feed, "scrollHeight", { value: 1000, configurable: true });
+      Object.defineProperty(feed, "clientHeight", { value: 200, configurable: true });
+      Object.defineProperty(feed, "scrollTop", { value: 100, writable: true, configurable: true });
+      feed.dispatchEvent(new Event("scroll"));
+
+      const pushDelta = emitDelta as ((delta: string) => void) | null;
+      pushDelta?.("Hello ");
+      pushDelta?.("world");
+      // Multiple deltas in the same frame coalesce into a single rAF callback.
+      expect(rafQueue).toHaveLength(1);
+      expect(screen.queryByText("Hello world")).not.toBeInTheDocument();
+
+      const cb = rafQueue.shift();
+      cb?.(0);
+      expect(await screen.findByText("Hello world")).toBeInTheDocument();
+      // User scrolled up (700px from bottom > 80px threshold): auto-scroll must NOT yank.
+      expect(scrollIntoViewMock).not.toHaveBeenCalled();
+
+      const finish = resolveTurn as ((value: AgentTransportResponse) => void) | null;
+      finish?.({
+        steps: [{ type: "model_text", text: "Hello world!" }],
+        outputText: "Hello world!",
+        functionCalls: [],
+      });
+      expect(await screen.findByText("Hello world!")).toBeInTheDocument();
+      const liveRegion = document.querySelector('#assistant-drawer .sr-only[aria-live="polite"]');
+      expect(liveRegion).toHaveTextContent("Assistant replied.");
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(Element.prototype, "scrollIntoView", originalDescriptor);
+      } else {
+        Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+      }
+      rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
+    }
+  });
+
+  it("skips Escape close while a keyboard task drag is active", () => {
     const onClose = vi.fn<() => void>();
+    const isDraggingTaskRef = { current: true };
     render(
-      <DrawerHarness
+      <AssistantDrawer
+        workspaceSnapshot={baseSnapshot}
+        aiSettings={DEFAULT_AI_SETTINGS}
         keyStore={createConfiguredKeyStore()}
+        keyStoreState={{ mode: "session", hasKey: true, ttl: "7d", expiresAt: null }}
+        onKeyStoreStateSync={vi.fn<() => void>()}
         transport={new FakeTransport([])}
+        messages={[]}
+        onMessagesChange={vi.fn<
+          (
+            value:
+              | readonly AssistantChatMessage[]
+              | ((prev: readonly AssistantChatMessage[]) => readonly AssistantChatMessage[]),
+          ) => void
+        >()}
+        history={[]}
+        onHistoryChange={vi.fn<(history: readonly AgentStep[]) => void>()}
+        stagedPlan={null}
+        onStagedPlanChange={vi.fn<(plan: ChangePlan | null) => void>()}
+        onApplyChangePlan={vi.fn<
+          (actions: readonly BatchableWorkspaceAction[], summary: string) => ApplyChangePlanResult
+        >(() => ({ ok: true, appliedCount: 1 }))}
+        onOpenAiSettings={vi.fn<() => void>()}
         onClose={onClose}
+        isDraggingTaskRef={isDraggingTaskRef}
       />,
     );
 
-    const dialog = screen.getByRole("dialog", { name: "AI Assistant" });
-    expect(dialog).toHaveAttribute("aria-modal", "true");
-    const scrim = screen.getByRole("button", { name: "Close AI Assistant overlay" });
-    await user.click(scrim);
-    expect(onClose).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "Toggle AI Assistant" })).toHaveFocus();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(onClose).not.toHaveBeenCalled();
 
-    Object.defineProperty(window, "matchMedia", {
-      writable: true,
-      configurable: true,
-      value: originalMatchMedia,
-    });
+    isDraggingTaskRef.current = false;
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores focus to composer after discarding a staged plan", async () => {
+    const user = userEvent.setup();
+    const onStagedPlanChange = vi.fn<(plan: ChangePlan | null) => void>();
+    const plan: ChangePlan = {
+      id: "plan-discard",
+      summary: "Add follow-up",
+      riskTier: "SAFE",
+      createdAt: 1_000,
+      baseUpdatedAt: baseSnapshot.updatedAt,
+      items: [
+        {
+          id: "item-1",
+          description: 'Add task "Follow up"',
+          riskTier: "SAFE",
+          selectedByDefault: true,
+          action: {
+            type: "ADD_TASK",
+            id: "new-task-1",
+            listId: "list-1",
+            title: "Follow up",
+          },
+        },
+      ],
+    };
+
+    render(
+      <AssistantDrawer
+        workspaceSnapshot={baseSnapshot}
+        aiSettings={DEFAULT_AI_SETTINGS}
+        keyStore={createConfiguredKeyStore()}
+        keyStoreState={{ mode: "session", hasKey: true, ttl: "7d", expiresAt: null }}
+        onKeyStoreStateSync={vi.fn<() => void>()}
+        transport={new FakeTransport([])}
+        messages={[]}
+        onMessagesChange={vi.fn<
+          (
+            value:
+              | readonly AssistantChatMessage[]
+              | ((prev: readonly AssistantChatMessage[]) => readonly AssistantChatMessage[]),
+          ) => void
+        >()}
+        history={[]}
+        onHistoryChange={vi.fn<(history: readonly AgentStep[]) => void>()}
+        stagedPlan={plan}
+        onStagedPlanChange={onStagedPlanChange}
+        onApplyChangePlan={vi.fn<
+          (actions: readonly BatchableWorkspaceAction[], summary: string) => ApplyChangePlanResult
+        >(() => ({ ok: true, appliedCount: 1 }))}
+        onOpenAiSettings={vi.fn<() => void>()}
+        onClose={vi.fn<() => void>()}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    expect(onStagedPlanChange).toHaveBeenCalledWith(null);
+    expect(screen.getByLabelText("Ask AI Assistant")).toHaveFocus();
+  });
+
+  it("ignores Escape immediately after isSettingsOpen flips to true", () => {
+    const onClose = vi.fn<() => void>();
+    let defaultPrevented: boolean | null = null;
+
+    function CommitEscapeProbe({ active }: { readonly active: boolean }) {
+      useLayoutEffect(() => {
+        if (!active) {
+          return;
+        }
+        const event = new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        });
+        document.dispatchEvent(event);
+        defaultPrevented = event.defaultPrevented;
+      }, [active]);
+      return null;
+    }
+
+    const commonProps = {
+      workspaceSnapshot: baseSnapshot,
+      aiSettings: DEFAULT_AI_SETTINGS,
+      keyStore: createConfiguredKeyStore(),
+      keyStoreState: {
+        mode: "session" as const,
+        hasKey: true,
+        ttl: "7d" as const,
+        expiresAt: null,
+      },
+      onKeyStoreStateSync: vi.fn<() => void>(),
+      transport: new FakeTransport([]),
+      messages: [] as readonly AssistantChatMessage[],
+      onMessagesChange:
+        vi.fn<
+          (
+            value:
+              | readonly AssistantChatMessage[]
+              | ((prev: readonly AssistantChatMessage[]) => readonly AssistantChatMessage[]),
+          ) => void
+        >(),
+      history: [] as readonly AgentStep[],
+      onHistoryChange: vi.fn<(history: readonly AgentStep[]) => void>(),
+      stagedPlan: null,
+      onStagedPlanChange: vi.fn<(plan: ChangePlan | null) => void>(),
+      onApplyChangePlan: vi.fn<
+        (actions: readonly BatchableWorkspaceAction[], summary: string) => ApplyChangePlanResult
+      >(() => ({ ok: true, appliedCount: 1 })),
+      onOpenAiSettings: vi.fn<() => void>(),
+      onClose,
+    };
+
+    const { rerender } = render(
+      <>
+        <AssistantDrawer {...commonProps} isSettingsOpen={false} />
+        <CommitEscapeProbe active={false} />
+      </>,
+    );
+    // Sibling useLayoutEffect runs in the commit phase immediately after AssistantDrawer's
+    // useLayoutEffect and strictly before any passive useEffect flushes.
+    rerender(
+      <>
+        <AssistantDrawer {...commonProps} isSettingsOpen={true} />
+        <CommitEscapeProbe active={true} />
+      </>,
+    );
+
+    expect(defaultPrevented).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

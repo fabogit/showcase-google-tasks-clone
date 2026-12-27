@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { calendarDate } from "../domain/calendarDate";
 import { WORKSPACE_SCHEMA_VERSION, type WorkspaceSnapshotV2 } from "../domain/types";
-import { executeAgentTool } from "./tools";
+import { executeAgentTool, PROPOSE_WORKSPACE_CHANGES_TOOL } from "./tools";
 
 function createSnapshot(): WorkspaceSnapshotV2 {
   return {
@@ -274,5 +274,18 @@ describe("executeAgentTool (read-only)", () => {
     const outcome = executeAgentTool("nonexistent_tool", {}, { snapshot: createSnapshot(), today });
     expect(outcome.kind).toBe("error");
     expect(outcome.result).toContain("Unknown tool");
+  });
+
+  it("does not expose an LLM-controlled description field on propose_workspace_changes items", () => {
+    const params = PROPOSE_WORKSPACE_CHANGES_TOOL.parameters as {
+      properties: {
+        operations: {
+          items: {
+            properties: Record<string, unknown>;
+          };
+        };
+      };
+    };
+    expect(params.properties.operations.items.properties).not.toHaveProperty("description");
   });
 });

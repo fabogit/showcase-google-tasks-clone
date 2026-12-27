@@ -57,6 +57,6 @@ describe("formatAppVersion", () => {
 
 describe("APP_VERSION", () => {
   it("matches the injected release version", () => {
-    expect(APP_VERSION).toBe("0.7.0");
+    expect(APP_VERSION).toBe("0.8.0");
   });
 });

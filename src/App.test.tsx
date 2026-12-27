@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
-import App from "./App";
+import App, { SettingsLoadingFallback } from "./App";
 import { createKeyStore } from "./ai/keyStore";
 import type { AgentTransport, AgentTransportRequest, AgentTransportResponse } from "./ai/transport";
 import { exportWorkspaceBackup } from "./domain/portability";
@@ -10,6 +10,7 @@ import { WORKSPACE_SCHEMA_VERSION } from "./domain/types";
 import { THEME_STORAGE_KEY } from "./hooks/useTheme";
 import {
   AI_API_KEY_LOCAL_STORAGE_KEY,
+  AI_API_KEY_SESSION_STORAGE_KEY,
   AI_SETTINGS_STORAGE_KEY,
   PRUNING_POLICY_STORAGE_KEY,
 } from "./storage/storageKeys";
@@ -19,6 +20,7 @@ import {
   WORKSPACE_V2_STORAGE_KEY,
 } from "./storage/LocalStorageTaskRepository";
 import { StorageError } from "./storage/TaskRepository";
+import { ASSISTANT_OVERLAY_MEDIA_QUERY, MOBILE_DRAWER_MEDIA_QUERY } from "./utils/breakpoints";
 
 /**
  * What another tab does: write the store, then the browser notifies the other tabs. The store
@@ -646,7 +648,7 @@ describe("App Google Tasks core workflows", () => {
     await user.type(renameInput, "Market{Enter}");
     expect(screen.getByRole("heading", { level: 2, name: "Market" })).toBeInTheDocument();
 
-    const searchInput = screen.getByLabelText("Search tasks");
+    const searchInput = screen.getByRole("searchbox", { name: "Search tasks" });
     await user.type(searchInput, "Espresso");
     expect(screen.getByRole("heading", { level: 2, name: "Search results" })).toBeInTheDocument();
     expect(screen.getByText("Espresso beans")).toBeInTheDocument();
@@ -689,7 +691,7 @@ describe("App Google Tasks core workflows", () => {
     expect(within(subtasksList).queryByText("Zebra")).not.toBeInTheDocument();
 
     // Sort by Title -> Alpha before Zebra
-    await user.selectOptions(screen.getByLabelText("Sort tasks by"), "title");
+    await user.selectOptions(screen.getByLabelText("Sort by"), "title");
     const rootItems = Array.from(
       document.querySelectorAll("ul.task-tree-list > li > .task-item .task-text"),
     ).map((el) => el.textContent);
@@ -866,6 +868,7 @@ describe("App Google Tasks core workflows", () => {
       const settingsButton = screen.getByRole("button", { name: "Open settings" });
       await user.click(settingsButton);
 
+      await screen.findByRole("heading", { name: "Appearance" });
       const dialog = screen.getByRole("dialog", { name: "Settings" });
       const modalThemeSelect = within(dialog).getByLabelText<HTMLSelectElement>("Theme");
       await user.selectOptions(modalThemeSelect, "dark");
@@ -889,10 +892,10 @@ describe("App Google Tasks core workflows", () => {
       await user.type(screen.getByLabelText("New task text"), "Buy milk");
       await user.click(screen.getByRole("button", { name: "Add Task" }));
       await user.click(screen.getByRole("button", { name: /Starred/ }));
-      await user.type(screen.getByLabelText("Search tasks"), "milk");
+      await user.type(screen.getByRole("searchbox", { name: "Search tasks" }), "milk");
 
       await user.click(screen.getByRole("button", { name: "Open settings" }));
-      await user.click(screen.getByRole("button", { name: "Reset all data" }));
+      await user.click(await screen.findByRole("button", { name: "Reset all data" }));
       await user.click(screen.getByRole("button", { name: "Confirm reset" }));
 
       await waitFor(() =>
@@ -903,7 +906,9 @@ describe("App Google Tasks core workflows", () => {
       expect(document.querySelector<HTMLSelectElement>("#theme-select")?.value).toBe("system");
 
       await user.keyboard("{Escape}");
-      expect(screen.getByLabelText<HTMLInputElement>("Search tasks").value).toBe("");
+      expect(screen.getByRole<HTMLInputElement>("searchbox", { name: "Search tasks" }).value).toBe(
+        "",
+      );
       expect(screen.getByText("No tasks yet. Add one!")).toBeInTheDocument();
       expect(screen.queryByText("Buy milk")).not.toBeInTheDocument();
     });
@@ -925,7 +930,7 @@ describe("App Google Tasks core workflows", () => {
       );
 
       await user.click(screen.getByRole("button", { name: "Open settings" }));
-      await user.click(screen.getByRole("button", { name: "Reset all data" }));
+      await user.click(await screen.findByRole("button", { name: "Reset all data" }));
       await user.click(screen.getByRole("button", { name: "Confirm reset" }));
 
       const dialog = screen.getByRole("dialog", { name: "Settings" });
@@ -1025,6 +1030,7 @@ describe("App Google Tasks core workflows", () => {
       );
 
       await user.click(screen.getByRole("button", { name: "Open settings" }));
+      await screen.findByRole("heading", { name: "Appearance" });
       const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
       if (!fileInput) throw new Error("Missing file input");
       const file = new File([backupJson], "backup.json", { type: "application/json" });
@@ -1032,8 +1038,10 @@ describe("App Google Tasks core workflows", () => {
 
       const preview = await screen.findByRole("region", { name: "Import backup preview" });
       await user.click(within(preview).getByRole("button", { name: "Confirm import" }));
-      await user.keyboard("{Escape}");
 
+      // P0-3: SettingsModal auto-closes on Confirm import so UndoSnackbar is immediately reachable.
+      expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Open settings" })).toHaveFocus();
       expect(screen.getByText("Imported task")).toBeInTheDocument();
       expect(screen.queryByText("Original task")).not.toBeInTheDocument();
 
@@ -1114,11 +1122,13 @@ describe("App Google Tasks core workflows", () => {
       expect(await screen.findByText("Open project")).toBeInTheDocument();
 
       await user.click(screen.getByRole("button", { name: "Open settings" }));
-      await user.selectOptions(screen.getByLabelText("Pruning rule"), "olderThanDays");
+      await user.selectOptions(await screen.findByLabelText("Pruning rule"), "olderThanDays");
       expect(screen.getByText(/1 completed subtask under active parents/i)).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: "Prune now" }));
-      await user.keyboard("{Escape}");
 
+      // P0-3: SettingsModal auto-closes on Prune now so UndoSnackbar is immediately reachable.
+      expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Open settings" })).toHaveFocus();
       expect(document.querySelector(".undo-snackbar")).toHaveTextContent("Pruned 1 completed task");
       await user.click(screen.getByRole("button", { name: /Completed \(1\)/ }));
       expect(screen.getByText("Protected sub")).toBeInTheDocument();
@@ -1144,6 +1154,7 @@ describe("App Google Tasks core workflows", () => {
       );
 
       await user.click(screen.getByRole("button", { name: "Open settings" }));
+      await screen.findByRole("heading", { name: "Appearance" });
       const dialog = screen.getByRole("dialog", { name: "Settings" });
       await user.click(within(dialog).getByRole("button", { name: "Reset all data" }));
       await user.click(within(dialog).getByRole("button", { name: "Confirm reset" }));
@@ -1344,6 +1355,7 @@ describe("App Google Tasks core workflows", () => {
 
       // Configure API key opens SettingsModal focused directly on API key input.
       await user.click(within(drawer).getByRole("button", { name: "Configure API key" }));
+      await screen.findByRole("heading", { name: "Appearance" });
       const settingsDialog = screen.getByRole("dialog", { name: "Settings" });
       const apiKeyInput = within(settingsDialog).getByLabelText("Gemini API key");
       expect(apiKeyInput).toHaveFocus();
@@ -1403,6 +1415,7 @@ describe("App Google Tasks core workflows", () => {
       await screen.findByText("No tasks yet. Add one!");
 
       await user.click(screen.getByRole("button", { name: "Open settings" }));
+      await screen.findByRole("heading", { name: "Appearance" });
       const dialog = screen.getByRole("dialog", { name: "Settings" });
       await user.click(within(dialog).getByRole("button", { name: "Reset all data" }));
       await user.click(within(dialog).getByRole("button", { name: "Confirm reset" }));
@@ -1431,6 +1444,7 @@ describe("App Google Tasks core workflows", () => {
       // Open Settings from Header button, then close it -> focus returns to Open settings.
       const settingsButton = screen.getByRole("button", { name: "Open settings" });
       await user.click(settingsButton);
+      await screen.findByRole("heading", { name: "Appearance" });
       const dialog = screen.getByRole("dialog", { name: "Settings" });
       await user.click(within(dialog).getByRole("button", { name: "Close settings" }));
 
@@ -1496,12 +1510,822 @@ describe("App Google Tasks core workflows", () => {
 
       // Open Settings -> shows Local storage mode and Saved locally status without wiping key.
       await user.click(screen.getByRole("button", { name: "Open settings" }));
+      await screen.findByRole("heading", { name: "Appearance" });
       const dialog = screen.getByRole("dialog", { name: "Settings" });
       expect(within(dialog).getByLabelText<HTMLSelectElement>("Key storage mode").value).toBe(
         "local",
       );
       expect(within(dialog).getByText(/Saved locally · expires/i)).toBeInTheDocument();
       expect(localStorage.getItem(AI_API_KEY_LOCAL_STORAGE_KEY)).toBe(localKeyPayload);
+    });
+
+    it("closes AssistantDrawer and aborts an in-flight turn on Reset all data", async () => {
+      const user = userEvent.setup();
+      let capturedSignal: AbortSignal | undefined;
+      let resolveTurn: ((value: AgentTransportResponse) => void) | null = null;
+      const transport: AgentTransport = {
+        async createTurn(request: AgentTransportRequest): Promise<AgentTransportResponse> {
+          capturedSignal = request.signal;
+          return new Promise<AgentTransportResponse>((resolve) => {
+            resolveTurn = resolve;
+          });
+        },
+      };
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaResetAbortKey123456", { mode: "session" });
+
+      render(
+        <App
+          repository={new LocalStorageTaskRepository()}
+          aiKeyStore={keyStore}
+          aiTransport={transport}
+        />,
+      );
+      await screen.findByText("No tasks yet. Add one!");
+
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      const composer = await screen.findByLabelText("Ask AI Assistant");
+      await user.type(composer, "In-flight prompt");
+      await user.click(screen.getByRole("button", { name: "Send message" }));
+      expect(capturedSignal?.aborted).toBe(false);
+
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      await screen.findByRole("heading", { name: "Appearance" });
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      await user.click(within(dialog).getByRole("button", { name: "Reset all data" }));
+      await user.click(within(dialog).getByRole("button", { name: "Confirm reset" }));
+
+      await waitFor(() => expect(capturedSignal?.aborted).toBe(true));
+      expect(screen.queryByRole("dialog", { name: "AI Assistant" })).not.toBeInTheDocument();
+      expect(keyStore.getKey()).toBeNull();
+
+      const finish = resolveTurn as ((value: AgentTransportResponse) => void) | null;
+      finish?.({
+        steps: [{ type: "model_text", text: "Resurrected reply" }],
+        outputText: "Resurrected reply",
+        functionCalls: [],
+      });
+
+      await user.click(within(dialog).getByRole("button", { name: "Close settings" }));
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      expect(await screen.findByText(/Connect your Gemini API key/i)).toBeInTheDocument();
+      expect(screen.queryByText("Resurrected reply")).not.toBeInTheDocument();
+    });
+
+    it("wipes orphaned sessionStorage key on cross-tab reset and preserves tab-local memory key on non-reset updates", async () => {
+      const user = userEvent.setup();
+      localStorage.removeItem(AI_SETTINGS_STORAGE_KEY);
+      localStorage.removeItem(AI_API_KEY_LOCAL_STORAGE_KEY);
+      sessionStorage.removeItem(AI_API_KEY_SESSION_STORAGE_KEY);
+
+      render(<App repository={new LocalStorageTaskRepository()} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      // Configure a tab-local memory key through Settings.
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      await screen.findByRole("heading", { name: "Appearance" });
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      await user.selectOptions(within(dialog).getByLabelText("Key storage mode"), "memory");
+      await user.type(within(dialog).getByLabelText("Gemini API key"), "AIzaMemoryOnlyKey12345");
+      await user.click(within(dialog).getByRole("button", { name: "Save key" }));
+      expect(within(dialog).getByText("Memory only")).toBeInTheDocument();
+
+      // Non-reset cross-tab settings update must NOT destroy the active memory key.
+      const remoteSettings = JSON.stringify({
+        model: "gemini-3.5-flash-lite",
+        storageMode: "local",
+        localTtl: "30d",
+        maxHistoryTurns: 10,
+      });
+      act(() => {
+        localStorage.setItem(AI_SETTINGS_STORAGE_KEY, remoteSettings);
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: AI_SETTINGS_STORAGE_KEY,
+            newValue: remoteSettings,
+          }),
+        );
+      });
+      expect(within(dialog).getByText("Memory only")).toBeInTheDocument();
+
+      // Cross-tab reset must wipe any orphaned sessionStorage key and clear active state.
+      sessionStorage.setItem(
+        AI_API_KEY_SESSION_STORAGE_KEY,
+        JSON.stringify({ v: 1, apiKey: "AIzaOrphanedSessionKey" }),
+      );
+      act(() => {
+        localStorage.removeItem(AI_SETTINGS_STORAGE_KEY);
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: AI_SETTINGS_STORAGE_KEY,
+            newValue: null,
+          }),
+        );
+      });
+      expect(sessionStorage.getItem(AI_API_KEY_SESSION_STORAGE_KEY)).toBeNull();
+      expect(within(dialog).getByText("Not configured")).toBeInTheDocument();
+    });
+
+    it("aborts in-flight AI turn when overwriting an active API key directly", async () => {
+      const user = userEvent.setup();
+      let capturedSignal: AbortSignal | undefined;
+      const transport: AgentTransport = {
+        async createTurn(request: AgentTransportRequest): Promise<AgentTransportResponse> {
+          capturedSignal = request.signal;
+          return new Promise<AgentTransportResponse>(() => {});
+        },
+      };
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaInitialKey123456", { mode: "session" });
+
+      render(
+        <App
+          repository={new LocalStorageTaskRepository()}
+          aiKeyStore={keyStore}
+          aiTransport={transport}
+        />,
+      );
+      await screen.findByText("No tasks yet. Add one!");
+
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      await user.type(await screen.findByLabelText("Ask AI Assistant"), "Start turn");
+      await user.click(screen.getByRole("button", { name: "Send message" }));
+      expect(capturedSignal?.aborted).toBe(false);
+
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      await screen.findByRole("heading", { name: "Appearance" });
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      await user.type(within(dialog).getByLabelText("Gemini API key"), "AIzaReplacementKey999");
+      await user.click(within(dialog).getByRole("button", { name: "Save key" }));
+
+      await waitFor(() => expect(capturedSignal?.aborted).toBe(true));
+      expect(keyStore.getKey()).toBe("AIzaReplacementKey999");
+    });
+
+    it("clears injected aiKeyStore on cross-tab reset", async () => {
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaEmbeddedKey123456", { mode: "memory" });
+
+      render(<App repository={new LocalStorageTaskRepository()} aiKeyStore={keyStore} />);
+      await screen.findByText("No tasks yet. Add one!");
+      expect(keyStore.getKey()).toBe("AIzaEmbeddedKey123456");
+
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: AI_SETTINGS_STORAGE_KEY,
+            newValue: null,
+          }),
+        );
+      });
+      expect(keyStore.getKey()).toBeNull();
+    });
+
+    it("rejects applying an AI change plan when an unflushed editor draft already applied the same update", async () => {
+      const user = userEvent.setup();
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaDraftDryRunKey12345", { mode: "session" });
+
+      const listId = "l-dry-1";
+      const taskId = "t-dry-1";
+      localStorage.setItem(
+        WORKSPACE_V2_STORAGE_KEY,
+        JSON.stringify({
+          schemaVersion: WORKSPACE_SCHEMA_VERSION,
+          updatedAt: 500,
+          lists: [
+            {
+              id: listId,
+              title: "My Tasks",
+              sortMode: "manual",
+              createdAt: 100,
+              updatedAt: 100,
+            },
+          ],
+          tasks: [
+            {
+              id: taskId,
+              listId,
+              parentId: null,
+              title: "Original task",
+              notes: "",
+              dueDate: null,
+              isCompleted: false,
+              isStarred: false,
+              position: 0,
+              createdAt: 100,
+              updatedAt: 100,
+              completedAt: null,
+            },
+          ],
+        }),
+      );
+
+      let callCount = 0;
+      const transport: AgentTransport = {
+        async createTurn(): Promise<AgentTransportResponse> {
+          callCount += 1;
+          if (callCount === 1) {
+            return {
+              steps: [
+                {
+                  type: "function_call",
+                  id: "fc-dry-1",
+                  name: "propose_workspace_changes",
+                  arguments: {
+                    summary: "Rename task",
+                    operations: [
+                      {
+                        type: "update_task",
+                        taskId,
+                        title: "Updated title",
+                      },
+                    ],
+                  },
+                },
+              ],
+              outputText: "",
+              functionCalls: [
+                {
+                  id: "fc-dry-1",
+                  name: "propose_workspace_changes",
+                  arguments: {
+                    summary: "Rename task",
+                    operations: [
+                      {
+                        type: "update_task",
+                        taskId,
+                        title: "Updated title",
+                      },
+                    ],
+                  },
+                },
+              ],
+            };
+          }
+          return {
+            steps: [{ type: "model_text", text: "Review rename." }],
+            outputText: "Review rename.",
+            functionCalls: [],
+          };
+        },
+      };
+
+      render(
+        <App
+          repository={new LocalStorageTaskRepository()}
+          aiKeyStore={keyStore}
+          aiTransport={transport}
+        />,
+      );
+      expect(await screen.findByText("Original task")).toBeInTheDocument();
+
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      const drawer = await screen.findByRole("dialog", { name: "AI Assistant" });
+      await user.type(await within(drawer).findByLabelText("Ask AI Assistant"), "Rename task");
+      await user.click(within(drawer).getByRole("button", { name: "Send message" }));
+      const card = await within(drawer).findByRole("region", {
+        name: "Proposed changes: Rename task",
+      });
+
+      // Edit the task to the exact same title WITHOUT blurring/closing the editor.
+      await user.click(screen.getByRole("button", { name: 'Edit task "Original task"' }));
+      fireEvent.change(screen.getByLabelText('Edit title for "Original task"'), {
+        target: { value: "Updated title" },
+      });
+
+      // Use fireEvent.click so the editor input is NOT blurred before handleApplyChangePlan runs.
+      fireEvent.click(within(card).getByRole("button", { name: "Apply" }));
+
+      expect(await within(drawer).findByRole("alert")).toHaveTextContent(
+        "Selected changes produced no effective workspace updates.",
+      );
+      expect(document.querySelector(".undo-snackbar")).not.toBeInTheDocument();
+    });
+
+    it("shares a single timestamp between flushing an editor draft and applying an AI batch", async () => {
+      const user = userEvent.setup();
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaSharedNowKey12345", { mode: "session" });
+
+      const listId = "l-now-1";
+      const taskId = "t-now-1";
+      localStorage.setItem(
+        WORKSPACE_V2_STORAGE_KEY,
+        JSON.stringify({
+          schemaVersion: WORKSPACE_SCHEMA_VERSION,
+          updatedAt: 500,
+          lists: [
+            { id: listId, title: "My Tasks", sortMode: "manual", createdAt: 100, updatedAt: 100 },
+          ],
+          tasks: [
+            {
+              id: taskId,
+              listId,
+              parentId: null,
+              title: "Original",
+              notes: "",
+              dueDate: null,
+              isCompleted: false,
+              isStarred: false,
+              position: 0,
+              createdAt: 100,
+              updatedAt: 100,
+              completedAt: null,
+            },
+          ],
+        }),
+      );
+
+      let callCount = 0;
+      const transport: AgentTransport = {
+        async createTurn(): Promise<AgentTransportResponse> {
+          callCount += 1;
+          if (callCount === 1) {
+            return {
+              steps: [
+                {
+                  type: "function_call",
+                  id: "fc-now-1",
+                  name: "propose_workspace_changes",
+                  arguments: {
+                    summary: "Add sibling task",
+                    operations: [{ type: "add_task", listId, title: "Sibling task" }],
+                  },
+                },
+              ],
+              outputText: "",
+              functionCalls: [
+                {
+                  id: "fc-now-1",
+                  name: "propose_workspace_changes",
+                  arguments: {
+                    summary: "Add sibling task",
+                    operations: [{ type: "add_task", listId, title: "Sibling task" }],
+                  },
+                },
+              ],
+            };
+          }
+          return {
+            steps: [{ type: "model_text", text: "Review addition." }],
+            outputText: "Review addition.",
+            functionCalls: [],
+          };
+        },
+      };
+
+      render(
+        <App
+          repository={new LocalStorageTaskRepository()}
+          aiKeyStore={keyStore}
+          aiTransport={transport}
+        />,
+      );
+      expect(await screen.findByText("Original")).toBeInTheDocument();
+
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      const drawer = await screen.findByRole("dialog", { name: "AI Assistant" });
+      await user.type(await within(drawer).findByLabelText("Ask AI Assistant"), "Add sibling");
+      await user.click(within(drawer).getByRole("button", { name: "Send message" }));
+      const card = await within(drawer).findByRole("region", {
+        name: "Proposed changes: Add sibling task",
+      });
+
+      await user.click(screen.getByRole("button", { name: 'Edit task "Original"' }));
+      fireEvent.change(screen.getByLabelText('Edit title for "Original"'), {
+        target: { value: "Flushed draft" },
+      });
+
+      let tick = 1_800_000_000_000;
+      const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => {
+        tick += 1_000;
+        return tick;
+      });
+      try {
+        fireEvent.click(within(card).getByRole("button", { name: "Apply" }));
+      } finally {
+        dateNowSpy.mockRestore();
+      }
+
+      await waitFor(() => {
+        const saved = JSON.parse(localStorage.getItem(WORKSPACE_V2_STORAGE_KEY) ?? "{}");
+        const flushedTask = saved.tasks?.find((t: { id: string }) => t.id === taskId);
+        const addedTask = saved.tasks?.find((t: { title: string }) => t.title === "Sibling task");
+        expect(flushedTask?.title).toBe("Flushed draft");
+        // Both actions share the single captured `now`; the reducer bumps the subsequent batch
+        // step monotonically by +1 instead of advancing by +1000ms from a second Date.now() call.
+        expect(addedTask?.createdAt).toBe(flushedTask?.updatedAt + 1);
+      });
+    });
+
+    it("focuses SettingsLoadingFallback on mount and restores focus on Escape, Close, and backdrop click", async () => {
+      const user = userEvent.setup();
+      const trigger = document.createElement("button");
+      document.body.appendChild(trigger);
+      const returnFocusRef = { current: trigger };
+      const onClose = vi.fn<() => void>();
+
+      const { unmount } = render(
+        <SettingsLoadingFallback onClose={onClose} returnFocusRef={returnFocusRef} />,
+      );
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      expect(dialog).toHaveFocus();
+
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(trigger).toHaveFocus();
+
+      await user.click(screen.getByRole("button", { name: "Close settings" }));
+      expect(onClose).toHaveBeenCalledTimes(2);
+      expect(trigger).toHaveFocus();
+
+      const backdrop = document.querySelector(".settings-modal-backdrop");
+      expect(backdrop).not.toBeNull();
+      await user.click(backdrop as Element);
+      expect(onClose).toHaveBeenCalledTimes(3);
+      expect(trigger).toHaveFocus();
+
+      unmount();
+      trigger.remove();
+    });
+  });
+
+  describe("Package 3 accessibility, overlays, and responsive layout", () => {
+    function stubMatchMedia(matcher: (query: string) => boolean) {
+      const original = window.matchMedia;
+      Object.defineProperty(window, "matchMedia", {
+        writable: true,
+        configurable: true,
+        value: vi.fn<(query: string) => MediaQueryList>((query: string) => ({
+          matches: matcher(query),
+          media: query,
+          onchange: null,
+          addListener: vi.fn<() => void>(),
+          removeListener: vi.fn<() => void>(),
+          addEventListener: vi.fn<MediaQueryList["addEventListener"]>(),
+          removeEventListener: vi.fn<MediaQueryList["removeEventListener"]>(),
+          dispatchEvent: vi.fn<MediaQueryList["dispatchEvent"]>(() => false),
+        })),
+      });
+      return () => {
+        Object.defineProperty(window, "matchMedia", {
+          writable: true,
+          configurable: true,
+          value: original,
+        });
+      };
+    }
+
+    it("renders skip link, live search count, and collapsible desktop sidebar controls", async () => {
+      const user = userEvent.setup();
+      render(<App repository={new LocalStorageTaskRepository()} />);
+      await screen.findByText("No tasks yet. Add one!");
+
+      const skipLink = screen.getByRole("link", { name: "Skip to main content" });
+      expect(skipLink).toHaveAttribute("href", "#main-content");
+      const main = document.getElementById("main-content");
+      expect(main).toHaveAttribute("tabindex", "-1");
+
+      const menuButton = screen.getByRole("button", { name: "Toggle navigation drawer" });
+      const sidebar = document.getElementById("app-sidebar");
+      expect(menuButton).toHaveAttribute("aria-controls", "app-sidebar");
+      expect(menuButton).toHaveAttribute("aria-expanded", "true");
+      expect(sidebar).not.toHaveClass("collapsed");
+      expect(sidebar).not.toHaveAttribute("inert");
+
+      await user.click(menuButton);
+      expect(menuButton).toHaveAttribute("aria-expanded", "false");
+      expect(sidebar).toHaveClass("collapsed");
+      expect(sidebar).toHaveAttribute("inert");
+      expect(main).not.toHaveAttribute("inert");
+
+      // Search result count is announced politely.
+      const searchInput = screen.getByRole("searchbox", { name: "Search tasks" });
+      await user.type(searchInput, "missing-query");
+      const searchSubtitle = screen.getByText(/0 matches/i);
+      expect(searchSubtitle).toHaveAttribute("aria-live", "polite");
+      expect(searchSubtitle).toHaveAttribute("aria-atomic", "true");
+    });
+
+    it("keeps mobile sidebar and AssistantDrawer mutually exclusive and applies inert to background regions", async () => {
+      const restore = stubMatchMedia(
+        (query) => query === MOBILE_DRAWER_MEDIA_QUERY || query === ASSISTANT_OVERLAY_MEDIA_QUERY,
+      );
+      try {
+        const user = userEvent.setup();
+        render(<App repository={new LocalStorageTaskRepository()} />);
+        await screen.findByText("No tasks yet. Add one!");
+
+        const header = document.querySelector(".app-header") as HTMLElement;
+        const workspaceBody = document.querySelector(".workspace-body") as HTMLElement;
+        const sidebar = document.getElementById("app-sidebar") as HTMLElement;
+        const main = document.getElementById("main-content") as HTMLElement;
+        const menuButton = screen.getByRole("button", { name: "Toggle navigation drawer" });
+        const assistantButton = screen.getByRole("button", { name: "Toggle AI Assistant" });
+        expect(assistantButton).toHaveAttribute("aria-controls", "assistant-drawer");
+
+        // Open mobile sidebar -> header & main inert, sidebar active.
+        await user.click(menuButton);
+        expect(sidebar).not.toHaveAttribute("inert");
+        expect(sidebar).toHaveAttribute("aria-modal", "true");
+        expect(header).toHaveAttribute("inert");
+        expect(main).toHaveAttribute("inert");
+        expect(workspaceBody).not.toHaveAttribute("inert");
+
+        // Press Ctrl+J -> closes mobile sidebar and opens overlay AssistantDrawer.
+        fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+        await screen.findByRole("dialog", { name: "AI Assistant" });
+        expect(menuButton).toHaveAttribute("aria-expanded", "false");
+        expect(sidebar).toHaveAttribute("inert");
+        expect(header).toHaveAttribute("inert");
+        expect(main).toHaveAttribute("inert");
+        expect(workspaceBody).not.toHaveAttribute("inert");
+
+        // Open AI Settings from inside AssistantDrawer -> SettingsModal inerts workspace-body.
+        await user.click(screen.getByRole("button", { name: "Configure API key" }));
+        const settingsDialog = await screen.findByRole("dialog", { name: "Settings" });
+        expect(settingsDialog).toBeInTheDocument();
+        expect(workspaceBody).toHaveAttribute("inert");
+        expect(header).toHaveAttribute("inert");
+
+        // Close SettingsModal without configuring key -> focus returns inside AssistantDrawer.
+        fireEvent.keyDown(document, { key: "Escape" });
+        expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Configure API key" })).toHaveFocus();
+
+        // Save key inside SettingsModal, then close -> focus returns to composer inside drawer.
+        await user.click(screen.getByRole("button", { name: "Configure API key" }));
+        const apiKeyInput = await screen.findByLabelText("Gemini API key");
+        await user.type(apiKeyInput, "AIzaReturnFocusKey1234567890");
+        await user.click(screen.getByRole("button", { name: "Save key" }));
+        fireEvent.keyDown(document, { key: "Escape" });
+        expect(await screen.findByLabelText("Ask AI Assistant")).toHaveFocus();
+      } finally {
+        restore();
+      }
+    });
+
+    it("never invokes .focus() on an element inside an inert subtree when closing overlays", async () => {
+      const listeners = new Map<string, Set<(event: MediaQueryListEvent) => void>>();
+      let matchesMobile = true;
+      let matchesOverlay = true;
+      const getMatches = (query: string) => {
+        if (query === MOBILE_DRAWER_MEDIA_QUERY) return matchesMobile;
+        if (query === ASSISTANT_OVERLAY_MEDIA_QUERY) return matchesOverlay;
+        return false;
+      };
+      const originalMatchMedia = window.matchMedia;
+      Object.defineProperty(window, "matchMedia", {
+        writable: true,
+        configurable: true,
+        value: vi.fn<(query: string) => MediaQueryList>((query: string) => ({
+          get matches() {
+            return getMatches(query);
+          },
+          media: query,
+          onchange: null,
+          addListener: vi.fn<() => void>(),
+          removeListener: vi.fn<() => void>(),
+          addEventListener: vi.fn<
+            (_type: string, listener: EventListenerOrEventListenerObject | null) => void
+          >((_type, listener) => {
+            if (typeof listener === "function") {
+              const bucket = listeners.get(query) ?? new Set();
+              bucket.add(listener as (event: MediaQueryListEvent) => void);
+              listeners.set(query, bucket);
+            }
+          }),
+          removeEventListener: vi.fn<
+            (_type: string, listener: EventListenerOrEventListenerObject | null) => void
+          >((_type, listener) => {
+            if (typeof listener === "function") {
+              listeners.get(query)?.delete(listener as (event: MediaQueryListEvent) => void);
+            }
+          }),
+          dispatchEvent: vi.fn<MediaQueryList["dispatchEvent"]>(() => false),
+        })),
+      });
+
+      const originalFocusDescriptor = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        "focus",
+      );
+      const originalFocus =
+        typeof originalFocusDescriptor?.value === "function"
+          ? (originalFocusDescriptor.value as (this: HTMLElement, options?: FocusOptions) => void)
+          : undefined;
+      const inertFocusCalls: string[] = [];
+      const focusSpy = vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (
+        this: HTMLElement,
+        options?: FocusOptions,
+      ) {
+        if (this.closest("[inert]") !== null) {
+          inertFocusCalls.push(
+            `${this.tagName}#${this.id || "(no-id)"}[${this.getAttribute("aria-label") ?? ""}]`,
+          );
+        }
+        originalFocus?.call(this, options);
+      });
+
+      try {
+        const user = userEvent.setup();
+        render(<App repository={new LocalStorageTaskRepository()} />);
+        await screen.findByText("No tasks yet. Add one!");
+
+        const menuButton = screen.getByRole("button", { name: "Toggle navigation drawer" });
+        const assistantButton = screen.getByRole("button", { name: "Toggle AI Assistant" });
+        const settingsButton = screen.getByRole("button", { name: "Open settings" });
+
+        // 1. Mobile sidebar close button
+        await user.click(menuButton);
+        await user.click(screen.getByRole("button", { name: "Close navigation drawer" }));
+        expect(menuButton).toHaveFocus();
+
+        // 2. Mobile sidebar Escape
+        await user.click(menuButton);
+        fireEvent.keyDown(document, { key: "Escape" });
+        expect(menuButton).toHaveFocus();
+
+        // 3. Mobile sidebar view selection -> focus moves to #main-content after inert clears
+        await user.click(menuButton);
+        await user.click(screen.getByRole("button", { name: /Starred/ }));
+        expect(document.getElementById("main-content")).toHaveFocus();
+
+        // 4. Overlay AssistantDrawer -> open SettingsModal -> close returns inside drawer
+        await user.click(assistantButton);
+        const configureBtn = await screen.findByRole("button", { name: "Configure API key" });
+        await user.click(configureBtn);
+        await screen.findByRole("dialog", { name: "Settings" });
+        fireEvent.keyDown(document, { key: "Escape" });
+        expect(screen.getByRole("button", { name: "Configure API key" })).toHaveFocus();
+
+        // 5. Overlay AssistantDrawer close returns to header toggle button after inert clears
+        fireEvent.keyDown(document, { key: "Escape" });
+        expect(assistantButton).toHaveFocus();
+
+        // 6. Header SettingsModal close returns to settings button after inert clears
+        await user.click(settingsButton);
+        await screen.findByRole("dialog", { name: "Settings" });
+        await user.click(screen.getByRole("button", { name: "Close settings" }));
+        expect(settingsButton).toHaveFocus();
+
+        // 7. Resize mobile -> desktop -> mobile resets isMobileSidebarOpen
+        const notifyMediaQueries = () => {
+          for (const [query, bucket] of listeners) {
+            const event = { matches: getMatches(query), media: query } as MediaQueryListEvent;
+            for (const listener of bucket) listener(event);
+          }
+        };
+        await user.click(menuButton);
+        expect(menuButton).toHaveAttribute("aria-expanded", "true");
+        act(() => {
+          matchesMobile = false;
+          matchesOverlay = false;
+          notifyMediaQueries();
+        });
+        act(() => {
+          matchesMobile = true;
+          matchesOverlay = true;
+          notifyMediaQueries();
+        });
+        expect(menuButton).toHaveAttribute("aria-expanded", "false");
+
+        expect(inertFocusCalls).toEqual([]);
+      } finally {
+        focusSpy.mockRestore();
+        Object.defineProperty(window, "matchMedia", {
+          writable: true,
+          configurable: true,
+          value: originalMatchMedia,
+        });
+      }
+    });
+
+    it("clears pendingFocusRef if target remains inert across multi-step desktop and overlay resizes", async () => {
+      const listeners = new Map<string, Set<(event: MediaQueryListEvent) => void>>();
+      let matchesMobile = false;
+      let matchesOverlay = false;
+      const getMatches = (query: string) => {
+        if (query === MOBILE_DRAWER_MEDIA_QUERY) return matchesMobile;
+        if (query === ASSISTANT_OVERLAY_MEDIA_QUERY) return matchesOverlay;
+        return false;
+      };
+      const originalMatchMedia = window.matchMedia;
+      Object.defineProperty(window, "matchMedia", {
+        writable: true,
+        configurable: true,
+        value: vi.fn<(query: string) => MediaQueryList>((query: string) => ({
+          get matches() {
+            return getMatches(query);
+          },
+          media: query,
+          onchange: null,
+          addListener: vi.fn<() => void>(),
+          removeListener: vi.fn<() => void>(),
+          addEventListener: vi.fn<
+            (_type: string, listener: EventListenerOrEventListenerObject | null) => void
+          >((_type, listener) => {
+            if (typeof listener === "function") {
+              const bucket = listeners.get(query) ?? new Set();
+              bucket.add(listener as (event: MediaQueryListEvent) => void);
+              listeners.set(query, bucket);
+            }
+          }),
+          removeEventListener: vi.fn<
+            (_type: string, listener: EventListenerOrEventListenerObject | null) => void
+          >((_type, listener) => {
+            if (typeof listener === "function") {
+              listeners.get(query)?.delete(listener as (event: MediaQueryListEvent) => void);
+            }
+          }),
+          dispatchEvent: vi.fn<MediaQueryList["dispatchEvent"]>(() => false),
+        })),
+      });
+
+      const originalFocusDescriptor = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        "focus",
+      );
+      const originalFocus =
+        typeof originalFocusDescriptor?.value === "function"
+          ? (originalFocusDescriptor.value as (this: HTMLElement, options?: FocusOptions) => void)
+          : undefined;
+      const inertFocusCalls: string[] = [];
+      const focusSpy = vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (
+        this: HTMLElement,
+        options?: FocusOptions,
+      ) {
+        if (this.closest("[inert]") !== null) {
+          inertFocusCalls.push(
+            `${this.tagName}#${this.id || "(no-id)"}[${this.getAttribute("aria-label") ?? ""}]`,
+          );
+        }
+        originalFocus?.call(this, options);
+      });
+
+      const notifyMediaQueries = () => {
+        for (const [query, bucket] of listeners) {
+          const event = { matches: getMatches(query), media: query } as MediaQueryListEvent;
+          for (const listener of bucket) listener(event);
+        }
+      };
+
+      try {
+        const user = userEvent.setup();
+        render(<App repository={new LocalStorageTaskRepository()} />);
+        await screen.findByText("No tasks yet. Add one!");
+
+        const assistantButton = screen.getByRole("button", { name: "Toggle AI Assistant" });
+        const settingsButton = screen.getByRole("button", { name: "Open settings" });
+
+        // Open AssistantDrawer on desktop (> 68.75rem / 1100px), then open Settings from Header.
+        await user.click(assistantButton);
+        await screen.findByRole("button", { name: "Configure API key" });
+        await user.click(settingsButton);
+        await screen.findByRole("dialog", { name: "Settings" });
+
+        // Resize to overlay (<= 68.75rem / 1100px) while Settings is open so header remains inert.
+        act(() => {
+          matchesOverlay = true;
+          notifyMediaQueries();
+        });
+
+        // Close Settings; settingsButton is inside the inert header so focus must not move there.
+        await user.click(screen.getByRole("button", { name: "Close settings" }));
+        expect(settingsButton).not.toHaveFocus();
+
+        // Resize back to desktop (> 68.75rem / 1100px) with AssistantDrawer still open:
+        // stale pendingFocusRef must have been cleared and must NOT steal focus to settingsButton.
+        act(() => {
+          matchesOverlay = false;
+          notifyMediaQueries();
+        });
+        expect(settingsButton).not.toHaveFocus();
+        expect(inertFocusCalls).toEqual([]);
+      } finally {
+        focusSpy.mockRestore();
+        Object.defineProperty(window, "matchMedia", {
+          writable: true,
+          configurable: true,
+          value: originalMatchMedia,
+        });
+      }
     });
   });
 });

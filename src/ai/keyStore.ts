@@ -54,6 +54,7 @@ export interface KeyStore {
   setMode(mode: ApiKeyStorageMode, options?: SetModeOptions): KeyStoreState;
   clearKey(): void;
   getMode(): ApiKeyStorageMode;
+  getKeyVersion(): number;
   getState(): KeyStoreState;
 }
 
@@ -76,7 +77,7 @@ interface ParsedLocalRecord {
   readonly ttl: LocalKeyTtl;
 }
 
-function isLocalKeyTtl(value: unknown): value is LocalKeyTtl {
+export function isLocalKeyTtl(value: unknown): value is LocalKeyTtl {
   return value === "24h" || value === "7d" || value === "30d";
 }
 
@@ -204,6 +205,7 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
   let memoryKey: string | null = null;
   let memoryExpiresAt: number | null = null;
   let persistedInActiveTier = false;
+  let keyVersion = 0;
 
   function wipeSession(): void {
     safeRemoveItem(sessionStorageRef, AI_API_KEY_SESSION_STORAGE_KEY);
@@ -284,6 +286,7 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
       memoryKey = null;
       memoryExpiresAt = null;
       persistedInActiveTier = false;
+      wipeSession();
       return;
     }
 
@@ -299,6 +302,7 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
 
     if (options.initialMode === "local") {
       mode = "local";
+      wipeSession();
       if (localRecord) {
         memoryKey = localRecord.apiKey;
         memoryExpiresAt = localRecord.expiresAt;
@@ -335,12 +339,18 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
     if (mode === "session") {
       const outcome = readSessionRecord();
       if (outcome.status === "hit") {
+        if (memoryKey !== null && memoryKey !== outcome.record.apiKey) {
+          keyVersion += 1;
+        }
         memoryKey = outcome.record.apiKey;
         memoryExpiresAt = null;
         persistedInActiveTier = true;
         return outcome.record.apiKey;
       }
       if (outcome.status === "invalid" || persistedInActiveTier) {
+        if (memoryKey !== null) {
+          keyVersion += 1;
+        }
         memoryKey = null;
         memoryExpiresAt = null;
         persistedInActiveTier = false;
@@ -351,6 +361,9 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
 
     const outcome = readLocalRecord();
     if (outcome.status === "hit") {
+      if (memoryKey !== null && memoryKey !== outcome.record.apiKey) {
+        keyVersion += 1;
+      }
       memoryKey = outcome.record.apiKey;
       memoryExpiresAt = outcome.record.expiresAt;
       ttl = outcome.record.ttl;
@@ -359,6 +372,9 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
     }
 
     if (outcome.status === "invalid" || persistedInActiveTier) {
+      if (memoryKey !== null) {
+        keyVersion += 1;
+      }
       memoryKey = null;
       memoryExpiresAt = null;
       persistedInActiveTier = false;
@@ -366,6 +382,9 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
     }
 
     if (memoryExpiresAt !== null && now() >= memoryExpiresAt) {
+      if (memoryKey !== null) {
+        keyVersion += 1;
+      }
       memoryKey = null;
       memoryExpiresAt = null;
       return null;
@@ -386,6 +405,7 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
     mode = nextMode;
     ttl = nextTtl;
     memoryKey = trimmed;
+    keyVersion += 1;
 
     if (nextMode === "memory") {
       memoryExpiresAt = null;
@@ -466,6 +486,13 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
   }
 
   function clearKey(): void {
+    const hadKey =
+      memoryKey !== null ||
+      readSessionRecord().status === "hit" ||
+      readLocalRecord().status === "hit";
+    if (hadKey) {
+      keyVersion += 1;
+    }
     memoryKey = null;
     memoryExpiresAt = null;
     persistedInActiveTier = false;
@@ -475,6 +502,10 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
 
   function getMode(): ApiKeyStorageMode {
     return mode;
+  }
+
+  function getKeyVersion(): number {
+    return keyVersion;
   }
 
   function getState(): KeyStoreState {
@@ -493,6 +524,7 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
     setMode,
     clearKey,
     getMode,
+    getKeyVersion,
     getState,
   };
 }

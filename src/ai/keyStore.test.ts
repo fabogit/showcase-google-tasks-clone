@@ -292,4 +292,70 @@ describe("createKeyStore", () => {
       expect(store.getKey()).toBe("new-ram-key");
     }
   });
+
+  it("wipes orphaned sessionStorage keys when initialized in memory or local mode", () => {
+    const sessionForMemory = new MemoryStorage();
+    sessionForMemory.setItem(
+      AI_API_KEY_SESSION_STORAGE_KEY,
+      JSON.stringify({ v: 1, apiKey: "orphaned-memory" }),
+    );
+    const memoryStore = createKeyStore({
+      sessionStorage: sessionForMemory,
+      localStorage: new MemoryStorage(),
+      initialMode: "memory",
+    });
+    expect(memoryStore.getKey()).toBeNull();
+    expect(sessionForMemory.getItem(AI_API_KEY_SESSION_STORAGE_KEY)).toBeNull();
+
+    // Re-initializing later in session mode must not resurrect the orphaned key.
+    const resurrectedFromMemory = createKeyStore({
+      sessionStorage: sessionForMemory,
+      localStorage: new MemoryStorage(),
+      initialMode: "session",
+    });
+    expect(resurrectedFromMemory.getKey()).toBeNull();
+
+    const sessionForLocal = new MemoryStorage();
+    sessionForLocal.setItem(
+      AI_API_KEY_SESSION_STORAGE_KEY,
+      JSON.stringify({ v: 1, apiKey: "orphaned-local" }),
+    );
+    const localStore = createKeyStore({
+      sessionStorage: sessionForLocal,
+      localStorage: new MemoryStorage(),
+      initialMode: "local",
+    });
+    expect(localStore.getKey()).toBeNull();
+    expect(sessionForLocal.getItem(AI_API_KEY_SESSION_STORAGE_KEY)).toBeNull();
+  });
+
+  it("increments getKeyVersion on save, overwrite, non-empty clear, and expiry eviction", () => {
+    let currentTime = 1_000;
+    const store = createKeyStore({
+      sessionStorage: new MemoryStorage(),
+      localStorage: new MemoryStorage(),
+      now: () => currentTime,
+    });
+
+    expect(store.getKeyVersion()).toBe(0);
+    store.clearKey();
+    expect(store.getKeyVersion()).toBe(0);
+
+    store.saveKey("key-one", { mode: "local", ttl: "24h" });
+    expect(store.getKeyVersion()).toBe(1);
+
+    // Overwriting an active key increments version even though hasKey stays true.
+    store.saveKey("key-two", { mode: "local", ttl: "24h" });
+    expect(store.getKeyVersion()).toBe(2);
+
+    store.clearKey();
+    expect(store.getKeyVersion()).toBe(3);
+
+    // Saving again and letting TTL expire increments version on eviction.
+    store.saveKey("key-three", { mode: "local", ttl: "24h" });
+    expect(store.getKeyVersion()).toBe(4);
+    currentTime += 24 * 60 * 60 * 1000 + 1;
+    expect(store.getKey()).toBeNull();
+    expect(store.getKeyVersion()).toBe(5);
+  });
 });

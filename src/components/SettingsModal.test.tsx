@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { createKeyStore, type KeyStore } from "../ai/keyStore";
 import { MAX_IMPORT_BYTES, exportWorkspaceBackup } from "../domain/portability";
@@ -248,7 +250,7 @@ describe("SettingsModal", () => {
 
     await user.click(screen.getByRole("button", { name: "Reset all data" }));
     await user.click(screen.getByRole("button", { name: "Confirm reset" }));
-    expect(screen.getByRole("button", { name: "Resetting..." })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Resetting…" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Close settings" })).toBeDisabled();
 
     fireEvent.keyDown(document, { key: "Escape" });
@@ -301,9 +303,9 @@ describe("SettingsModal", () => {
     expect(within(usageList).getByText("31 B")).toBeInTheDocument();
     expect(screen.getByText("Unknown date")).toBeInTheDocument();
 
-    // #11 minor #1: read-only + unavailable storage must show ONLY one <output> notice.
+    // #11 minor #1: read-only + unavailable storage must show ONLY one static note notice.
     rerender(<ModalHarness key="unavailable" storage={null} persistence="disabled" />);
-    const notices = screen.getAllByRole("status");
+    const notices = screen.getAllByRole("note");
     expect(notices).toHaveLength(1);
     expect(notices[0]).toHaveTextContent(/unavailable or blocked/i);
     expect(screen.queryByText(/read-only mode/i)).not.toBeInTheDocument();
@@ -349,11 +351,12 @@ describe("SettingsModal", () => {
     expect(fileInput.value).toBe("");
 
     // Oversize file must be rejected before calling file.text().
+    expect(screen.getByText(/max 4 MB, up to 200 lists and 10,000 tasks/i)).toBeInTheDocument();
     const oversizedFile = new File(["{}"], "huge.json", { type: "application/json" });
     Object.defineProperty(oversizedFile, "size", { value: MAX_IMPORT_BYTES + 1 });
     const textSpy = vi.spyOn(oversizedFile, "text");
     fireEvent.change(fileInput, { target: { files: [oversizedFile] } });
-    expect(screen.getByRole("alert")).toHaveTextContent(/10 MB/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/4 MB/i);
     expect(textSpy).not.toHaveBeenCalled();
 
     // File read rejection.
@@ -371,10 +374,12 @@ describe("SettingsModal", () => {
   it("shows import warnings in preview, cancels cleanly, confirms import recovering focus, and discards stale async reads", async () => {
     const user = userEvent.setup();
     const onImportWorkspace = vi.fn<(snapshot: WorkspaceSnapshotV2) => void>();
+    const onClose = vi.fn<() => void>();
     render(
       <ModalHarness
         storage={createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" })}
         onImportWorkspace={onImportWorkspace}
+        onClose={onClose}
       />,
     );
 
@@ -432,15 +437,15 @@ describe("SettingsModal", () => {
     expect(screen.getByRole("region", { name: "Confirm reset" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Cancel" }));
 
-    // Re-select same file, then confirm import and verify focus returns to Import JSON.
+    // Re-select same file, then confirm import and verify modal closes and returns focus to opener.
     fireEvent.change(fileInput, { target: { files: [fileB] } });
     const reopenedPreview = await screen.findByRole("region", { name: "Import backup preview" });
     await user.click(within(reopenedPreview).getByRole("button", { name: "Confirm import" }));
 
     expect(onImportWorkspace).toHaveBeenCalledTimes(1);
     expect(onImportWorkspace.mock.calls[0]?.[0].lists).toHaveLength(1);
-    expect(screen.queryByRole("region", { name: "Import backup preview" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Import JSON" })).toHaveFocus();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Opener" })).toHaveFocus();
   });
 
   it("keeps Import JSON enabled for preview with clear non-contradictory notices in read-only and hydrating modes", async () => {
@@ -450,7 +455,7 @@ describe("SettingsModal", () => {
     if (!fileInput) throw new Error("Missing file input");
 
     expect(screen.getByRole("button", { name: "Import JSON" })).not.toBeDisabled();
-    expect(screen.getByRole("status")).toHaveTextContent(
+    expect(screen.getByRole("note")).toHaveTextContent(
       /export or inspect JSON backups.*applying imports, pruning, deleting backups, and resetting data are disabled/i,
     );
 
@@ -461,7 +466,7 @@ describe("SettingsModal", () => {
     const preview = await screen.findByRole("region", { name: "Import backup preview" });
     expect(within(preview).getByText(/Backup preview for/i)).toBeInTheDocument();
     expect(within(preview).queryByText(/Ready to import/i)).not.toBeInTheDocument();
-    expect(screen.getAllByRole("status")).toHaveLength(1);
+    expect(screen.getAllByRole("note")).toHaveLength(1);
     const readOnlyNote = document.getElementById("settings-import-disabled-note");
     expect(readOnlyNote).toHaveTextContent(/read-only storage mode/i);
     const confirmReadOnly = within(preview).getByRole("button", { name: "Confirm import" });
@@ -624,6 +629,7 @@ describe("SettingsModal", () => {
 
     const onPruningPolicyChange = vi.fn<(policy: PruningPolicy) => void>();
     const onPruneCompleted = vi.fn<(taskIds: readonly string[]) => void>();
+    const onClose = vi.fn<() => void>();
 
     const { rerender } = render(
       <ModalHarness
@@ -632,6 +638,7 @@ describe("SettingsModal", () => {
         pruningPolicy={{ mode: "off" }}
         onPruningPolicyChange={onPruningPolicyChange}
         onPruneCompleted={onPruneCompleted}
+        onClose={onClose}
       />,
     );
 
@@ -648,18 +655,21 @@ describe("SettingsModal", () => {
         pruningPolicy={{ mode: "olderThanDays", days: 30 }}
         onPruningPolicyChange={onPruningPolicyChange}
         onPruneCompleted={onPruneCompleted}
+        onClose={onClose}
       />,
     );
-    expect(
-      screen.getByText(/1 completed group \(1 task\) eligible for pruning/i),
-    ).toBeInTheDocument();
+    const previewText = screen.getByText(/1 completed group \(1 task\) eligible for pruning/i);
+    expect(previewText).toHaveAttribute("aria-live", "polite");
+    expect(previewText).toHaveAttribute("aria-atomic", "true");
     const pruneButton = screen.getByRole("button", { name: "Prune now" });
     expect(pruneButton).not.toBeDisabled();
 
     await user.click(pruneButton);
     expect(onPruneCompleted).toHaveBeenCalledWith(["old-completed"]);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Opener" })).toHaveFocus();
 
-    // Parent updates snapshot so Prune now becomes disabled: focus must move safely inside dialog.
+    // After reopening with the pruned snapshot, Prune now is disabled.
     const afterPruneSnapshot: WorkspaceSnapshotV2 = {
       ...snapshot,
       tasks: snapshot.tasks.filter((task) => task.id !== "old-completed"),
@@ -671,10 +681,10 @@ describe("SettingsModal", () => {
         pruningPolicy={{ mode: "olderThanDays", days: 30 }}
         onPruningPolicyChange={onPruningPolicyChange}
         onPruneCompleted={onPruneCompleted}
+        onClose={onClose}
       />,
     );
     expect(screen.getByRole("button", { name: "Prune now" })).toBeDisabled();
-    expect(screen.getByLabelText("Pruning rule")).toHaveFocus();
   });
 
   it("keeps backup Download enabled and disables mutations in read-only mode", () => {
@@ -961,7 +971,7 @@ describe("SettingsModal", () => {
 
   it("displays the injected release version metadata in the footer by default", () => {
     render(<ModalHarness storage={createMemoryStorage()} />);
-    expect(APP_VERSION).toBe("0.7.0");
+    expect(APP_VERSION).toBe("0.8.0");
     const footer = document.querySelector("footer.settings-footer") as HTMLElement;
     expect(footer).toHaveTextContent(`Version ${formatAppVersion(APP_VERSION, APP_COMMIT_SHA)}`);
   });
@@ -977,5 +987,130 @@ describe("SettingsModal", () => {
       <ModalHarness storage={createMemoryStorage()} appVersion="0.7.0" appCommitSha={null} />,
     );
     expect(footer.textContent).toBe("Version v0.7.0");
+  });
+
+  it("does not instantiate a fallback KeyStore when keyStore and keyStoreState props are supplied", () => {
+    const providedStore = createKeyStore({
+      sessionStorage: createMemoryStorage(),
+      localStorage: createMemoryStorage(),
+    });
+    const sessionGetSpy = vi.spyOn(Storage.prototype, "getItem");
+    sessionGetSpy.mockClear();
+
+    render(
+      <ModalHarness
+        storage={createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" })}
+        aiKeyStore={providedStore}
+      />,
+    );
+
+    const readKeyCalls = sessionGetSpy.mock.calls.filter(
+      ([key]) =>
+        key === "googleTasksClone.ai.apiKey.session.v1" ||
+        key === "googleTasksClone.ai.apiKey.local.v1",
+    );
+    expect(readKeyCalls).toEqual([]);
+    sessionGetSpy.mockRestore();
+  });
+
+  it("ignores reset completion without warnings when unmounted mid-reset", async () => {
+    const user = userEvent.setup();
+    let resolveReset: ((value: boolean) => void) | null = null;
+    const onResetAllData = vi.fn<() => Promise<boolean>>(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveReset = resolve;
+        }),
+    );
+
+    const { unmount } = render(
+      <ModalHarness
+        storage={createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" })}
+        onResetAllData={onResetAllData}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Reset all data" }));
+    await user.click(screen.getByRole("button", { name: "Confirm reset" }));
+    expect(onResetAllData).toHaveBeenCalledTimes(1);
+
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    unmount();
+    const finish = resolveReset as ((value: boolean) => void) | null;
+    finish?.(true);
+    await Promise.resolve();
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+    consoleErrorSpy.mockRestore();
+  });
+
+  it("syncs Escape priority synchronously during commit for reset confirmation and import preview", async () => {
+    const onClose = vi.fn<() => void>();
+    const storage = createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" });
+    const actEnv = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    const previousActEnv = actEnv.IS_REACT_ACT_ENVIRONMENT;
+    actEnv.IS_REACT_ACT_ENVIRONMENT = false;
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const activeObservers: MutationObserver[] = [];
+
+    const waitForRegionAndDispatchEscape = (label: string) =>
+      new Promise<void>((resolve) => {
+        const currentObserver = new MutationObserver(() => {
+          if (container.querySelector(`[aria-label="${label}"]`)) {
+            currentObserver.disconnect();
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+            resolve();
+          }
+        });
+        activeObservers.push(currentObserver);
+        currentObserver.observe(container, { childList: true, subtree: true });
+      });
+
+    try {
+      flushSync(() => {
+        root.render(<ModalHarness storage={storage} onClose={onClose} />);
+      });
+
+      // Reset confirm: dispatch Escape from MutationObserver immediately after DOM commit.
+      const buttonByText = Array.from(container.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Reset all data",
+      );
+      if (!buttonByText) throw new Error("Missing Reset all data button");
+      const resetHandled = waitForRegionAndDispatchEscape("Confirm reset");
+      buttonByText.click();
+      await resetHandled;
+      expect(onClose).not.toHaveBeenCalled();
+      await waitFor(() => {
+        expect(container.querySelector('[aria-label="Confirm reset"]')).toBeNull();
+      });
+
+      // Import preview: async file.text() commit fires MutationObserver before passive effects run.
+      const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]');
+      if (!fileInput) throw new Error("Missing file input");
+      const validFile = new File(
+        [exportWorkspaceBackup(defaultSnapshot, FIXED_NOW)],
+        "backup.json",
+        { type: "application/json" },
+      );
+      const previewHandled = waitForRegionAndDispatchEscape("Import backup preview");
+      Object.defineProperty(fileInput, "files", { value: [validFile], configurable: true });
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+      await previewHandled;
+      expect(onClose).not.toHaveBeenCalled();
+      await waitFor(() => {
+        expect(container.querySelector('[aria-label="Import backup preview"]')).toBeNull();
+      });
+    } finally {
+      for (const currentObserver of activeObservers) {
+        currentObserver.disconnect();
+      }
+      flushSync(() => {
+        root.unmount();
+      });
+      container.remove();
+      actEnv.IS_REACT_ACT_ENVIRONMENT = previousActEnv;
+    }
   });
 });

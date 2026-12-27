@@ -49,3 +49,6 @@ jobs:
 
       - name: Build
         run: pnpm build
+
+      - name: Verify built CSP hash
+        run: pnpm verify:dist-csp

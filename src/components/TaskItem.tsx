@@ -7,6 +7,7 @@ import {
   type KeyboardEvent,
   type ReactElement,
   type ReactNode,
+  type Ref,
 } from "react";
 import {
   addCalendarDays,
@@ -40,7 +41,12 @@ export interface TaskUpdatePatch {
   readonly dueDate?: CalendarDate | null;
 }
 
-export type RegisterDraftFlusher = (flusher: () => void) => () => void;
+export interface DraftFlusherHandle {
+  readonly flush: (now?: number) => void;
+  readonly peekPatch: () => { readonly taskId: string; readonly patch: TaskUpdatePatch } | null;
+}
+
+export type RegisterDraftFlusher = (handle: DraftFlusherHandle) => () => void;
 
 interface TaskItemProps {
   readonly task: TaskEntity;
@@ -51,25 +57,35 @@ interface TaskItemProps {
   readonly isSubtask?: boolean;
   readonly dragHandle?: ReactNode;
   readonly canAddSubtask?: boolean;
+  readonly addSubtaskButtonRef?: Ref<HTMLButtonElement>;
   readonly onStartAddSubtask?: (taskId: string) => void;
   readonly canIndent?: boolean;
   readonly onIndent?: () => void;
   readonly canOutdent?: boolean;
   readonly onOutdent?: () => void;
+  readonly canMoveUp?: boolean;
+  readonly onMoveUp?: () => void;
+  readonly canMoveDown?: boolean;
+  readonly onMoveDown?: () => void;
   readonly showSubtaskBadge?: boolean;
   readonly onToggleExpand: (taskId: string) => void;
   readonly onToggleComplete: (taskId: string) => void;
   readonly onToggleStarred: (taskId: string) => void;
-  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch) => void;
+  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch, now?: number) => void;
   readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
   readonly onDeleteTask: (taskId: string) => void;
   readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
 }
 
 interface TaskDetailsEditorProps {
+  readonly editorId: string;
   readonly task: TaskEntity;
   readonly lists: readonly TaskListEntity[];
-  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch) => void;
+  readonly canMoveUp?: boolean;
+  readonly onMoveUp?: () => void;
+  readonly canMoveDown?: boolean;
+  readonly onMoveDown?: () => void;
+  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch, now?: number) => void;
   readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
   readonly onClose: () => void;
   readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
@@ -120,8 +136,13 @@ function buildDraftPatch(
 }
 
 function TaskDetailsEditor({
+  editorId,
   task,
   lists,
+  canMoveUp = false,
+  onMoveUp,
+  canMoveDown = false,
+  onMoveDown,
   onUpdateTask,
   onMoveTaskToList,
   onClose,
@@ -134,6 +155,10 @@ function TaskDetailsEditor({
     notes: task.notes,
   });
   const titleInputRef = useRef<HTMLInputElement>(null);
+  const moveUpButtonRef = useRef<HTMLButtonElement>(null);
+  const moveDownButtonRef = useRef<HTMLButtonElement>(null);
+  const doneButtonRef = useRef<HTMLButtonElement>(null);
+  const pendingReorderFocusRef = useRef<"up" | "down" | null>(null);
 
   // Remote changes (another tab) arrive as a new `task`. Conflict policy, per field:
   // - untouched draft (equal to the baseline): follow the remote value, so the
@@ -162,6 +187,27 @@ function TaskDetailsEditor({
     titleInputRef.current?.focus();
   }, []);
 
+  useEffect(() => {
+    const dir = pendingReorderFocusRef.current;
+    if (dir === null) {
+      return;
+    }
+    pendingReorderFocusRef.current = null;
+    if (dir === "up" && !canMoveUp) {
+      if (canMoveDown) {
+        moveDownButtonRef.current?.focus();
+      } else {
+        doneButtonRef.current?.focus();
+      }
+    } else if (dir === "down" && !canMoveDown) {
+      if (canMoveUp) {
+        moveUpButtonRef.current?.focus();
+      } else {
+        doneButtonRef.current?.focus();
+      }
+    }
+  }, [canMoveUp, canMoveDown, task.position]);
+
   // Autosave: drafts are committed on blur, when the editor unmounts (which covers
   // every close path: Done, Escape, Edit re-click, another task opened, task
   // completed or moved) and when the page gets hidden (tab close, app switch on
@@ -174,13 +220,17 @@ function TaskDetailsEditor({
   // Writes the changed fields. `advanceBaseline` moves the baseline to what was just
   // saved, so the same edit is not written twice (skipped on unmount: the state is
   // discarded anyway). Reads only the ref and a stable setter, hence safe in `[]` effects.
-  const flushDraft = useCallback((advanceBaseline: boolean): void => {
+  const flushDraft = useCallback((advanceBaseline: boolean, now?: number): void => {
     const latest = latestRef.current;
     const patch = buildDraftPatch(latest.baseline, latest.titleDraft, latest.notesDraft);
     if (!patch) {
       return;
     }
-    latest.onUpdateTask(latest.task.id, patch);
+    if (now === undefined) {
+      latest.onUpdateTask(latest.task.id, patch);
+    } else {
+      latest.onUpdateTask(latest.task.id, patch, now);
+    }
     if (advanceBaseline) {
       const nextBaseline = {
         title: patch.title ?? latest.baseline.title,
@@ -210,7 +260,18 @@ function TaskDetailsEditor({
     if (!onRegisterDraftFlusher) {
       return;
     }
-    return onRegisterDraftFlusher(() => flushDraft(true));
+    const handle: DraftFlusherHandle = {
+      flush: (now?: number) => flushDraft(true, now),
+      peekPatch: () => {
+        const latest = latestRef.current;
+        const patch = buildDraftPatch(latest.baseline, latest.titleDraft, latest.notesDraft);
+        if (!patch) {
+          return null;
+        }
+        return { taskId: latest.task.id, patch };
+      },
+    };
+    return onRegisterDraftFlusher(handle);
   }, [flushDraft, onRegisterDraftFlusher]);
 
   const today = useToday();
@@ -263,10 +324,12 @@ function TaskDetailsEditor({
   };
 
   return (
-    <div ref={editorRef} className="task-details-editor">
+    <div ref={editorRef} id={editorId} className="task-details-editor">
       <input
         ref={titleInputRef}
+        name="taskTitle"
         type="text"
+        autoComplete="off"
         className="details-title-input"
         value={titleDraft}
         maxLength={MAX_TASK_TITLE_LENGTH}
@@ -279,6 +342,8 @@ function TaskDetailsEditor({
       <div className="details-field">
         <NotesIcon className="details-field-icon" />
         <textarea
+          name="taskNotes"
+          autoComplete="off"
           className="details-notes-input"
           value={notesDraft}
           maxLength={MAX_TASK_NOTES_LENGTH}
@@ -296,6 +361,7 @@ function TaskDetailsEditor({
           <button
             type="button"
             className={`due-preset-button ${task.dueDate === today ? "active" : ""}`}
+            aria-pressed={task.dueDate === today}
             onClick={() => onUpdateTask(task.id, { dueDate: today })}
           >
             Today
@@ -303,6 +369,7 @@ function TaskDetailsEditor({
           <button
             type="button"
             className={`due-preset-button ${task.dueDate === tomorrow ? "active" : ""}`}
+            aria-pressed={task.dueDate === tomorrow}
             onClick={() => onUpdateTask(task.id, { dueDate: tomorrow })}
           >
             Tomorrow
@@ -352,7 +419,35 @@ function TaskDetailsEditor({
       </div>
 
       <div className="details-actions">
-        <button type="button" className="save-button" onClick={onClose}>
+        {onMoveUp || onMoveDown ? (
+          <fieldset className="details-reorder-controls" aria-label="Reorder task">
+            <button
+              ref={moveUpButtonRef}
+              type="button"
+              className="due-preset-button"
+              disabled={!canMoveUp || !onMoveUp}
+              onClick={() => {
+                pendingReorderFocusRef.current = "up";
+                onMoveUp?.();
+              }}
+            >
+              Move up
+            </button>
+            <button
+              ref={moveDownButtonRef}
+              type="button"
+              className="due-preset-button"
+              disabled={!canMoveDown || !onMoveDown}
+              onClick={() => {
+                pendingReorderFocusRef.current = "down";
+                onMoveDown?.();
+              }}
+            >
+              Move down
+            </button>
+          </fieldset>
+        ) : null}
+        <button ref={doneButtonRef} type="button" className="save-button" onClick={onClose}>
           Done
         </button>
       </div>
@@ -369,11 +464,16 @@ export default function TaskItem({
   isSubtask = false,
   dragHandle,
   canAddSubtask = false,
+  addSubtaskButtonRef,
   onStartAddSubtask,
   canIndent = false,
   onIndent,
   canOutdent = false,
   onOutdent,
+  canMoveUp = false,
+  onMoveUp,
+  canMoveDown = false,
+  onMoveDown,
   showSubtaskBadge = false,
   onToggleExpand,
   onToggleComplete,
@@ -384,11 +484,18 @@ export default function TaskItem({
   onRegisterDraftFlusher,
 }: TaskItemProps): ReactElement {
   const showEditor = isExpanded && !task.isCompleted;
+  const editorId = `task-editor-${task.id}`;
   const today = useToday();
   const dueStatus = task.dueDate ? classifyDueDate(task.dueDate, today) : null;
   const dueLabel = task.dueDate ? formatDueDateLabel(task.dueDate, today) : null;
   const hasNotesPreview = !showEditor && task.notes.trim().length > 0;
   const rowRef = useRef<HTMLDivElement>(null);
+  const editButtonRef = useRef<HTMLButtonElement>(null);
+
+  const handleCloseEditor = () => {
+    onToggleExpand(task.id);
+    editButtonRef.current?.focus();
+  };
 
   useEffect(() => {
     const rowElement = rowRef.current;
@@ -474,6 +581,7 @@ export default function TaskItem({
             <>
               {canAddSubtask && onStartAddSubtask ? (
                 <button
+                  ref={addSubtaskButtonRef}
                   type="button"
                   onClick={() => onStartAddSubtask(task.id)}
                   className="icon-button icon-button-sm"
@@ -509,11 +617,13 @@ export default function TaskItem({
               ) : null}
 
               <button
+                ref={editButtonRef}
                 type="button"
                 onClick={() => onToggleExpand(task.id)}
                 className="icon-button icon-button-sm"
                 aria-label={`Edit task "${task.title}"`}
                 aria-expanded={showEditor}
+                aria-controls={showEditor ? editorId : undefined}
                 title="Edit details"
               >
                 <EditIcon />
@@ -551,11 +661,16 @@ export default function TaskItem({
       {showEditor ? (
         <TaskDetailsEditor
           key={task.id}
+          editorId={editorId}
           task={task}
           lists={lists}
+          canMoveUp={canMoveUp}
+          onMoveUp={onMoveUp}
+          canMoveDown={canMoveDown}
+          onMoveDown={onMoveDown}
           onUpdateTask={onUpdateTask}
           onMoveTaskToList={onMoveTaskToList}
-          onClose={() => onToggleExpand(task.id)}
+          onClose={handleCloseEditor}
           onRegisterDraftFlusher={onRegisterDraftFlusher}
         />
       ) : null}

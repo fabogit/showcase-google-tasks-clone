@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -30,12 +31,14 @@ import type { WorkspaceSnapshotV2 } from "../domain/types";
 import type { BatchableWorkspaceAction } from "../domain/workspaceReducer";
 import type { AiSettings } from "../hooks/useAiSettings";
 import { useMediaQuery } from "../hooks/useMediaQuery";
+import { ASSISTANT_OVERLAY_MEDIA_QUERY } from "../utils/breakpoints";
+import { trapFocusTabKey } from "../utils/focusTrap";
 import { createId } from "../utils/id";
+import { pluralize } from "../utils/pluralize";
 import { CloseIcon, RefreshIcon, SendIcon, SettingsIcon, SparklesIcon, StopIcon } from "./Icons";
 import { StagedDiffCard } from "./StagedDiffCard";
 
-/** Must match the `@media (max-width: 840px)` drawer breakpoint in App.css. */
-const MOBILE_DRAWER_MEDIA_QUERY = "(max-width: 840px)";
+const FEED_PIN_THRESHOLD_PX = 80;
 
 export interface AssistantChatMessage {
   readonly id: string;
@@ -101,7 +104,14 @@ export interface AssistantDrawerProps {
   readonly onOpenAiSettings: () => void;
   readonly onClose: () => void;
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
+  /** Populated with the best in-drawer element so closing SettingsModal restores focus inside the drawer. */
+  readonly settingsReturnFocusRef?: RefObject<HTMLElement | null>;
+  /** When true, the parent restores focus after React removes `inert` from background regions. */
+  readonly deferFocusReturn?: boolean;
+  /** Read synchronously on Escape so an active keyboard task drag is cancelled before closing the drawer. */
+  readonly isDraggingTaskRef?: RefObject<boolean>;
   readonly isSettingsOpen?: boolean;
+  readonly sessionEpoch?: number;
 }
 
 function formatToolActivityLabel(event: ToolActivityEvent): string {
@@ -165,6 +175,21 @@ async function executeAgentTurnSafely(request: RunAgentTurnRequest): Promise<Tur
   }
 }
 
+function clearPendingStreamRefs(
+  streamRafRef: RefObject<number | null>,
+  streamTextRef: RefObject<string>,
+  pendingStreamDeltaRef: RefObject<string>,
+): void {
+  if (streamRafRef.current !== null) {
+    if (typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(streamRafRef.current);
+    }
+    streamRafRef.current = null;
+  }
+  streamTextRef.current = "";
+  pendingStreamDeltaRef.current = "";
+}
+
 /**
  * Lazy-loaded AI Assistant drawer providing transparent BYOK onboarding,
  * streaming Two-Phase Gemini conversations, live tool activity indicators,
@@ -188,27 +213,88 @@ export function AssistantDrawer({
   onOpenAiSettings,
   onClose,
   returnFocusRef,
+  settingsReturnFocusRef,
+  deferFocusReturn = false,
+  isDraggingTaskRef,
   isSettingsOpen = false,
+  sessionEpoch = 0,
 }: AssistantDrawerProps): ReactElement {
-  const isMobile = useMediaQuery(MOBILE_DRAWER_MEDIA_QUERY);
-  const drawerRef = useRef<HTMLDialogElement>(null);
+  const isOverlay = useMediaQuery(ASSISTANT_OVERLAY_MEDIA_QUERY);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const configureButtonRef = useRef<HTMLButtonElement>(null);
+  const feedRef = useRef<HTMLDivElement>(null);
   const feedEndRef = useRef<HTMLDivElement>(null);
+  const isFeedPinnedRef = useRef(true);
   const abortControllerRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef(0);
   const mountedRef = useRef(true);
   const didInitialFocusRef = useRef(false);
+  const prevSessionRef = useRef({ sessionEpoch, keyStore, hasKey: keyStoreState.hasKey });
+  const streamTextRef = useRef("");
+  const pendingStreamDeltaRef = useRef("");
+  const streamRafRef = useRef<number | null>(null);
+  const keyDownStateRef = useRef({
+    isSettingsOpen,
+    isOverlay,
+    isDraggingTaskRef,
+    onClose,
+    returnFocusRef,
+    deferFocusReturn,
+  });
 
   const [inputValue, setInputValue] = useState("");
   const [isRunning, setIsRunning] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [toolActivity, setToolActivity] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
   const defaultTransport = useMemo(() => createGeminiTransport(), []);
   const activeTransport = transport ?? defaultTransport;
   const modelConfig = GEMINI_MODEL_CONFIGS[aiSettings.model];
+
+  const cancelStreamFlush = () => {
+    if (streamRafRef.current !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(streamRafRef.current);
+      }
+      streamRafRef.current = null;
+    }
+  };
+
+  const resetStreamBuffer = () => {
+    clearPendingStreamRefs(streamRafRef, streamTextRef, pendingStreamDeltaRef);
+    setStreamingText("");
+  };
+
+  const flushPendingStreamDelta = () => {
+    cancelStreamFlush();
+    if (pendingStreamDeltaRef.current.length === 0) {
+      return;
+    }
+    streamTextRef.current += pendingStreamDeltaRef.current;
+    pendingStreamDeltaRef.current = "";
+    setStreamingText(streamTextRef.current);
+  };
+
+  const scheduleStreamDelta = (delta: string) => {
+    pendingStreamDeltaRef.current += delta;
+    if (typeof requestAnimationFrame !== "function") {
+      flushPendingStreamDelta();
+      return;
+    }
+    if (streamRafRef.current !== null) {
+      return;
+    }
+    streamRafRef.current = requestAnimationFrame(() => {
+      streamRafRef.current = null;
+      if (!mountedRef.current) {
+        return;
+      }
+      flushPendingStreamDelta();
+    });
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -217,8 +303,43 @@ export function AssistantDrawer({
       requestIdRef.current += 1;
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
+      clearPendingStreamRefs(streamRafRef, streamTextRef, pendingStreamDeltaRef);
     };
   }, []);
+
+  useEffect(() => {
+    const prev = prevSessionRef.current;
+    const epochChanged = prev.sessionEpoch !== sessionEpoch;
+    const storeChanged = prev.keyStore !== keyStore;
+    const keyLost = prev.hasKey && !keyStoreState.hasKey;
+    prevSessionRef.current = { sessionEpoch, keyStore, hasKey: keyStoreState.hasKey };
+
+    if (epochChanged || storeChanged || keyLost || !keyStoreState.hasKey) {
+      requestIdRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      if (epochChanged || storeChanged || keyLost) {
+        clearPendingStreamRefs(streamRafRef, streamTextRef, pendingStreamDeltaRef);
+        setIsRunning(false);
+        setStreamingText("");
+        setToolActivity(null);
+        setErrorBanner(null);
+        setLiveAnnouncement("");
+      }
+    }
+  }, [sessionEpoch, keyStoreState.hasKey, keyStore]);
+
+  useLayoutEffect(() => {
+    if (!settingsReturnFocusRef) {
+      return;
+    }
+    settingsReturnFocusRef.current = keyStoreState.hasKey
+      ? composerRef.current
+      : configureButtonRef.current;
+    return () => {
+      settingsReturnFocusRef.current = null;
+    };
+  }, [keyStoreState.hasKey, settingsReturnFocusRef]);
 
   useEffect(() => {
     if (didInitialFocusRef.current || isSettingsOpen) {
@@ -232,27 +353,72 @@ export function AssistantDrawer({
     }
   }, [isSettingsOpen, keyStoreState.hasKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    keyDownStateRef.current = {
+      isSettingsOpen,
+      isOverlay,
+      isDraggingTaskRef,
+      onClose,
+      returnFocusRef,
+      deferFocusReturn,
+    };
+  }, [deferFocusReturn, isDraggingTaskRef, isOverlay, isSettingsOpen, onClose, returnFocusRef]);
+
+  useLayoutEffect(() => {
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape" && !isSettingsOpen && !event.defaultPrevented) {
+      const {
+        isSettingsOpen: isSettingsDialogOpen,
+        isOverlay: isOverlayMode,
+        isDraggingTaskRef: activeDragRef,
+        onClose: handleClose,
+        returnFocusRef: targetReturnFocusRef,
+        deferFocusReturn: shouldDeferFocusReturn,
+      } = keyDownStateRef.current;
+      if (isSettingsDialogOpen) {
+        return;
+      }
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        if (activeDragRef?.current) {
+          return;
+        }
         event.preventDefault();
-        onClose();
-        returnFocusRef?.current?.focus();
+        handleClose();
+        if (!shouldDeferFocusReturn) {
+          targetReturnFocusRef?.current?.focus();
+        }
+        return;
+      }
+
+      if (isOverlayMode && event.key === "Tab" && dialogRef.current) {
+        trapFocusTabKey(event, dialogRef.current);
       }
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [isSettingsOpen, onClose, returnFocusRef]);
+  }, []);
 
   useEffect(() => {
-    feedEndRef.current?.scrollIntoView?.({ block: "end" });
+    if (isFeedPinnedRef.current) {
+      feedEndRef.current?.scrollIntoView?.({ block: "end" });
+    }
   }, [messages.length, streamingText, stagedPlan]);
+
+  const handleFeedScroll = () => {
+    const el = feedRef.current;
+    if (!el) {
+      return;
+    }
+    isFeedPinnedRef.current =
+      el.scrollHeight - el.scrollTop - el.clientHeight <= FEED_PIN_THRESHOLD_PX;
+  };
 
   const closeAndReturnFocus = () => {
     onClose();
-    returnFocusRef?.current?.focus();
+    if (!deferFocusReturn) {
+      returnFocusRef?.current?.focus();
+    }
   };
 
   const handleStop = () => {
@@ -263,8 +429,9 @@ export function AssistantDrawer({
     requestIdRef.current += 1;
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
+    resetStreamBuffer();
+    isFeedPinnedRef.current = true;
     setIsRunning(false);
-    setStreamingText("");
     setToolActivity(null);
     setErrorBanner(null);
     setInputValue("");
@@ -276,7 +443,7 @@ export function AssistantDrawer({
 
   const submitPrompt = async (rawPrompt: string) => {
     const prompt = rawPrompt.trim();
-    if (prompt.length === 0 || isRunning) {
+    if (prompt.length === 0 || isRunning || abortControllerRef.current !== null) {
       return;
     }
 
@@ -297,10 +464,11 @@ export function AssistantDrawer({
       role: "user",
       text: prompt,
     };
+    isFeedPinnedRef.current = true;
+    resetStreamBuffer();
     onMessagesChange((prev) => [...prev, userMessage]);
     setInputValue("");
     setErrorBanner(null);
-    setStreamingText("");
     setToolActivity(null);
     setIsRunning(true);
 
@@ -317,7 +485,7 @@ export function AssistantDrawer({
         if (!mountedRef.current || requestIdRef.current !== requestId) {
           return;
         }
-        setStreamingText((prev) => prev + delta);
+        scheduleStreamDelta(delta);
       },
       onToolActivity: (event) => {
         if (!mountedRef.current || requestIdRef.current !== requestId) {
@@ -332,9 +500,9 @@ export function AssistantDrawer({
     }
 
     abortControllerRef.current = null;
+    resetStreamBuffer();
     setIsRunning(false);
     setToolActivity(null);
-    setStreamingText("");
 
     if (!outcome.ok) {
       setErrorBanner(formatAgentErrorMessage(outcome.error, apiKey));
@@ -361,15 +529,24 @@ export function AssistantDrawer({
         text: assistantText,
       };
       onMessagesChange((prev) => [...prev, assistantMessage]);
-    } else if (outcome.result.proposedPlan === null) {
+      setLiveAnnouncement(
+        outcome.result.proposedPlan !== null
+          ? "Assistant replied and proposed a change plan for review."
+          : "Assistant replied.",
+      );
+    } else if (outcome.result.proposedPlan !== null) {
+      setLiveAnnouncement("Proposed change plan ready for review.");
+    } else {
+      const fallbackText = outcome.result.hitMaxToolRounds
+        ? "Stopped after reaching the tool-call limit for this turn. Try a narrower request or ask me to continue."
+        : "No response was returned for this turn. Please try again.";
       const fallbackNotice: AssistantChatMessage = {
         id: createId(),
         role: "system",
-        text: outcome.result.hitMaxToolRounds
-          ? "Stopped after reaching the tool-call limit for this turn. Try a narrower request or ask me to continue."
-          : "No response was returned for this turn. Please try again.",
+        text: fallbackText,
       };
       onMessagesChange((prev) => [...prev, fallbackNotice]);
+      setLiveAnnouncement(fallbackText);
     }
   };
 
@@ -403,9 +580,10 @@ export function AssistantDrawer({
     const notice: AssistantChatMessage = {
       id: createId(),
       role: "system",
-      text: `Applied "${summary}" (${count} change${count === 1 ? "" : "s"}). Use Undo to revert.`,
+      text: `Applied "${summary}" (${count} ${pluralize(count, "change")}). Use Undo to revert.`,
     };
     onMessagesChange((prev) => [...prev, notice]);
+    composerRef.current?.focus();
   };
 
   const handleDiscardPlan = () => {
@@ -419,27 +597,32 @@ export function AssistantDrawer({
       text: "Discarded proposed changes.",
     };
     onMessagesChange((prev) => [...prev, notice]);
+    composerRef.current?.focus();
   };
 
   return (
     <>
-      {isMobile ? (
-        <button
-          type="button"
+      {isOverlay ? (
+        <div
           className="assistant-scrim"
+          role="presentation"
+          aria-hidden="true"
           onClick={closeAndReturnFocus}
-          aria-label="Close AI Assistant overlay"
         />
       ) : null}
 
       <dialog
-        ref={drawerRef}
+        ref={dialogRef}
+        id="assistant-drawer"
         open
         className="assistant-drawer"
         aria-label="AI Assistant"
-        aria-modal={isMobile ? "true" : undefined}
+        aria-modal={isOverlay ? "true" : undefined}
         tabIndex={-1}
       >
+        <div className="sr-only" aria-live="polite" aria-atomic="true">
+          {liveAnnouncement}
+        </div>
         <div className="assistant-header">
           <div className="assistant-header-title">
             <SparklesIcon size={18} className="assistant-header-icon" />
@@ -519,7 +702,7 @@ export function AssistantDrawer({
           </div>
         ) : (
           <div className="assistant-body">
-            <div className="assistant-quick-actions" aria-label="Quick actions">
+            <fieldset className="assistant-quick-actions" aria-label="Quick actions">
               {QUICK_ACTIONS.map((action) => (
                 <button
                   key={action.id}
@@ -531,9 +714,15 @@ export function AssistantDrawer({
                   {action.label}
                 </button>
               ))}
-            </div>
+            </fieldset>
 
-            <div className="assistant-feed" aria-label="Conversation">
+            <div
+              ref={feedRef}
+              className="assistant-feed"
+              role="log"
+              aria-label="Conversation"
+              onScroll={handleFeedScroll}
+            >
               {messages.length === 0 && !isRunning && stagedPlan === null && !errorBanner ? (
                 <p className="assistant-empty">
                   Ask the assistant to summarize your tasks, brainstorm next steps, or propose
@@ -598,6 +787,8 @@ export function AssistantDrawer({
             <form className="assistant-composer" onSubmit={handleSubmit}>
               <textarea
                 ref={composerRef}
+                name="assistantPrompt"
+                autoComplete="off"
                 className="assistant-composer-input"
                 rows={2}
                 value={inputValue}

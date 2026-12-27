@@ -40,6 +40,26 @@ function writeStoredThemePreference(preference: ThemePreference): void {
   }
 }
 
+const THEME_COLOR_BY_MODE: Record<AppliedTheme, string> = {
+  light: "#f0f4f9",
+  dark: "#131314",
+};
+
+function applyTheme(theme: AppliedTheme): void {
+  if (typeof document === "undefined") {
+    return;
+  }
+  const root = document.documentElement;
+  root.classList.remove("light", "dark");
+  root.classList.add(theme);
+  root.style.setProperty("color-scheme", theme);
+
+  const themeColorMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (themeColorMeta) {
+    themeColorMeta.setAttribute("content", THEME_COLOR_BY_MODE[theme]);
+  }
+}
+
 /**
  * Manages the application's tri-state theme (`light` | `dark` | `system`),
  * safely persisting preferences and syncing across OS changes and browser tabs.
@@ -58,34 +78,10 @@ export const useTheme = (): [ThemePreference, (theme: ThemePreference) => void, 
     setThemePreferenceState("system");
   }, []);
 
-  const applyTheme = useCallback((theme: AppliedTheme) => {
-    if (typeof document === "undefined") {
+  useEffect(() => {
+    if (typeof window === "undefined") {
       return;
     }
-    const root = document.documentElement;
-    root.classList.remove("light", "dark");
-    root.classList.add(theme);
-    root.style.setProperty("color-scheme", theme);
-  }, []);
-
-  useEffect(() => {
-    const actualTheme: AppliedTheme =
-      themePreference === "system" ? getSystemTheme() : themePreference;
-
-    applyTheme(actualTheme);
-
-    const mediaQuery =
-      typeof window !== "undefined" && typeof window.matchMedia === "function"
-        ? window.matchMedia("(prefers-color-scheme: dark)")
-        : null;
-
-    const handleSystemChange = (event: MediaQueryListEvent) => {
-      if (themePreference === "system") {
-        applyTheme(event.matches ? "dark" : "light");
-      }
-    };
-
-    mediaQuery?.addEventListener("change", handleSystemChange);
 
     const handleStorageChange = (event: StorageEvent) => {
       if (event.key === null || (event.key === THEME_STORAGE_KEY && event.newValue === null)) {
@@ -97,17 +93,40 @@ export const useTheme = (): [ThemePreference, (theme: ThemePreference) => void, 
       }
     };
 
-    if (typeof window !== "undefined") {
-      window.addEventListener("storage", handleStorageChange);
+    window.addEventListener("storage", handleStorageChange);
+    return () => {
+      window.removeEventListener("storage", handleStorageChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    const actualTheme: AppliedTheme =
+      themePreference === "system" ? getSystemTheme() : themePreference;
+
+    applyTheme(actualTheme);
+
+    if (themePreference !== "system") {
+      return;
     }
 
-    return () => {
-      mediaQuery?.removeEventListener("change", handleSystemChange);
-      if (typeof window !== "undefined") {
-        window.removeEventListener("storage", handleStorageChange);
-      }
+    const mediaQuery =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-color-scheme: dark)")
+        : null;
+
+    if (!mediaQuery) {
+      return;
+    }
+
+    const handleSystemChange = (event: MediaQueryListEvent) => {
+      applyTheme(event.matches ? "dark" : "light");
     };
-  }, [themePreference, applyTheme]);
+
+    mediaQuery.addEventListener("change", handleSystemChange);
+    return () => {
+      mediaQuery.removeEventListener("change", handleSystemChange);
+    };
+  }, [themePreference]);
 
   return [themePreference, setThemePreference, resetThemePreference];
 };

@@ -96,12 +96,14 @@ describe("TaskTreeList", () => {
 
     await user.type(input, "{Escape}");
     expect(screen.queryByLabelText("New subtask text")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: 'Add subtask to "Plan trip"' })).toHaveFocus();
 
     await user.click(screen.getByRole("button", { name: 'Add subtask to "Plan trip"' }));
     await user.type(screen.getByLabelText("New subtask text"), "Book flights{Enter}");
 
     expect(onAddSubtask).toHaveBeenCalledWith("r1", "Book flights");
     expect(screen.queryByLabelText("New subtask text")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: 'Add subtask to "Plan trip"' })).toHaveFocus();
   });
 
   it("supports indent/outdent buttons and Ctrl+]/Ctrl+[ shortcuts while guarding parents with subtasks", async () => {
@@ -232,12 +234,97 @@ describe("TaskTreeList", () => {
     const handle = screen.getByRole("button", { name: 'Reorder task "Alpha"' });
     handle.focus();
     await user.keyboard(" ");
+    const liveStatus = document.querySelector('[role="status"][aria-live="assertive"]');
+    expect(liveStatus).toHaveTextContent('Task "Alpha" is at position 1 of 2.');
+    expect(liveStatus).not.toHaveTextContent("r1");
     await user.keyboard("{ArrowDown}");
+    expect(liveStatus).toHaveTextContent('Task "Alpha" was moved over "Beta" (position 2 of 2).');
     await user.keyboard(" ");
+    expect(liveStatus).toHaveTextContent('Task "Alpha" was dropped at position 2 of 2.');
 
     expect(onReorderTasks).toHaveBeenCalledWith(null, ["r2", "r1"]);
 
     // Verify subtask list semantic landmark
     expect(within(document.body).queryByRole("list")).toBeInTheDocument();
+  });
+
+  it("provides single-pointer Move up / Move down controls in TaskDetailsEditor only during manual sort and restores focus on editor close", async () => {
+    const user = userEvent.setup();
+    const onReorderTasks =
+      vi.fn<(parentId: string | null, orderedTaskIds: readonly string[]) => void>();
+    const onToggleExpand = vi.fn<(taskId: string) => void>();
+    const items: readonly TaskTreeItem[] = [
+      {
+        task: makeTask({ id: "r1", title: "First task", position: 0 }),
+        subtasks: [],
+        totalSubtaskCount: 0,
+      },
+      {
+        task: makeTask({ id: "r2", title: "Second task", position: 1 }),
+        subtasks: [],
+        totalSubtaskCount: 0,
+      },
+    ];
+
+    const { rerender } = render(
+      <TaskTreeList
+        items={items}
+        lists={[LIST]}
+        expandedTaskId="r1"
+        isManualSort={true}
+        onToggleExpand={onToggleExpand}
+        onToggleComplete={vi.fn<(taskId: string) => void>()}
+        onToggleStarred={vi.fn<(taskId: string) => void>()}
+        onUpdateTask={vi.fn<(taskId: string, patch: TaskUpdatePatch) => void>()}
+        onMoveTaskToList={vi.fn<(taskId: string, targetListId: string) => void>()}
+        onDeleteTask={vi.fn<(taskId: string) => void>()}
+        onAddSubtask={vi.fn<(parentId: string, title: string) => void>()}
+        onIndentTask={vi.fn<(taskId: string, targetParentId: string) => void>()}
+        onOutdentTask={vi.fn<(taskId: string) => void>()}
+        onReorderTasks={onReorderTasks}
+      />,
+    );
+
+    const editButton = screen.getByRole("button", { name: 'Edit task "First task"' });
+    expect(editButton).toHaveAttribute("aria-controls", "task-editor-r1");
+    expect(screen.getByRole("button", { name: "Today" })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByRole("button", { name: "Tomorrow" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
+    const moveUp = screen.getByRole("button", { name: "Move up" });
+    const moveDown = screen.getByRole("button", { name: "Move down" });
+    expect(moveUp).toBeDisabled();
+    expect(moveDown).not.toBeDisabled();
+
+    await user.click(moveDown);
+    expect(onReorderTasks).toHaveBeenCalledWith(null, ["r2", "r1"]);
+
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    expect(onToggleExpand).toHaveBeenCalledWith("r1");
+    expect(editButton).toHaveFocus();
+
+    // Non-manual sort hides Move up / Move down controls.
+    rerender(
+      <TaskTreeList
+        items={items}
+        lists={[LIST]}
+        expandedTaskId="r1"
+        isManualSort={false}
+        onToggleExpand={onToggleExpand}
+        onToggleComplete={vi.fn<(taskId: string) => void>()}
+        onToggleStarred={vi.fn<(taskId: string) => void>()}
+        onUpdateTask={vi.fn<(taskId: string, patch: TaskUpdatePatch) => void>()}
+        onMoveTaskToList={vi.fn<(taskId: string, targetListId: string) => void>()}
+        onDeleteTask={vi.fn<(taskId: string) => void>()}
+        onAddSubtask={vi.fn<(parentId: string, title: string) => void>()}
+        onIndentTask={vi.fn<(taskId: string, targetParentId: string) => void>()}
+        onOutdentTask={vi.fn<(taskId: string) => void>()}
+        onReorderTasks={onReorderTasks}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Move up" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Move down" })).not.toBeInTheDocument();
   });
 });

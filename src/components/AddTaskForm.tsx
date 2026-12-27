@@ -8,7 +8,7 @@ interface AddTaskFormProps {
 
 export default function AddTaskForm({
   onAddTask,
-  placeholder = "Add a task...",
+  placeholder = "Add a task…",
 }: AddTaskFormProps): ReactElement {
   const [title, setTitle] = useState("");
 
@@ -23,11 +23,12 @@ export default function AddTaskForm({
   };
 
   return (
-    <form onSubmit={handleSubmit} className="add-task-form" aria-label="Add new task form">
+    <form onSubmit={handleSubmit} className="add-task-form" aria-label="Add new task">
       <input
         id="new-task-input"
         name="newTaskTitle"
         type="text"
+        autoComplete="off"
         placeholder={placeholder}
         value={title}
         maxLength={MAX_TASK_TITLE_LENGTH}
