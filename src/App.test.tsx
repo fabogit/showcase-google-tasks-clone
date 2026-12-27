@@ -2216,5 +2216,116 @@ describe("App Google Tasks core workflows", () => {
         });
       }
     });
+
+    it("clears pendingFocusRef if target remains inert across multi-step desktop and overlay resizes", async () => {
+      const listeners = new Map<string, Set<(event: MediaQueryListEvent) => void>>();
+      let matchesMobile = false;
+      let matchesOverlay = false;
+      const getMatches = (query: string) => {
+        if (query === MOBILE_DRAWER_MEDIA_QUERY) return matchesMobile;
+        if (query === ASSISTANT_OVERLAY_MEDIA_QUERY) return matchesOverlay;
+        return false;
+      };
+      const originalMatchMedia = window.matchMedia;
+      Object.defineProperty(window, "matchMedia", {
+        writable: true,
+        configurable: true,
+        value: vi.fn<(query: string) => MediaQueryList>((query: string) => ({
+          get matches() {
+            return getMatches(query);
+          },
+          media: query,
+          onchange: null,
+          addListener: vi.fn<() => void>(),
+          removeListener: vi.fn<() => void>(),
+          addEventListener: vi.fn<
+            (_type: string, listener: EventListenerOrEventListenerObject | null) => void
+          >((_type, listener) => {
+            if (typeof listener === "function") {
+              const bucket = listeners.get(query) ?? new Set();
+              bucket.add(listener as (event: MediaQueryListEvent) => void);
+              listeners.set(query, bucket);
+            }
+          }),
+          removeEventListener: vi.fn<
+            (_type: string, listener: EventListenerOrEventListenerObject | null) => void
+          >((_type, listener) => {
+            if (typeof listener === "function") {
+              listeners.get(query)?.delete(listener as (event: MediaQueryListEvent) => void);
+            }
+          }),
+          dispatchEvent: vi.fn<MediaQueryList["dispatchEvent"]>(() => false),
+        })),
+      });
+
+      const originalFocusDescriptor = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        "focus",
+      );
+      const originalFocus =
+        typeof originalFocusDescriptor?.value === "function"
+          ? (originalFocusDescriptor.value as (this: HTMLElement, options?: FocusOptions) => void)
+          : undefined;
+      const inertFocusCalls: string[] = [];
+      const focusSpy = vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (
+        this: HTMLElement,
+        options?: FocusOptions,
+      ) {
+        if (this.closest("[inert]") !== null) {
+          inertFocusCalls.push(
+            `${this.tagName}#${this.id || "(no-id)"}[${this.getAttribute("aria-label") ?? ""}]`,
+          );
+        }
+        originalFocus?.call(this, options);
+      });
+
+      const notifyMediaQueries = () => {
+        for (const [query, bucket] of listeners) {
+          const event = { matches: getMatches(query), media: query } as MediaQueryListEvent;
+          for (const listener of bucket) listener(event);
+        }
+      };
+
+      try {
+        const user = userEvent.setup();
+        render(<App repository={new LocalStorageTaskRepository()} />);
+        await screen.findByText("No tasks yet. Add one!");
+
+        const assistantButton = screen.getByRole("button", { name: "Toggle AI Assistant" });
+        const settingsButton = screen.getByRole("button", { name: "Open settings" });
+
+        // Open AssistantDrawer on desktop (> 1100px), then open Settings from Header.
+        await user.click(assistantButton);
+        await screen.findByRole("button", { name: "Configure API key" });
+        await user.click(settingsButton);
+        await screen.findByRole("dialog", { name: "Settings" });
+
+        // Resize to overlay (<= 1100px) while Settings is open so header remains inert.
+        act(() => {
+          matchesOverlay = true;
+          notifyMediaQueries();
+        });
+
+        // Close Settings; settingsButton is inside the inert header so focus must not move there.
+        await user.click(screen.getByRole("button", { name: "Close settings" }));
+        expect(settingsButton).not.toHaveFocus();
+
+        // Resize back to desktop (> 1100px) with AssistantDrawer still open:
+        // stale pendingFocusRef must have been cleared and must NOT steal focus to settingsButton.
+        act(() => {
+          matchesOverlay = false;
+          notifyMediaQueries();
+        });
+        expect(settingsButton).not.toHaveFocus();
+        expect(inertFocusCalls).toEqual([]);
+      } finally {
+        focusSpy.mockRestore();
+        Object.defineProperty(window, "matchMedia", {
+          writable: true,
+          configurable: true,
+          value: originalMatchMedia,
+        });
+      }
+    });
   });
 });

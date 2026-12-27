@@ -237,13 +237,12 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
     if (!targetRef) {
       return;
     }
+    pendingFocusRef.current = null;
     const target = targetRef.current;
     if (!target || !target.isConnected) {
-      pendingFocusRef.current = null;
       return;
     }
     if (target.closest("[inert]") === null) {
-      pendingFocusRef.current = null;
       target.focus();
     }
   }, [isSettingsOpen, isMobileSidebarModal, isAssistantModal, isMobile, isAssistantOpen]);
