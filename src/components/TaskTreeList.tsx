@@ -36,7 +36,7 @@ interface TaskTreeListProps {
   readonly onToggleExpand: (taskId: string) => void;
   readonly onToggleComplete: (taskId: string) => void;
   readonly onToggleStarred: (taskId: string) => void;
-  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch) => void;
+  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch, now?: number) => void;
   readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
   readonly onDeleteTask: (taskId: string) => void;
   readonly onAddSubtask: (parentId: string, title: string) => void;
@@ -111,7 +111,7 @@ interface SortableSubtaskItemProps {
   readonly onToggleExpand: (taskId: string) => void;
   readonly onToggleComplete: (taskId: string) => void;
   readonly onToggleStarred: (taskId: string) => void;
-  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch) => void;
+  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch, now?: number) => void;
   readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
   readonly onDeleteTask: (taskId: string) => void;
   readonly onOutdentTask: (taskId: string) => void;
@@ -187,7 +187,7 @@ interface SortableSubtaskListProps {
   readonly onToggleExpand: (taskId: string) => void;
   readonly onToggleComplete: (taskId: string) => void;
   readonly onToggleStarred: (taskId: string) => void;
-  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch) => void;
+  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch, now?: number) => void;
   readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
   readonly onDeleteTask: (taskId: string) => void;
   readonly onOutdentTask: (taskId: string) => void;
@@ -279,7 +279,7 @@ interface SortableRootGroupProps {
   readonly onToggleExpand: (taskId: string) => void;
   readonly onToggleComplete: (taskId: string) => void;
   readonly onToggleStarred: (taskId: string) => void;
-  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch) => void;
+  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch, now?: number) => void;
   readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
   readonly onDeleteTask: (taskId: string) => void;
   readonly onAddSubtask: (parentId: string, title: string) => void;

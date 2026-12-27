@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
-import App from "./App";
+import App, { SettingsLoadingFallback } from "./App";
 import { createKeyStore } from "./ai/keyStore";
 import type { AgentTransport, AgentTransportRequest, AgentTransportResponse } from "./ai/transport";
 import { exportWorkspaceBackup } from "./domain/portability";
@@ -1806,6 +1806,150 @@ describe("App Google Tasks core workflows", () => {
         "Selected changes produced no effective workspace updates.",
       );
       expect(document.querySelector(".undo-snackbar")).not.toBeInTheDocument();
+    });
+
+    it("shares a single timestamp between flushing an editor draft and applying an AI batch", async () => {
+      const user = userEvent.setup();
+      const keyStore = createKeyStore({
+        sessionStorage: createIsolatedStorage(),
+        localStorage: createIsolatedStorage(),
+      });
+      keyStore.saveKey("AIzaSharedNowKey12345", { mode: "session" });
+
+      const listId = "l-now-1";
+      const taskId = "t-now-1";
+      localStorage.setItem(
+        WORKSPACE_V2_STORAGE_KEY,
+        JSON.stringify({
+          schemaVersion: WORKSPACE_SCHEMA_VERSION,
+          updatedAt: 500,
+          lists: [
+            { id: listId, title: "My Tasks", sortMode: "manual", createdAt: 100, updatedAt: 100 },
+          ],
+          tasks: [
+            {
+              id: taskId,
+              listId,
+              parentId: null,
+              title: "Original",
+              notes: "",
+              dueDate: null,
+              isCompleted: false,
+              isStarred: false,
+              position: 0,
+              createdAt: 100,
+              updatedAt: 100,
+              completedAt: null,
+            },
+          ],
+        }),
+      );
+
+      let callCount = 0;
+      const transport: AgentTransport = {
+        async createTurn(): Promise<AgentTransportResponse> {
+          callCount += 1;
+          if (callCount === 1) {
+            return {
+              steps: [
+                {
+                  type: "function_call",
+                  id: "fc-now-1",
+                  name: "propose_workspace_changes",
+                  arguments: {
+                    summary: "Add sibling task",
+                    operations: [{ type: "add_task", listId, title: "Sibling task" }],
+                  },
+                },
+              ],
+              outputText: "",
+              functionCalls: [
+                {
+                  id: "fc-now-1",
+                  name: "propose_workspace_changes",
+                  arguments: {
+                    summary: "Add sibling task",
+                    operations: [{ type: "add_task", listId, title: "Sibling task" }],
+                  },
+                },
+              ],
+            };
+          }
+          return {
+            steps: [{ type: "model_text", text: "Review addition." }],
+            outputText: "Review addition.",
+            functionCalls: [],
+          };
+        },
+      };
+
+      render(
+        <App
+          repository={new LocalStorageTaskRepository()}
+          aiKeyStore={keyStore}
+          aiTransport={transport}
+        />,
+      );
+      expect(await screen.findByText("Original")).toBeInTheDocument();
+
+      fireEvent.keyDown(document, { key: "j", ctrlKey: true });
+      const drawer = await screen.findByRole("dialog", { name: "AI Assistant" });
+      await user.type(await within(drawer).findByLabelText("Ask AI Assistant"), "Add sibling");
+      await user.click(within(drawer).getByRole("button", { name: "Send message" }));
+      const card = await within(drawer).findByRole("region", {
+        name: "Proposed changes: Add sibling task",
+      });
+
+      await user.click(screen.getByRole("button", { name: 'Edit task "Original"' }));
+      fireEvent.change(screen.getByLabelText('Edit title for "Original"'), {
+        target: { value: "Flushed draft" },
+      });
+
+      let tick = 1_800_000_000_000;
+      const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => {
+        tick += 1_000;
+        return tick;
+      });
+      try {
+        fireEvent.click(within(card).getByRole("button", { name: "Apply" }));
+      } finally {
+        dateNowSpy.mockRestore();
+      }
+
+      await waitFor(() => {
+        const saved = JSON.parse(localStorage.getItem(WORKSPACE_V2_STORAGE_KEY) ?? "{}");
+        const flushedTask = saved.tasks?.find((t: { id: string }) => t.id === taskId);
+        const addedTask = saved.tasks?.find((t: { title: string }) => t.title === "Sibling task");
+        expect(flushedTask?.title).toBe("Flushed draft");
+        // Both actions share the single captured `now`; the reducer bumps the subsequent batch
+        // step monotonically by +1 instead of advancing by +1000ms from a second Date.now() call.
+        expect(addedTask?.createdAt).toBe(flushedTask?.updatedAt + 1);
+      });
+    });
+
+    it("focuses SettingsLoadingFallback on mount and restores focus on Escape and Close", async () => {
+      const user = userEvent.setup();
+      const trigger = document.createElement("button");
+      document.body.appendChild(trigger);
+      const returnFocusRef = { current: trigger };
+      const onClose = vi.fn<() => void>();
+
+      const { unmount } = render(
+        <SettingsLoadingFallback onClose={onClose} returnFocusRef={returnFocusRef} />,
+      );
+      const dialog = screen.getByRole("dialog", { name: "Loading settings…" });
+      expect(dialog).toHaveFocus();
+
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(trigger).toHaveFocus();
+
+      await user.click(screen.getByRole("button", { name: "Close settings" }));
+      expect(onClose).toHaveBeenCalledTimes(2);
+      expect(trigger).toHaveFocus();
+
+      unmount();
+      trigger.remove();
     });
   });
 });

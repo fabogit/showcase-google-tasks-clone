@@ -130,12 +130,14 @@ export function useKeyStore({
         ) {
           // Construct a fresh KeyStore initialized from storage rather than calling setMode(),
           // so another tab's persisted local key is never wiped or rewritten during sync.
+          const previousKey = defaultKeyStore.getKey();
           const nextStore = createKeyStore({
             initialMode: nextSettings.storageMode,
             initialTtl: nextSettings.localTtl,
           });
           const nextState = nextStore.getState();
-          if (prevHasKeyRef.current && !nextState.hasKey) {
+          const nextKey = nextStore.getKey();
+          if (prevHasKeyRef.current && (!nextState.hasKey || previousKey !== nextKey)) {
             onSessionInvalidated();
           }
           prevHasKeyRef.current = nextState.hasKey;

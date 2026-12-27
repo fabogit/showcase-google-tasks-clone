@@ -255,4 +255,26 @@ describe("useAiSettings", () => {
     expect(result.current[0]).toBe(atMax);
     expect(setItemSpy).not.toHaveBeenCalled();
   });
+
+  it("preserves state identity on identical cross-tab storage payloads", () => {
+    const { result } = renderHook(() => useAiSettings());
+    const initial = result.current[0];
+
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: AI_SETTINGS_STORAGE_KEY,
+          newValue: JSON.stringify(initial),
+        }),
+      );
+    });
+
+    expect(result.current[0]).toBe(initial);
+
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: null, newValue: null }));
+    });
+
+    expect(result.current[0]).toBe(initial);
+  });
 });

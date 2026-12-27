@@ -147,4 +147,66 @@ describe("useKeyStore", () => {
     });
     expect(result.current.keyStore.getKey()).toBe("AIzaTabLocalMemoryKey1");
   });
+
+  it("increments keyVersion on cross-tab key overwrite inside getKey() and invalidates session on TTL change with rotated local key", () => {
+    const futureExpiry = Date.now() + 7 * 24 * 60 * 60 * 1000;
+    const initialLocalKey = JSON.stringify({
+      v: 1,
+      apiKey: "AIzaLocalKeyOriginal123",
+      savedAt: Date.now(),
+      expiresAt: futureExpiry,
+      ttl: "7d",
+    });
+    const rotatedLocalKey = JSON.stringify({
+      v: 1,
+      apiKey: "AIzaLocalKeyRotated9876",
+      savedAt: Date.now(),
+      expiresAt: futureExpiry,
+      ttl: "30d",
+    });
+    localStorage.setItem(AI_API_KEY_LOCAL_STORAGE_KEY, initialLocalKey);
+
+    const onSessionInvalidated = vi.fn<() => void>();
+    const { result } = renderHook(() =>
+      useKeyStore({
+        initialSettings: { ...DEFAULT_AI_SETTINGS, storageMode: "local", localTtl: "7d" },
+        onSessionInvalidated,
+      }),
+    );
+
+    const initialVersion = result.current.keyStore.getKeyVersion();
+    expect(result.current.keyStore.getKey()).toBe("AIzaLocalKeyOriginal123");
+
+    // Cross-tab overwrite in localStorage while TTL stays unchanged bumps keyVersion inside getKey().
+    localStorage.setItem(AI_API_KEY_LOCAL_STORAGE_KEY, rotatedLocalKey);
+    expect(result.current.keyStore.getKey()).toBe("AIzaLocalKeyRotated9876");
+    expect(result.current.keyStore.getKeyVersion()).toBe(initialVersion + 1);
+
+    // Cross-tab TTL change accompanied by a different persisted key invalidates the session.
+    const nextLocalKey = JSON.stringify({
+      v: 1,
+      apiKey: "AIzaLocalKeySecondRot99",
+      savedAt: Date.now(),
+      expiresAt: futureExpiry,
+      ttl: "30d",
+    });
+    const nextSettings = JSON.stringify({
+      ...DEFAULT_AI_SETTINGS,
+      storageMode: "local",
+      localTtl: "30d",
+    });
+    act(() => {
+      localStorage.setItem(AI_API_KEY_LOCAL_STORAGE_KEY, nextLocalKey);
+      localStorage.setItem(AI_SETTINGS_STORAGE_KEY, nextSettings);
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: AI_SETTINGS_STORAGE_KEY,
+          newValue: nextSettings,
+        }),
+      );
+    });
+
+    expect(onSessionInvalidated).toHaveBeenCalledTimes(1);
+    expect(result.current.keyStore.getKey()).toBe("AIzaLocalKeySecondRot99");
+  });
 });

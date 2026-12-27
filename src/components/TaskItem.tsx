@@ -41,7 +41,7 @@ export interface TaskUpdatePatch {
 }
 
 export interface DraftFlusherHandle {
-  readonly flush: () => void;
+  readonly flush: (now?: number) => void;
   readonly peekPatch: () => { readonly taskId: string; readonly patch: TaskUpdatePatch } | null;
 }
 
@@ -65,7 +65,7 @@ interface TaskItemProps {
   readonly onToggleExpand: (taskId: string) => void;
   readonly onToggleComplete: (taskId: string) => void;
   readonly onToggleStarred: (taskId: string) => void;
-  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch) => void;
+  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch, now?: number) => void;
   readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
   readonly onDeleteTask: (taskId: string) => void;
   readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
@@ -74,7 +74,7 @@ interface TaskItemProps {
 interface TaskDetailsEditorProps {
   readonly task: TaskEntity;
   readonly lists: readonly TaskListEntity[];
-  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch) => void;
+  readonly onUpdateTask: (taskId: string, patch: TaskUpdatePatch, now?: number) => void;
   readonly onMoveTaskToList: (taskId: string, targetListId: string) => void;
   readonly onClose: () => void;
   readonly onRegisterDraftFlusher?: RegisterDraftFlusher;
@@ -179,13 +179,17 @@ function TaskDetailsEditor({
   // Writes the changed fields. `advanceBaseline` moves the baseline to what was just
   // saved, so the same edit is not written twice (skipped on unmount: the state is
   // discarded anyway). Reads only the ref and a stable setter, hence safe in `[]` effects.
-  const flushDraft = useCallback((advanceBaseline: boolean): void => {
+  const flushDraft = useCallback((advanceBaseline: boolean, now?: number): void => {
     const latest = latestRef.current;
     const patch = buildDraftPatch(latest.baseline, latest.titleDraft, latest.notesDraft);
     if (!patch) {
       return;
     }
-    latest.onUpdateTask(latest.task.id, patch);
+    if (now === undefined) {
+      latest.onUpdateTask(latest.task.id, patch);
+    } else {
+      latest.onUpdateTask(latest.task.id, patch, now);
+    }
     if (advanceBaseline) {
       const nextBaseline = {
         title: patch.title ?? latest.baseline.title,
@@ -216,7 +220,7 @@ function TaskDetailsEditor({
       return;
     }
     const handle: DraftFlusherHandle = {
-      flush: () => flushDraft(true),
+      flush: (now?: number) => flushDraft(true, now),
       peekPatch: () => {
         const latest = latestRef.current;
         const patch = buildDraftPatch(latest.baseline, latest.titleDraft, latest.notesDraft);

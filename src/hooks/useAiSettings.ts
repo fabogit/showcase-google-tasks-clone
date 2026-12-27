@@ -159,6 +159,15 @@ function mergeAiSettingsPatch(current: AiSettings, patch: AiSettingsPatch): AiSe
   };
 }
 
+function areAiSettingsEqual(a: AiSettings, b: AiSettings): boolean {
+  return (
+    a.model === b.model &&
+    a.storageMode === b.storageMode &&
+    a.localTtl === b.localTtl &&
+    a.maxHistoryTurns === b.maxHistoryTurns
+  );
+}
+
 /**
  * Manages non-secret AI assistant preferences persisted under `AI_SETTINGS_STORAGE_KEY`
  * with cross-tab `storage` event synchronization and resilient fallback handling.
@@ -193,15 +202,14 @@ export function useAiSettings(): [AiSettings, (patch: AiSettingsPatch) => void, 
     }
 
     const handleStorageChange = (event: StorageEvent) => {
-      if (event.key === null) {
-        latestSettingsRef.current = DEFAULT_AI_SETTINGS;
-        setAiSettingsState(DEFAULT_AI_SETTINGS);
+      if (event.key !== null && event.key !== AI_SETTINGS_STORAGE_KEY) {
         return;
       }
-      if (event.key !== AI_SETTINGS_STORAGE_KEY) {
+      const next =
+        event.key === null ? DEFAULT_AI_SETTINGS : parseAiSettingsPayload(event.newValue);
+      if (areAiSettingsEqual(next, latestSettingsRef.current)) {
         return;
       }
-      const next = parseAiSettingsPayload(event.newValue);
       latestSettingsRef.current = next;
       setAiSettingsState(next);
     };

@@ -167,6 +167,21 @@ async function executeAgentTurnSafely(request: RunAgentTurnRequest): Promise<Tur
   }
 }
 
+function clearPendingStreamRefs(
+  streamRafRef: RefObject<number | null>,
+  streamTextRef: RefObject<string>,
+  pendingStreamDeltaRef: RefObject<string>,
+): void {
+  if (streamRafRef.current !== null) {
+    if (typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(streamRafRef.current);
+    }
+    streamRafRef.current = null;
+  }
+  streamTextRef.current = "";
+  pendingStreamDeltaRef.current = "";
+}
+
 /**
  * Lazy-loaded AI Assistant drawer providing transparent BYOK onboarding,
  * streaming Two-Phase Gemini conversations, live tool activity indicators,
@@ -228,9 +243,7 @@ export function AssistantDrawer({
   };
 
   const resetStreamBuffer = () => {
-    cancelStreamFlush();
-    streamTextRef.current = "";
-    pendingStreamDeltaRef.current = "";
+    clearPendingStreamRefs(streamRafRef, streamTextRef, pendingStreamDeltaRef);
     setStreamingText("");
   };
 
@@ -269,14 +282,7 @@ export function AssistantDrawer({
       requestIdRef.current += 1;
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
-      if (streamRafRef.current !== null) {
-        if (typeof cancelAnimationFrame === "function") {
-          cancelAnimationFrame(streamRafRef.current);
-        }
-        streamRafRef.current = null;
-      }
-      streamTextRef.current = "";
-      pendingStreamDeltaRef.current = "";
+      clearPendingStreamRefs(streamRafRef, streamTextRef, pendingStreamDeltaRef);
     };
   }, []);
 
@@ -292,14 +298,7 @@ export function AssistantDrawer({
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
       if (epochChanged || storeChanged || keyLost) {
-        if (streamRafRef.current !== null) {
-          if (typeof cancelAnimationFrame === "function") {
-            cancelAnimationFrame(streamRafRef.current);
-          }
-          streamRafRef.current = null;
-        }
-        streamTextRef.current = "";
-        pendingStreamDeltaRef.current = "";
+        clearPendingStreamRefs(streamRafRef, streamTextRef, pendingStreamDeltaRef);
         setIsRunning(false);
         setStreamingText("");
         setToolActivity(null);
@@ -433,7 +432,6 @@ export function AssistantDrawer({
     }
 
     abortControllerRef.current = null;
-    flushPendingStreamDelta();
     resetStreamBuffer();
     setIsRunning(false);
     setToolActivity(null);

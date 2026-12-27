@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
   type ReactElement,
+  type RefObject,
 } from "react";
 import type { ChangePlan } from "./ai/changePlan";
 import type { KeyStore } from "./ai/keyStore";
@@ -17,7 +18,7 @@ import AddTaskForm from "./components/AddTaskForm";
 import type { ApplyChangePlanResult, AssistantChatMessage } from "./components/AssistantDrawer";
 import { CompletedSection } from "./components/CompletedSection";
 import { Header } from "./components/Header";
-import { SortIcon } from "./components/Icons";
+import { CloseIcon, SortIcon } from "./components/Icons";
 import { Sidebar, type SidebarActiveView } from "./components/Sidebar";
 import { StorageBanner } from "./components/StorageBanner";
 import type { DraftFlusherHandle, TaskUpdatePatch } from "./components/TaskItem";
@@ -53,6 +54,80 @@ interface AppProps {
   readonly repository?: TaskRepository;
   readonly aiTransport?: AgentTransport;
   readonly aiKeyStore?: KeyStore;
+}
+
+export interface SettingsLoadingFallbackProps {
+  readonly onClose: () => void;
+  readonly returnFocusRef: RefObject<HTMLElement | null>;
+}
+
+/**
+ * Accessible Suspense fallback shown while the lazy `SettingsModal` chunk loads.
+ * Focuses the dialog immediately and handles Escape / Close without leaving focus behind the backdrop.
+ */
+export function SettingsLoadingFallback({
+  onClose,
+  returnFocusRef,
+}: SettingsLoadingFallbackProps): ReactElement {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  const handleClose = useCallback(() => {
+    onClose();
+    returnFocusRef.current?.focus();
+  }, [onClose, returnFocusRef]);
+
+  useEffect(() => {
+    dialogRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        handleClose();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [handleClose]);
+
+  return (
+    <div
+      className="settings-modal-backdrop"
+      role="presentation"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          handleClose();
+        }
+      }}
+    >
+      <dialog
+        ref={dialogRef}
+        open
+        className="settings-modal-dialog"
+        aria-modal="true"
+        aria-labelledby="settings-loading-title"
+        tabIndex={-1}
+      >
+        <div className="settings-modal-header">
+          <h2 id="settings-loading-title">Loading settings…</h2>
+          <button
+            type="button"
+            className="icon-button icon-button-sm"
+            onClick={handleClose}
+            aria-label="Close settings"
+          >
+            <CloseIcon size={18} />
+          </button>
+        </div>
+        <div className="settings-modal-body">
+          <p className="settings-section-note">Loading settings…</p>
+        </div>
+      </dialog>
+    </div>
+  );
 }
 
 /**
@@ -162,8 +237,8 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
     };
   }, []);
 
-  const flushActiveEditorDraft = () => {
-    activeDraftFlusherRef.current?.flush();
+  const flushActiveEditorDraft = (now?: number) => {
+    activeDraftFlusherRef.current?.flush(now);
   };
 
   const { lists, tasks } = state.snapshot;
@@ -301,7 +376,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
     });
   };
 
-  const handleUpdateTask = (taskId: string, patch: TaskUpdatePatch) => {
+  const handleUpdateTask = (taskId: string, patch: TaskUpdatePatch, now?: number) => {
     // A task deleted in another tab wins over the open editor's draft: the draft is
     // reported (and kept copyable) instead of being dropped by the reducer in silence.
     if (rejectEditOfRemotelyDeletedTask(taskId, patch)) {
@@ -311,7 +386,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
       type: "UPDATE_TASK",
       taskId,
       patch,
-      now: Date.now(),
+      now: now ?? Date.now(),
     });
   };
 
@@ -430,10 +505,10 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
     setIsSettingsOpen(true);
   }, []);
 
-  const handleCloseSettings = () => {
+  const handleCloseSettings = useCallback(() => {
     setIsSettingsOpen(false);
     setSettingsInitialSection(null);
-  };
+  }, []);
 
   const handleToggleAssistant = useCallback(() => {
     setIsAssistantOpen((prev) => !prev);
@@ -484,7 +559,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
     if (dryRun.appliedCount === 0) {
       return { ok: false, reason: "Selected changes produced no effective workspace updates." };
     }
-    flushActiveEditorDraft();
+    flushActiveEditorDraft(now);
     setExpandedTaskId(null);
     dispatch({
       type: "APPLY_BATCH_ACTIONS",
@@ -778,16 +853,12 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
       {isSettingsOpen ? (
         <Suspense
           fallback={
-            <div className="settings-modal-backdrop" role="presentation">
-              <dialog
-                open
-                className="settings-modal-dialog"
-                aria-modal="true"
-                aria-label="Settings"
-              >
-                <p className="settings-section-note">Loading settings…</p>
-              </dialog>
-            </div>
+            <SettingsLoadingFallback
+              onClose={handleCloseSettings}
+              returnFocusRef={
+                settingsInitialSection === "ai" ? assistantButtonRef : settingsButtonRef
+              }
+            />
           }
         >
           <LazySettingsModal

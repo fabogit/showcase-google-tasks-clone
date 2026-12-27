@@ -1,12 +1,28 @@
 import type { Dispatch } from "react";
 import { createEmptyWorkspace } from "../domain/schema";
 import type { WorkspaceSnapshotV2 } from "../domain/types";
-import {
-  formatStorageSaveError,
-  type FailedSaveKey,
-  type WorkspaceSyncAction,
-} from "../domain/workspaceSyncReducer";
+import { type FailedSaveKey, type WorkspaceSyncAction } from "../domain/workspaceSyncReducer";
 import { StorageError, type PersistenceStatus, type TaskRepository } from "./TaskRepository";
+
+export function formatStorageSaveError(error: unknown): string {
+  if (error instanceof StorageError) {
+    switch (error.code) {
+      case "UNSUPPORTED_SCHEMA":
+        return "Saved data was written by a newer version of the app. It is left untouched and changes in this session will not be saved.";
+      case "MERGE_FAILED":
+        return "Could not merge changes made in another tab. Recent changes were not saved yet and will be retried on the next change.";
+      case "QUOTA_EXCEEDED":
+        return "Storage quota exceeded. Recent changes may not be saved locally.";
+      case "ACCESS_DENIED":
+        return "Local storage access is blocked. Changes exist only for this session.";
+      case "SERIALIZATION_ERROR":
+        return "Unable to serialize workspace changes for local storage.";
+      case "UNKNOWN":
+        return "Failed to save workspace changes to local storage.";
+    }
+  }
+  return "Failed to save workspace changes to local storage.";
+}
 
 export interface DeferredRemoteEvent {
   readonly remote: WorkspaceSnapshotV2;
