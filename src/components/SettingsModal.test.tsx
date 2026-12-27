@@ -1040,4 +1040,31 @@ describe("SettingsModal", () => {
     expect(consoleErrorSpy).not.toHaveBeenCalled();
     consoleErrorSpy.mockRestore();
   });
+
+  it("syncs Escape priority synchronously during commit for reset confirmation and import preview", async () => {
+    const onClose = vi.fn<() => void>();
+    const storage = createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" });
+    render(<ModalHarness storage={storage} onClose={onClose} />);
+
+    // Trigger reset confirm and dispatch Escape immediately in the same microtask cycle.
+    fireEvent.click(screen.getByRole("button", { name: "Reset all data" }));
+    expect(screen.getByRole("region", { name: "Confirm reset" })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.queryByRole("region", { name: "Confirm reset" })).not.toBeInTheDocument();
+
+    // Trigger import preview and dispatch Escape immediately after DOM commit.
+    const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
+    if (!fileInput) throw new Error("Missing file input");
+    const validFile = new File([exportWorkspaceBackup(defaultSnapshot, FIXED_NOW)], "backup.json", {
+      type: "application/json",
+    });
+    fireEvent.change(fileInput, { target: { files: [validFile] } });
+    expect(
+      await screen.findByRole("region", { name: "Import backup preview" }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.queryByRole("region", { name: "Import backup preview" })).not.toBeInTheDocument();
+  });
 });

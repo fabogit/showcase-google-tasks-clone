@@ -1049,4 +1049,47 @@ describe("AssistantDrawer", () => {
     expect(onStagedPlanChange).toHaveBeenCalledWith(null);
     expect(screen.getByLabelText("Ask AI Assistant")).toHaveFocus();
   });
+
+  it("ignores Escape immediately after isSettingsOpen flips to true", () => {
+    const onClose = vi.fn<() => void>();
+    const commonProps = {
+      workspaceSnapshot: baseSnapshot,
+      aiSettings: DEFAULT_AI_SETTINGS,
+      keyStore: createConfiguredKeyStore(),
+      keyStoreState: {
+        mode: "session" as const,
+        hasKey: true,
+        ttl: "7d" as const,
+        expiresAt: null,
+      },
+      onKeyStoreStateSync: vi.fn<() => void>(),
+      transport: new FakeTransport([]),
+      messages: [] as readonly AssistantChatMessage[],
+      onMessagesChange:
+        vi.fn<
+          (
+            value:
+              | readonly AssistantChatMessage[]
+              | ((prev: readonly AssistantChatMessage[]) => readonly AssistantChatMessage[]),
+          ) => void
+        >(),
+      history: [] as readonly AgentStep[],
+      onHistoryChange: vi.fn<(history: readonly AgentStep[]) => void>(),
+      stagedPlan: null,
+      onStagedPlanChange: vi.fn<(plan: ChangePlan | null) => void>(),
+      onApplyChangePlan: vi.fn<
+        (actions: readonly BatchableWorkspaceAction[], summary: string) => ApplyChangePlanResult
+      >(() => ({ ok: true, appliedCount: 1 })),
+      onOpenAiSettings: vi.fn<() => void>(),
+      onClose,
+    };
+
+    const { rerender } = render(<AssistantDrawer {...commonProps} isSettingsOpen={false} />);
+    rerender(<AssistantDrawer {...commonProps} isSettingsOpen={true} />);
+
+    const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    document.dispatchEvent(event);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(event.defaultPrevented).toBe(false);
+  });
 });
