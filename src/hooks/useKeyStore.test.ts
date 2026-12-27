@@ -148,7 +148,7 @@ describe("useKeyStore", () => {
     expect(result.current.keyStore.getKey()).toBe("AIzaTabLocalMemoryKey1");
   });
 
-  it("increments keyVersion on cross-tab key overwrite inside getKey() and invalidates session on TTL change with rotated local key", () => {
+  it("increments keyVersion on cross-tab key overwrite inside getKey()", () => {
     const futureExpiry = Date.now() + 7 * 24 * 60 * 60 * 1000;
     const initialLocalKey = JSON.stringify({
       v: 1,
@@ -162,7 +162,7 @@ describe("useKeyStore", () => {
       apiKey: "AIzaLocalKeyRotated9876",
       savedAt: Date.now(),
       expiresAt: futureExpiry,
-      ttl: "30d",
+      ttl: "7d",
     });
     localStorage.setItem(AI_API_KEY_LOCAL_STORAGE_KEY, initialLocalKey);
 
@@ -177,27 +177,55 @@ describe("useKeyStore", () => {
     const initialVersion = result.current.keyStore.getKeyVersion();
     expect(result.current.keyStore.getKey()).toBe("AIzaLocalKeyOriginal123");
 
-    // Cross-tab overwrite in localStorage while TTL stays unchanged bumps keyVersion inside getKey().
     localStorage.setItem(AI_API_KEY_LOCAL_STORAGE_KEY, rotatedLocalKey);
     expect(result.current.keyStore.getKey()).toBe("AIzaLocalKeyRotated9876");
     expect(result.current.keyStore.getKeyVersion()).toBe(initialVersion + 1);
+  });
 
-    // Cross-tab TTL change accompanied by a different persisted key invalidates the session.
-    const nextLocalKey = JSON.stringify({
-      v: 1,
-      apiKey: "AIzaLocalKeySecondRot99",
-      savedAt: Date.now(),
-      expiresAt: futureExpiry,
-      ttl: "30d",
-    });
+  it("invalidates session on cross-tab TTL change with rotated local key without pre-reading getKey()", () => {
+    const futureExpiry = Date.now() + 7 * 24 * 60 * 60 * 1000;
+    localStorage.setItem(
+      AI_API_KEY_LOCAL_STORAGE_KEY,
+      JSON.stringify({
+        v: 1,
+        apiKey: "KEY_OLD",
+        savedAt: Date.now(),
+        expiresAt: futureExpiry,
+        ttl: "7d",
+      }),
+    );
+
+    const onSessionInvalidated = vi.fn<() => void>();
+    const { result } = renderHook(() =>
+      useKeyStore({
+        initialSettings: { ...DEFAULT_AI_SETTINGS, storageMode: "local", localTtl: "7d" },
+        onSessionInvalidated,
+      }),
+    );
+
+    expect(result.current.keyStoreState.hasKey).toBe(true);
+    expect(result.current.keyStoreState.ttl).toBe("7d");
+
+    // Simulate another tab rotating the local key (keeping ttl: "7d" on the key record)
+    // while updating AI_SETTINGS_STORAGE_KEY to localTtl: "30d".
+    localStorage.setItem(
+      AI_API_KEY_LOCAL_STORAGE_KEY,
+      JSON.stringify({
+        v: 1,
+        apiKey: "KEY_NEW",
+        savedAt: Date.now(),
+        expiresAt: futureExpiry,
+        ttl: "7d",
+      }),
+    );
     const nextSettings = JSON.stringify({
       ...DEFAULT_AI_SETTINGS,
       storageMode: "local",
       localTtl: "30d",
     });
+    localStorage.setItem(AI_SETTINGS_STORAGE_KEY, nextSettings);
+
     act(() => {
-      localStorage.setItem(AI_API_KEY_LOCAL_STORAGE_KEY, nextLocalKey);
-      localStorage.setItem(AI_SETTINGS_STORAGE_KEY, nextSettings);
       window.dispatchEvent(
         new StorageEvent("storage", {
           key: AI_SETTINGS_STORAGE_KEY,
@@ -207,6 +235,66 @@ describe("useKeyStore", () => {
     });
 
     expect(onSessionInvalidated).toHaveBeenCalledTimes(1);
-    expect(result.current.keyStore.getKey()).toBe("AIzaLocalKeySecondRot99");
+    expect(result.current.keyStore.getKey()).toBe("KEY_NEW");
+  });
+
+  it("invalidates session on cross-tab local-to-session mode switch when both tiers rotate to KEY_NEW", () => {
+    const futureExpiry = Date.now() + 7 * 24 * 60 * 60 * 1000;
+    localStorage.setItem(
+      AI_API_KEY_LOCAL_STORAGE_KEY,
+      JSON.stringify({
+        v: 1,
+        apiKey: "KEY_OLD",
+        savedAt: Date.now(),
+        expiresAt: futureExpiry,
+        ttl: "7d",
+      }),
+    );
+
+    const onSessionInvalidated = vi.fn<() => void>();
+    const { result } = renderHook(() =>
+      useKeyStore({
+        initialSettings: { ...DEFAULT_AI_SETTINGS, storageMode: "local", localTtl: "7d" },
+        onSessionInvalidated,
+      }),
+    );
+
+    expect(result.current.keyStoreState.mode).toBe("local");
+    expect(result.current.keyStoreState.hasKey).toBe(true);
+
+    // Rotate both localStorage and sessionStorage to KEY_NEW before the settings event fires.
+    localStorage.setItem(
+      AI_API_KEY_LOCAL_STORAGE_KEY,
+      JSON.stringify({
+        v: 1,
+        apiKey: "KEY_NEW",
+        savedAt: Date.now(),
+        expiresAt: futureExpiry,
+        ttl: "7d",
+      }),
+    );
+    sessionStorage.setItem(
+      AI_API_KEY_SESSION_STORAGE_KEY,
+      JSON.stringify({ v: 1, apiKey: "KEY_NEW" }),
+    );
+    const nextSettings = JSON.stringify({
+      ...DEFAULT_AI_SETTINGS,
+      storageMode: "session",
+      localTtl: "7d",
+    });
+    localStorage.setItem(AI_SETTINGS_STORAGE_KEY, nextSettings);
+
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: AI_SETTINGS_STORAGE_KEY,
+          newValue: nextSettings,
+        }),
+      );
+    });
+
+    expect(onSessionInvalidated).toHaveBeenCalledTimes(1);
+    expect(result.current.keyStoreState.mode).toBe("session");
+    expect(result.current.keyStore.getKey()).toBe("KEY_NEW");
   });
 });

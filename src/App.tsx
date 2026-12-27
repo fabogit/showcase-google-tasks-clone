@@ -112,7 +112,7 @@ export function SettingsLoadingFallback({
         tabIndex={-1}
       >
         <div className="settings-modal-header">
-          <h2 id="settings-loading-title">Loading settings…</h2>
+          <h2 id="settings-loading-title">Settings</h2>
           <button
             type="button"
             className="icon-button icon-button-sm"

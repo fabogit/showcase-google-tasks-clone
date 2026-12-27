@@ -119,6 +119,8 @@ export function useKeyStore({
 
       if (aiKeyStore === undefined && event.key === AI_SETTINGS_STORAGE_KEY) {
         const currentState = defaultKeyStore.getState();
+        const didActiveStoreVersionChange =
+          defaultKeyStore.getKeyVersion() !== prevKeyVersionRef.current;
         // Protect an active tab-local RAM key from unrelated settings changes in another tab.
         if (currentState.mode === "memory" && currentState.hasKey) {
           return;
@@ -137,7 +139,10 @@ export function useKeyStore({
           });
           const nextState = nextStore.getState();
           const nextKey = nextStore.getKey();
-          if (prevHasKeyRef.current && (!nextState.hasKey || previousKey !== nextKey)) {
+          if (
+            prevHasKeyRef.current &&
+            (!nextState.hasKey || didActiveStoreVersionChange || previousKey !== nextKey)
+          ) {
             onSessionInvalidated();
           }
           prevHasKeyRef.current = nextState.hasKey;

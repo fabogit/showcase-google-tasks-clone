@@ -867,7 +867,7 @@ describe("App Google Tasks core workflows", () => {
       const settingsButton = screen.getByRole("button", { name: "Open settings" });
       await user.click(settingsButton);
 
-      await screen.findByRole("heading", { name: "Settings" });
+      await screen.findByRole("heading", { name: "Appearance" });
       const dialog = screen.getByRole("dialog", { name: "Settings" });
       const modalThemeSelect = within(dialog).getByLabelText<HTMLSelectElement>("Theme");
       await user.selectOptions(modalThemeSelect, "dark");
@@ -1027,7 +1027,7 @@ describe("App Google Tasks core workflows", () => {
       );
 
       await user.click(screen.getByRole("button", { name: "Open settings" }));
-      await screen.findByRole("heading", { name: "Settings" });
+      await screen.findByRole("heading", { name: "Appearance" });
       const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
       if (!fileInput) throw new Error("Missing file input");
       const file = new File([backupJson], "backup.json", { type: "application/json" });
@@ -1147,7 +1147,7 @@ describe("App Google Tasks core workflows", () => {
       );
 
       await user.click(screen.getByRole("button", { name: "Open settings" }));
-      await screen.findByRole("heading", { name: "Settings" });
+      await screen.findByRole("heading", { name: "Appearance" });
       const dialog = screen.getByRole("dialog", { name: "Settings" });
       await user.click(within(dialog).getByRole("button", { name: "Reset all data" }));
       await user.click(within(dialog).getByRole("button", { name: "Confirm reset" }));
@@ -1348,7 +1348,7 @@ describe("App Google Tasks core workflows", () => {
 
       // Configure API key opens SettingsModal focused directly on API key input.
       await user.click(within(drawer).getByRole("button", { name: "Configure API key" }));
-      await screen.findByRole("heading", { name: "Settings" });
+      await screen.findByRole("heading", { name: "Appearance" });
       const settingsDialog = screen.getByRole("dialog", { name: "Settings" });
       const apiKeyInput = within(settingsDialog).getByLabelText("Gemini API key");
       expect(apiKeyInput).toHaveFocus();
@@ -1408,7 +1408,7 @@ describe("App Google Tasks core workflows", () => {
       await screen.findByText("No tasks yet. Add one!");
 
       await user.click(screen.getByRole("button", { name: "Open settings" }));
-      await screen.findByRole("heading", { name: "Settings" });
+      await screen.findByRole("heading", { name: "Appearance" });
       const dialog = screen.getByRole("dialog", { name: "Settings" });
       await user.click(within(dialog).getByRole("button", { name: "Reset all data" }));
       await user.click(within(dialog).getByRole("button", { name: "Confirm reset" }));
@@ -1437,7 +1437,7 @@ describe("App Google Tasks core workflows", () => {
       // Open Settings from Header button, then close it -> focus returns to Open settings.
       const settingsButton = screen.getByRole("button", { name: "Open settings" });
       await user.click(settingsButton);
-      await screen.findByRole("heading", { name: "Settings" });
+      await screen.findByRole("heading", { name: "Appearance" });
       const dialog = screen.getByRole("dialog", { name: "Settings" });
       await user.click(within(dialog).getByRole("button", { name: "Close settings" }));
 
@@ -1503,7 +1503,7 @@ describe("App Google Tasks core workflows", () => {
 
       // Open Settings -> shows Local storage mode and Saved locally status without wiping key.
       await user.click(screen.getByRole("button", { name: "Open settings" }));
-      await screen.findByRole("heading", { name: "Settings" });
+      await screen.findByRole("heading", { name: "Appearance" });
       const dialog = screen.getByRole("dialog", { name: "Settings" });
       expect(within(dialog).getByLabelText<HTMLSelectElement>("Key storage mode").value).toBe(
         "local",
@@ -1546,7 +1546,7 @@ describe("App Google Tasks core workflows", () => {
       expect(capturedSignal?.aborted).toBe(false);
 
       await user.click(screen.getByRole("button", { name: "Open settings" }));
-      await screen.findByRole("heading", { name: "Settings" });
+      await screen.findByRole("heading", { name: "Appearance" });
       const dialog = screen.getByRole("dialog", { name: "Settings" });
       await user.click(within(dialog).getByRole("button", { name: "Reset all data" }));
       await user.click(within(dialog).getByRole("button", { name: "Confirm reset" }));
@@ -1579,7 +1579,7 @@ describe("App Google Tasks core workflows", () => {
 
       // Configure a tab-local memory key through Settings.
       await user.click(screen.getByRole("button", { name: "Open settings" }));
-      await screen.findByRole("heading", { name: "Settings" });
+      await screen.findByRole("heading", { name: "Appearance" });
       const dialog = screen.getByRole("dialog", { name: "Settings" });
       await user.selectOptions(within(dialog).getByLabelText("Key storage mode"), "memory");
       await user.type(within(dialog).getByLabelText("Gemini API key"), "AIzaMemoryOnlyKey12345");
@@ -1652,7 +1652,7 @@ describe("App Google Tasks core workflows", () => {
       expect(capturedSignal?.aborted).toBe(false);
 
       await user.click(screen.getByRole("button", { name: "Open settings" }));
-      await screen.findByRole("heading", { name: "Settings" });
+      await screen.findByRole("heading", { name: "Appearance" });
       const dialog = screen.getByRole("dialog", { name: "Settings" });
       await user.type(within(dialog).getByLabelText("Gemini API key"), "AIzaReplacementKey999");
       await user.click(within(dialog).getByRole("button", { name: "Save key" }));
@@ -1927,7 +1927,7 @@ describe("App Google Tasks core workflows", () => {
       });
     });
 
-    it("focuses SettingsLoadingFallback on mount and restores focus on Escape and Close", async () => {
+    it("focuses SettingsLoadingFallback on mount and restores focus on Escape, Close, and backdrop click", async () => {
       const user = userEvent.setup();
       const trigger = document.createElement("button");
       document.body.appendChild(trigger);
@@ -1937,7 +1937,7 @@ describe("App Google Tasks core workflows", () => {
       const { unmount } = render(
         <SettingsLoadingFallback onClose={onClose} returnFocusRef={returnFocusRef} />,
       );
-      const dialog = screen.getByRole("dialog", { name: "Loading settings…" });
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
       expect(dialog).toHaveFocus();
 
       fireEvent.keyDown(document, { key: "Escape" });
@@ -1946,6 +1946,12 @@ describe("App Google Tasks core workflows", () => {
 
       await user.click(screen.getByRole("button", { name: "Close settings" }));
       expect(onClose).toHaveBeenCalledTimes(2);
+      expect(trigger).toHaveFocus();
+
+      const backdrop = document.querySelector(".settings-modal-backdrop");
+      expect(backdrop).not.toBeNull();
+      await user.click(backdrop as Element);
+      expect(onClose).toHaveBeenCalledTimes(3);
       expect(trigger).toHaveFocus();
 
       unmount();
