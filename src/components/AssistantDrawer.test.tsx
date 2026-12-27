@@ -1,6 +1,6 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { ChangePlan } from "../ai/changePlan";
 import { createKeyStore, type KeyStore } from "../ai/keyStore";
@@ -1052,6 +1052,24 @@ describe("AssistantDrawer", () => {
 
   it("ignores Escape immediately after isSettingsOpen flips to true", () => {
     const onClose = vi.fn<() => void>();
+    let defaultPrevented: boolean | null = null;
+
+    function CommitEscapeProbe({ active }: { readonly active: boolean }) {
+      useLayoutEffect(() => {
+        if (!active) {
+          return;
+        }
+        const event = new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        });
+        document.dispatchEvent(event);
+        defaultPrevented = event.defaultPrevented;
+      }, [active]);
+      return null;
+    }
+
     const commonProps = {
       workspaceSnapshot: baseSnapshot,
       aiSettings: DEFAULT_AI_SETTINGS,
@@ -1084,12 +1102,22 @@ describe("AssistantDrawer", () => {
       onClose,
     };
 
-    const { rerender } = render(<AssistantDrawer {...commonProps} isSettingsOpen={false} />);
-    rerender(<AssistantDrawer {...commonProps} isSettingsOpen={true} />);
+    const { rerender } = render(
+      <>
+        <AssistantDrawer {...commonProps} isSettingsOpen={false} />
+        <CommitEscapeProbe active={false} />
+      </>,
+    );
+    // Sibling useLayoutEffect runs in the commit phase immediately after AssistantDrawer's
+    // useLayoutEffect and strictly before any passive useEffect flushes.
+    rerender(
+      <>
+        <AssistantDrawer {...commonProps} isSettingsOpen={true} />
+        <CommitEscapeProbe active={true} />
+      </>,
+    );
 
-    const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
-    document.dispatchEvent(event);
+    expect(defaultPrevented).toBe(false);
     expect(onClose).not.toHaveBeenCalled();
-    expect(event.defaultPrevented).toBe(false);
   });
 });

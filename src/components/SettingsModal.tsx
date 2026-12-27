@@ -171,9 +171,10 @@ export function SettingsModal({
         : null;
   const canPrune = !isReadOnly && !isHydrating && !isResetting;
   const showResetConfirm = isConfirmingReset && !isHydrating && !isReadOnly && usage.available;
+  const hasPendingImport = pendingImport !== null;
   const keyDownStateRef = useRef({
     showResetConfirm,
-    hasPendingImport: pendingImport !== null,
+    hasPendingImport,
     onClose,
     returnFocusRef,
     deferFocusReturn,
@@ -248,12 +249,12 @@ export function SettingsModal({
   useLayoutEffect(() => {
     keyDownStateRef.current = {
       showResetConfirm,
-      hasPendingImport: pendingImport !== null,
+      hasPendingImport,
       onClose,
       returnFocusRef,
       deferFocusReturn,
     };
-  }, [deferFocusReturn, onClose, pendingImport, returnFocusRef, showResetConfirm]);
+  }, [deferFocusReturn, hasPendingImport, onClose, returnFocusRef, showResetConfirm]);
 
   useLayoutEffect(() => {
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
