@@ -2294,13 +2294,13 @@ describe("App Google Tasks core workflows", () => {
         const assistantButton = screen.getByRole("button", { name: "Toggle AI Assistant" });
         const settingsButton = screen.getByRole("button", { name: "Open settings" });
 
-        // Open AssistantDrawer on desktop (> 1100px), then open Settings from Header.
+        // Open AssistantDrawer on desktop (> 68.75rem / 1100px), then open Settings from Header.
         await user.click(assistantButton);
         await screen.findByRole("button", { name: "Configure API key" });
         await user.click(settingsButton);
         await screen.findByRole("dialog", { name: "Settings" });
 
-        // Resize to overlay (<= 1100px) while Settings is open so header remains inert.
+        // Resize to overlay (<= 68.75rem / 1100px) while Settings is open so header remains inert.
         act(() => {
           matchesOverlay = true;
           notifyMediaQueries();
@@ -2310,7 +2310,7 @@ describe("App Google Tasks core workflows", () => {
         await user.click(screen.getByRole("button", { name: "Close settings" }));
         expect(settingsButton).not.toHaveFocus();
 
-        // Resize back to desktop (> 1100px) with AssistantDrawer still open:
+        // Resize back to desktop (> 68.75rem / 1100px) with AssistantDrawer still open:
         // stale pendingFocusRef must have been cleared and must NOT steal focus to settingsButton.
         act(() => {
           matchesOverlay = false;
