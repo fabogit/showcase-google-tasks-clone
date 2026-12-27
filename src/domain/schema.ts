@@ -26,12 +26,28 @@ export interface ResolvedWorkspace {
   readonly warning?: string;
 }
 
+export const MAX_ENTITY_ID_LENGTH = 128;
+
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function isSafeNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
+}
+
+function isValidEntityId(value: unknown, enforceLengthLimits: boolean): value is string {
+  if (!isNonEmptyString(value)) {
+    return false;
+  }
+  if (enforceLengthLimits) {
+    return value === value.trim() && value.length <= MAX_ENTITY_ID_LENGTH;
+  }
+  return true;
 }
 
 export function isSortMode(value: unknown): value is SortMode {
@@ -68,35 +84,41 @@ export function createEmptyWorkspace(options?: WorkspaceFactoryOptions): Workspa
  * `createdAt`, then `id`.
  */
 export function normalizeTaskPositions(tasks: readonly TaskEntity[]): TaskEntity[] {
-  const groups = new Map<string, TaskEntity[]>();
+  const groupsByList = new Map<string, Map<string | null, TaskEntity[]>>();
 
   for (const task of tasks) {
-    const key = `${task.listId}::${task.parentId ?? "__root__"}`;
-    const group = groups.get(key);
+    let byParent = groupsByList.get(task.listId);
+    if (!byParent) {
+      byParent = new Map<string | null, TaskEntity[]>();
+      groupsByList.set(task.listId, byParent);
+    }
+    const group = byParent.get(task.parentId);
     if (group) {
       group.push(task);
     } else {
-      groups.set(key, [task]);
+      byParent.set(task.parentId, [task]);
     }
   }
 
   const normalizedPositionById = new Map<string, number>();
 
-  for (const group of groups.values()) {
-    group.sort((a, b) => {
-      if (a.position !== b.position) {
-        return a.position - b.position;
-      }
-      if (a.createdAt !== b.createdAt) {
-        return a.createdAt - b.createdAt;
-      }
-      // Exact ties end on the id so the order never depends on the array order the caller
-      // happened to hold (two tabs merging the same data must agree).
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    });
+  for (const byParent of groupsByList.values()) {
+    for (const group of byParent.values()) {
+      group.sort((a, b) => {
+        if (a.position !== b.position) {
+          return a.position - b.position;
+        }
+        if (a.createdAt !== b.createdAt) {
+          return a.createdAt - b.createdAt;
+        }
+        // Exact ties end on the id so the order never depends on the array order the caller
+        // happened to hold (two tabs merging the same data must agree).
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
 
-    for (let index = 0; index < group.length; index += 1) {
-      normalizedPositionById.set(group[index].id, index);
+      for (let index = 0; index < group.length; index += 1) {
+        normalizedPositionById.set(group[index].id, index);
+      }
     }
   }
 
@@ -123,21 +145,26 @@ function pluralize(count: number, singular: string, plural = `${singular}s`): st
 interface ParsedListOutcome {
   readonly list: TaskListEntity | null;
   readonly titleClamped: boolean;
+  readonly invalidId: boolean;
 }
 
 function parseTaskListEntity(raw: unknown, enforceLengthLimits: boolean): ParsedListOutcome {
   if (!isRecord(raw)) {
-    return { list: null, titleClamped: false };
+    return { list: null, titleClamped: false, invalidId: false };
+  }
+
+  if (isNonEmptyString(raw.id) && !isValidEntityId(raw.id, enforceLengthLimits)) {
+    return { list: null, titleClamped: false, invalidId: true };
   }
 
   if (
-    !isNonEmptyString(raw.id) ||
+    !isValidEntityId(raw.id, enforceLengthLimits) ||
     !isNonEmptyString(raw.title) ||
     !isSortMode(raw.sortMode) ||
-    !isFiniteNumber(raw.createdAt) ||
-    !isFiniteNumber(raw.updatedAt)
+    !isSafeNonNegativeInteger(raw.createdAt) ||
+    !isSafeNonNegativeInteger(raw.updatedAt)
   ) {
-    return { list: null, titleClamped: false };
+    return { list: null, titleClamped: false, invalidId: false };
   }
 
   const trimmedTitle = raw.title.trim();
@@ -155,12 +182,14 @@ function parseTaskListEntity(raw: unknown, enforceLengthLimits: boolean): Parsed
       updatedAt: raw.updatedAt,
     },
     titleClamped,
+    invalidId: false,
   };
 }
 
 interface ParsedTaskOutcome {
   readonly task: TaskEntity | null;
   readonly missingList: boolean;
+  readonly invalidId: boolean;
   readonly titleClamped: boolean;
   readonly notesClamped: boolean;
 }
@@ -171,34 +200,74 @@ function parseTaskEntity(
   enforceLengthLimits: boolean,
 ): ParsedTaskOutcome {
   if (!isRecord(raw)) {
-    return { task: null, missingList: false, titleClamped: false, notesClamped: false };
+    return {
+      task: null,
+      missingList: false,
+      invalidId: false,
+      titleClamped: false,
+      notesClamped: false,
+    };
   }
 
   if (
-    !isNonEmptyString(raw.id) ||
-    !isNonEmptyString(raw.listId) ||
+    (isNonEmptyString(raw.id) && !isValidEntityId(raw.id, enforceLengthLimits)) ||
+    (isNonEmptyString(raw.listId) && !isValidEntityId(raw.listId, enforceLengthLimits)) ||
+    (raw.parentId !== null &&
+      isNonEmptyString(raw.parentId) &&
+      !isValidEntityId(raw.parentId, enforceLengthLimits))
+  ) {
+    return {
+      task: null,
+      missingList: false,
+      invalidId: true,
+      titleClamped: false,
+      notesClamped: false,
+    };
+  }
+
+  if (
+    !isValidEntityId(raw.id, enforceLengthLimits) ||
+    !isValidEntityId(raw.listId, enforceLengthLimits) ||
     !isNonEmptyString(raw.title) ||
     typeof raw.notes !== "string" ||
     typeof raw.isCompleted !== "boolean" ||
     typeof raw.isStarred !== "boolean" ||
     !isFiniteNumber(raw.position) ||
-    !isFiniteNumber(raw.createdAt) ||
-    !isFiniteNumber(raw.updatedAt)
+    !isSafeNonNegativeInteger(raw.createdAt) ||
+    !isSafeNonNegativeInteger(raw.updatedAt)
   ) {
-    return { task: null, missingList: false, titleClamped: false, notesClamped: false };
+    return {
+      task: null,
+      missingList: false,
+      invalidId: false,
+      titleClamped: false,
+      notesClamped: false,
+    };
   }
 
   if (!validListIds.has(raw.listId)) {
-    return { task: null, missingList: true, titleClamped: false, notesClamped: false };
+    return {
+      task: null,
+      missingList: true,
+      invalidId: false,
+      titleClamped: false,
+      notesClamped: false,
+    };
   }
 
   let parentId: string | null;
   if (raw.parentId === null) {
     parentId = null;
-  } else if (isNonEmptyString(raw.parentId)) {
+  } else if (isValidEntityId(raw.parentId, enforceLengthLimits)) {
     parentId = raw.parentId;
   } else {
-    return { task: null, missingList: false, titleClamped: false, notesClamped: false };
+    return {
+      task: null,
+      missingList: false,
+      invalidId: false,
+      titleClamped: false,
+      notesClamped: false,
+    };
   }
 
   let dueDate: TaskEntity["dueDate"];
@@ -207,16 +276,28 @@ function parseTaskEntity(
   } else if (isCalendarDate(raw.dueDate)) {
     dueDate = raw.dueDate;
   } else {
-    return { task: null, missingList: false, titleClamped: false, notesClamped: false };
+    return {
+      task: null,
+      missingList: false,
+      invalidId: false,
+      titleClamped: false,
+      notesClamped: false,
+    };
   }
 
   let completedAt: number | null;
   if (raw.completedAt === null) {
     completedAt = null;
-  } else if (isFiniteNumber(raw.completedAt)) {
+  } else if (isSafeNonNegativeInteger(raw.completedAt)) {
     completedAt = raw.completedAt;
   } else {
-    return { task: null, missingList: false, titleClamped: false, notesClamped: false };
+    return {
+      task: null,
+      missingList: false,
+      invalidId: false,
+      titleClamped: false,
+      notesClamped: false,
+    };
   }
 
   const trimmedTitle = raw.title.trim();
@@ -244,6 +325,7 @@ function parseTaskEntity(
       completedAt: raw.isCompleted ? (completedAt ?? raw.updatedAt) : null,
     },
     missingList: false,
+    invalidId: false,
     titleClamped,
     notesClamped,
   };
@@ -288,13 +370,18 @@ export function parseWorkspaceSnapshotV2WithDiagnostics(
   const lists: TaskListEntity[] = [];
   const validListIds = new Set<string>();
   let droppedInvalidLists = 0;
+  let droppedInvalidListIds = 0;
   let droppedDuplicateLists = 0;
   let clampedListTitles = 0;
 
   for (const item of raw.lists) {
     const parsed = parseTaskListEntity(item, enforceLengthLimits);
     if (!parsed.list) {
-      droppedInvalidLists += 1;
+      if (parsed.invalidId) {
+        droppedInvalidListIds += 1;
+      } else {
+        droppedInvalidLists += 1;
+      }
       continue;
     }
     if (validListIds.has(parsed.list.id)) {
@@ -308,6 +395,11 @@ export function parseWorkspaceSnapshotV2WithDiagnostics(
     }
   }
 
+  if (droppedInvalidListIds > 0) {
+    warnings.push(
+      `Dropped ${droppedInvalidListIds} ${pluralize(droppedInvalidListIds, "list")} with invalid ID (leading/trailing whitespace or exceeds ${MAX_ENTITY_ID_LENGTH} characters).`,
+    );
+  }
   if (droppedInvalidLists > 0) {
     warnings.push(
       `Dropped ${droppedInvalidLists} invalid ${pluralize(droppedInvalidLists, "list")}.`,
@@ -331,6 +423,7 @@ export function parseWorkspaceSnapshotV2WithDiagnostics(
   const parsedTasks: TaskEntity[] = [];
   const taskById = new Map<string, TaskEntity>();
   let droppedInvalidTasks = 0;
+  let droppedInvalidTaskIds = 0;
   let droppedMissingListTasks = 0;
   let droppedDuplicateTasks = 0;
   let clampedTaskTitles = 0;
@@ -339,7 +432,9 @@ export function parseWorkspaceSnapshotV2WithDiagnostics(
   for (const item of raw.tasks) {
     const parsed = parseTaskEntity(item, validListIds, enforceLengthLimits);
     if (!parsed.task) {
-      if (parsed.missingList) {
+      if (parsed.invalidId) {
+        droppedInvalidTaskIds += 1;
+      } else if (parsed.missingList) {
         droppedMissingListTasks += 1;
       } else {
         droppedInvalidTasks += 1;
@@ -360,6 +455,11 @@ export function parseWorkspaceSnapshotV2WithDiagnostics(
     }
   }
 
+  if (droppedInvalidTaskIds > 0) {
+    warnings.push(
+      `Dropped ${droppedInvalidTaskIds} ${pluralize(droppedInvalidTaskIds, "task")} with invalid ID (leading/trailing whitespace or exceeds ${MAX_ENTITY_ID_LENGTH} characters).`,
+    );
+  }
   if (droppedInvalidTasks > 0) {
     warnings.push(
       `Dropped ${droppedInvalidTasks} invalid ${pluralize(droppedInvalidTasks, "task")}.`,
@@ -450,7 +550,7 @@ export function parseWorkspaceSnapshotV2WithDiagnostics(
   const normalizedTasks = normalizeTaskPositions(consistentTasks);
 
   let updatedAt: number;
-  if (isFiniteNumber(raw.updatedAt)) {
+  if (isSafeNonNegativeInteger(raw.updatedAt)) {
     updatedAt = raw.updatedAt;
   } else {
     updatedAt = lists.reduce((max, list) => Math.max(max, list.updatedAt), 0);

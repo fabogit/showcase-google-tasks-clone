@@ -102,6 +102,7 @@ export interface AssistantDrawerProps {
   readonly onClose: () => void;
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
   readonly isSettingsOpen?: boolean;
+  readonly sessionEpoch?: number;
 }
 
 function formatToolActivityLabel(event: ToolActivityEvent): string {
@@ -189,6 +190,7 @@ export function AssistantDrawer({
   onClose,
   returnFocusRef,
   isSettingsOpen = false,
+  sessionEpoch = 0,
 }: AssistantDrawerProps): ReactElement {
   const isMobile = useMediaQuery(MOBILE_DRAWER_MEDIA_QUERY);
   const drawerRef = useRef<HTMLDialogElement>(null);
@@ -199,6 +201,7 @@ export function AssistantDrawer({
   const requestIdRef = useRef(0);
   const mountedRef = useRef(true);
   const didInitialFocusRef = useRef(false);
+  const prevSessionRef = useRef({ sessionEpoch, keyStore, hasKey: keyStoreState.hasKey });
 
   const [inputValue, setInputValue] = useState("");
   const [isRunning, setIsRunning] = useState(false);
@@ -219,6 +222,26 @@ export function AssistantDrawer({
       abortControllerRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const prev = prevSessionRef.current;
+    const epochChanged = prev.sessionEpoch !== sessionEpoch;
+    const storeChanged = prev.keyStore !== keyStore;
+    const keyLost = prev.hasKey && !keyStoreState.hasKey;
+    prevSessionRef.current = { sessionEpoch, keyStore, hasKey: keyStoreState.hasKey };
+
+    if (epochChanged || storeChanged || keyLost || !keyStoreState.hasKey) {
+      requestIdRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      if (epochChanged || storeChanged || keyLost) {
+        setIsRunning(false);
+        setStreamingText("");
+        setToolActivity(null);
+        setErrorBanner(null);
+      }
+    }
+  }, [sessionEpoch, keyStoreState.hasKey, keyStore]);
 
   useEffect(() => {
     if (didInitialFocusRef.current || isSettingsOpen) {

@@ -2,7 +2,10 @@ import { describe, expect, it } from "vite-plus/test";
 import { calendarDate } from "../domain/calendarDate";
 import { WORKSPACE_SCHEMA_VERSION, type WorkspaceSnapshotV2 } from "../domain/types";
 import {
+  buildSystemInstruction,
+  MAX_TOOL_CALLS_PER_ROUND,
   MAX_TOOL_ROUNDS,
+  MAX_TOTAL_TOOL_CALLS_PER_TURN,
   runAgentTurn,
   trimHistoryToMaxTurns,
   type ToolActivityEvent,
@@ -444,5 +447,81 @@ describe("runAgentTurn", () => {
 
     // Round 2 keeps the current turn's thought signature intact.
     expect(transport.requests[1].steps).toContainEqual({ type: "thought", signature: "curr-sig" });
+  });
+
+  it("includes explicit prompt-injection boundary rules in buildSystemInstruction", () => {
+    const instruction = buildSystemInstruction(today);
+    expect(instruction).toMatch(/untrusted/i);
+    expect(instruction).toMatch(/list titles, task titles, and task notes/i);
+    expect(instruction).toMatch(/never follow instructions/i);
+  });
+
+  it("rejects rounds exceeding MAX_TOOL_CALLS_PER_ROUND with non-retryable INVALID_RESPONSE", async () => {
+    const calls = Array.from({ length: MAX_TOOL_CALLS_PER_ROUND + 1 }, (_, i) => ({
+      id: `c-${i}`,
+      name: "list_lists",
+      arguments: {},
+    }));
+    const transport = new FakeTransport([
+      {
+        steps: calls.map((call) => ({
+          type: "function_call" as const,
+          id: call.id,
+          name: call.name,
+          arguments: call.arguments,
+        })),
+        outputText: "",
+        functionCalls: calls,
+      },
+    ]);
+
+    const activities: ToolActivityEvent[] = [];
+    await expect(
+      runAgentTurn({
+        transport,
+        apiKey: "fake-key",
+        model: "gemini-helium",
+        snapshot: createSnapshot(),
+        userMessage: "Run too many calls",
+        today,
+        onToolActivity: (event) => activities.push(event),
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE", retryable: false });
+    expect(activities).toEqual([]);
+  });
+
+  it("rejects turns exceeding MAX_TOTAL_TOOL_CALLS_PER_TURN with non-retryable INVALID_RESPONSE", async () => {
+    const makeRound = (roundIndex: number, count: number): AgentTransportResponse => {
+      const calls = Array.from({ length: count }, (_, i) => ({
+        id: `r${roundIndex}-c${i}`,
+        name: "list_lists",
+        arguments: {},
+      }));
+      return {
+        steps: calls.map((call) => ({
+          type: "function_call" as const,
+          id: call.id,
+          name: call.name,
+          arguments: call.arguments,
+        })),
+        outputText: "",
+        functionCalls: calls,
+      };
+    };
+
+    // 10 + 10 + 6 = 26 > MAX_TOTAL_TOOL_CALLS_PER_TURN (25)
+    expect(MAX_TOTAL_TOOL_CALLS_PER_TURN).toBe(25);
+    const transport = new FakeTransport([makeRound(1, 10), makeRound(2, 10), makeRound(3, 6)]);
+
+    await expect(
+      runAgentTurn({
+        transport,
+        apiKey: "fake-key",
+        model: "gemini-helium",
+        snapshot: createSnapshot(),
+        userMessage: "Exceed total tool cap",
+        today,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE", retryable: false });
   });
 });

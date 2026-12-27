@@ -292,4 +292,40 @@ describe("createKeyStore", () => {
       expect(store.getKey()).toBe("new-ram-key");
     }
   });
+
+  it("wipes orphaned sessionStorage keys when initialized in memory or local mode", () => {
+    const sessionForMemory = new MemoryStorage();
+    sessionForMemory.setItem(
+      AI_API_KEY_SESSION_STORAGE_KEY,
+      JSON.stringify({ v: 1, apiKey: "orphaned-memory" }),
+    );
+    const memoryStore = createKeyStore({
+      sessionStorage: sessionForMemory,
+      localStorage: new MemoryStorage(),
+      initialMode: "memory",
+    });
+    expect(memoryStore.getKey()).toBeNull();
+    expect(sessionForMemory.getItem(AI_API_KEY_SESSION_STORAGE_KEY)).toBeNull();
+
+    // Re-initializing later in session mode must not resurrect the orphaned key.
+    const resurrectedFromMemory = createKeyStore({
+      sessionStorage: sessionForMemory,
+      localStorage: new MemoryStorage(),
+      initialMode: "session",
+    });
+    expect(resurrectedFromMemory.getKey()).toBeNull();
+
+    const sessionForLocal = new MemoryStorage();
+    sessionForLocal.setItem(
+      AI_API_KEY_SESSION_STORAGE_KEY,
+      JSON.stringify({ v: 1, apiKey: "orphaned-local" }),
+    );
+    const localStore = createKeyStore({
+      sessionStorage: sessionForLocal,
+      localStorage: new MemoryStorage(),
+      initialMode: "local",
+    });
+    expect(localStore.getKey()).toBeNull();
+    expect(sessionForLocal.getItem(AI_API_KEY_SESSION_STORAGE_KEY)).toBeNull();
+  });
 });

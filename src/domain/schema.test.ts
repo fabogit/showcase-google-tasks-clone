@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   createEmptyWorkspace,
+  MAX_ENTITY_ID_LENGTH,
   normalizeTaskPositions,
   parseOrRecoverWorkspace,
   parseWorkspaceSnapshotV2,
+  parseWorkspaceSnapshotV2WithDiagnostics,
   recoverWorkspace,
 } from "./schema";
 import { WORKSPACE_SCHEMA_VERSION, type TaskEntity } from "./types";
@@ -440,6 +442,79 @@ describe("schema validation and recovery", () => {
         updatedAt: undefined,
       });
       expect(snapshot?.updatedAt).toBe(7);
+    });
+
+    it("does not collide sibling groups for __root__ IDs or :: delimiters in normalizeTaskPositions", () => {
+      const makeTask = (
+        id: string,
+        listId: string,
+        parentId: string | null,
+        position: number,
+      ): TaskEntity => ({
+        id,
+        listId,
+        parentId,
+        title: id,
+        notes: "",
+        dueDate: null,
+        isCompleted: false,
+        isStarred: false,
+        position,
+        createdAt: 100,
+        updatedAt: 100,
+        completedAt: null,
+      });
+
+      const normalized = normalizeTaskPositions([
+        makeTask("__root__", "list-1", null, 0),
+        makeTask("sub-of-root-sentinel", "list-1", "__root__", 10),
+        makeTask("t1", "a", "b::c", 5),
+        makeTask("t2", "a::b", "c", 5),
+      ]);
+      const byId = new Map(normalized.map((task) => [task.id, task]));
+      expect(byId.get("__root__")?.position).toBe(0);
+      expect(byId.get("sub-of-root-sentinel")?.position).toBe(0);
+      expect(byId.get("t1")?.position).toBe(0);
+      expect(byId.get("t2")?.position).toBe(0);
+    });
+
+    it("rejects negative, float, and unsafe-integer timestamps", () => {
+      for (const badTs of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+        expect(parse({ lists: [{ ...validList, createdAt: badTs }] })).toBeNull();
+        expect(parse({ lists: [{ ...validList, updatedAt: badTs }] })).toBeNull();
+        const badTaskCreated = parse({ tasks: [{ ...validTask, createdAt: badTs }] });
+        expect(badTaskCreated?.tasks).toEqual([]);
+        const badTaskUpdated = parse({ tasks: [{ ...validTask, updatedAt: badTs }] });
+        expect(badTaskUpdated?.tasks).toEqual([]);
+        const badCompleted = parse({
+          tasks: [{ ...validTask, isCompleted: true, completedAt: badTs }],
+        });
+        expect(badCompleted?.tasks).toEqual([]);
+      }
+    });
+
+    it("rejects entity IDs with whitespace or exceeding MAX_ENTITY_ID_LENGTH under strict import", () => {
+      const longId = "x".repeat(MAX_ENTITY_ID_LENGTH + 1);
+      const result = parseWorkspaceSnapshotV2WithDiagnostics(
+        {
+          schemaVersion: WORKSPACE_SCHEMA_VERSION,
+          updatedAt: 100,
+          lists: [validList, { ...validList, id: " list-ws " }, { ...validList, id: longId }],
+          tasks: [
+            validTask,
+            { ...validTask, id: " task-ws " },
+            { ...validTask, id: longId },
+            { ...validTask, id: "child-bad-parent", parentId: " parent-ws " },
+            { ...validTask, id: "child-long-parent", parentId: longId },
+          ],
+        },
+        { enforceLengthLimits: true },
+      );
+
+      expect(result.snapshot?.lists.map((l) => l.id)).toEqual([validList.id]);
+      expect(result.snapshot?.tasks.map((t) => t.id)).toEqual([validTask.id]);
+      expect(result.warnings.some((w) => /invalid ID/i.test(w) && /2 lists/i.test(w))).toBe(true);
+      expect(result.warnings.some((w) => /invalid ID/i.test(w) && /4 tasks/i.test(w))).toBe(true);
     });
   });
 });

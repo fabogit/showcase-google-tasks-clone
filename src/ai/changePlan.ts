@@ -11,6 +11,8 @@ import { createId as defaultCreateId } from "../utils/id";
 import { isRecord } from "../utils/isRecord";
 
 export const MAX_PROPOSED_OPERATIONS = 50;
+export const MAX_PLAN_SUMMARY_LENGTH = 200;
+export const MAX_OPERATION_ID_ARRAY_LENGTH = 500;
 
 export type RiskTier = "SAFE" | "MUTATIVE" | "DESTRUCTIVE";
 
@@ -26,6 +28,8 @@ export interface ChangePlanItem {
   readonly riskTier: RiskTier;
   readonly action: BatchableWorkspaceAction;
   readonly selectedByDefault: true;
+  readonly expectedCompleted?: boolean;
+  readonly expectedStarred?: boolean;
 }
 
 export interface ChangePlan {
@@ -138,6 +142,69 @@ export function validateChangePlan(
 
   const selectedItems =
     selectionSet === null ? plan.items : plan.items.filter((item) => selectionSet.has(item.id));
+
+  if (isStale) {
+    let currentSnapshot = liveSnapshot;
+    let appliedCount = 0;
+    let skippedCount = 0;
+
+    for (let index = 0; index < selectedItems.length; index += 1) {
+      const item = selectedItems[index];
+
+      if (item.action.type === "TOGGLE_TASK_COMPLETED" && item.expectedCompleted !== undefined) {
+        const { taskId } = item.action;
+        const liveTask = currentSnapshot.tasks.find((task) => task.id === taskId);
+        if (liveTask && liveTask.isCompleted !== item.expectedCompleted) {
+          return {
+            ok: false,
+            isStale: true,
+            failedItemId: item.id,
+            failedIndex: index,
+            reason: `Task "${liveTask.title}" completion state changed since this plan was drafted. Refresh and review before applying.`,
+          };
+        }
+      }
+
+      if (item.action.type === "TOGGLE_TASK_STARRED" && item.expectedStarred !== undefined) {
+        const { taskId } = item.action;
+        const liveTask = currentSnapshot.tasks.find((task) => task.id === taskId);
+        if (liveTask && liveTask.isStarred !== item.expectedStarred) {
+          return {
+            ok: false,
+            isStale: true,
+            failedItemId: item.id,
+            failedIndex: index,
+            reason: `Task "${liveTask.title}" star state changed since this plan was drafted. Refresh and review before applying.`,
+          };
+        }
+      }
+
+      const stepResult = applyBatchActions(currentSnapshot, [item.action]);
+      if (!stepResult.ok) {
+        return {
+          ok: false,
+          isStale: true,
+          failedItemId: item.id,
+          failedIndex: index,
+          reason: stepResult.reason,
+        };
+      }
+
+      currentSnapshot = stepResult.snapshot;
+      appliedCount += stepResult.appliedCount;
+      skippedCount += stepResult.skippedCount;
+    }
+
+    return {
+      ok: true,
+      isStale: true,
+      selectedItems,
+      resultingSnapshot: currentSnapshot,
+      appliedCount,
+      skippedCount,
+    };
+  }
+
   const selectedActions = selectedItems.map((item) => item.action);
 
   const result = applyBatchActions(liveSnapshot, selectedActions);
@@ -224,6 +291,12 @@ function readStringArray(raw: unknown, fieldName: string): ParseResult<readonly 
   if (!Array.isArray(raw)) {
     return { ok: false, reason: `${fieldName} must be an array of strings.` };
   }
+  if (raw.length > MAX_OPERATION_ID_ARRAY_LENGTH) {
+    return {
+      ok: false,
+      reason: `${fieldName} exceeds maximum length of ${MAX_OPERATION_ID_ARRAY_LENGTH} items.`,
+    };
+  }
   const values: string[] = [];
   for (let i = 0; i < raw.length; i += 1) {
     const entry = readNonEmptyTrimmedString(raw[i], `${fieldName}[${i}]`);
@@ -233,17 +306,6 @@ function readStringArray(raw: unknown, fieldName: string): ParseResult<readonly 
     values.push(entry.value);
   }
   return { ok: true, value: values };
-}
-
-function readOptionalDescription(raw: unknown): ParseResult<string | undefined> {
-  if (raw === undefined) {
-    return { ok: true, value: undefined };
-  }
-  const text = readNonEmptyTrimmedString(raw, "description");
-  if (!text.ok) {
-    return text;
-  }
-  return text;
 }
 
 interface TempIdRegistry {
@@ -344,7 +406,40 @@ function createTitleLookup(snapshot: WorkspaceSnapshotV2): TitleLookup {
   return { listTitles, taskTitles };
 }
 
-function describeAction(action: BatchableWorkspaceAction, titles: TitleLookup): string {
+function countTasksInList(snapshot: WorkspaceSnapshotV2, listId: string): number {
+  let count = 0;
+  for (const task of snapshot.tasks) {
+    if (task.listId === listId) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function countCompletedTargetsInList(snapshot: WorkspaceSnapshotV2, listId: string): number {
+  const removedIds = new Set<string>();
+  for (const task of snapshot.tasks) {
+    if (task.listId === listId && task.isCompleted) {
+      removedIds.add(task.id);
+    }
+  }
+  if (removedIds.size === 0) {
+    return 0;
+  }
+  let count = 0;
+  for (const task of snapshot.tasks) {
+    if (removedIds.has(task.id) || (task.parentId !== null && removedIds.has(task.parentId))) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function describeAction(
+  action: BatchableWorkspaceAction,
+  titles: TitleLookup,
+  snapshot: WorkspaceSnapshotV2,
+): string {
   const listLabel = (id: string): string => titles.listTitles.get(id) ?? id;
   const taskLabel = (id: string): string => titles.taskTitles.get(id) ?? id;
 
@@ -353,24 +448,44 @@ function describeAction(action: BatchableWorkspaceAction, titles: TitleLookup): 
       return `Create list "${action.title}"`;
     case "RENAME_LIST":
       return `Rename list "${listLabel(action.listId)}" to "${action.title}"`;
-    case "DELETE_LIST":
+    case "DELETE_LIST": {
+      const taskCount = countTasksInList(snapshot, action.listId);
+      if (taskCount > 0) {
+        return `Delete list "${listLabel(action.listId)}" (${taskCount} task${taskCount === 1 ? "" : "s"})`;
+      }
       return `Delete list "${listLabel(action.listId)}"`;
+    }
     case "SET_LIST_SORT_MODE":
       return `Set sort mode of list "${listLabel(action.listId)}" to "${action.sortMode}"`;
     case "ADD_TASK":
       return action.parentId
         ? `Create subtask "${action.title}" under "${taskLabel(action.parentId)}"`
         : `Create task "${action.title}" in "${listLabel(action.listId)}"`;
-    case "UPDATE_TASK":
-      return `Update task "${taskLabel(action.taskId)}"`;
+    case "UPDATE_TASK": {
+      const changes: string[] = [];
+      if (action.patch.title !== undefined) {
+        changes.push(`title -> "${action.patch.title}"`);
+      }
+      if (action.patch.dueDate !== undefined) {
+        changes.push(`due date -> ${action.patch.dueDate ?? "cleared"}`);
+      }
+      if (action.patch.notes !== undefined) {
+        changes.push(`notes -> ${action.patch.notes.length === 0 ? "cleared" : "updated"}`);
+      }
+      return changes.length > 0
+        ? `Update task "${taskLabel(action.taskId)}" (${changes.join(", ")})`
+        : `Update task "${taskLabel(action.taskId)}"`;
+    }
     case "TOGGLE_TASK_COMPLETED":
       return `Toggle completion on task "${taskLabel(action.taskId)}"`;
     case "TOGGLE_TASK_STARRED":
       return `Toggle star on task "${taskLabel(action.taskId)}"`;
     case "DELETE_TASK":
       return `Delete task "${taskLabel(action.taskId)}"`;
-    case "CLEAR_COMPLETED_TASKS":
-      return `Clear completed tasks in list "${listLabel(action.listId)}"`;
+    case "CLEAR_COMPLETED_TASKS": {
+      const completedCount = countCompletedTargetsInList(snapshot, action.listId);
+      return `Clear ${completedCount} completed task${completedCount === 1 ? "" : "s"} in list "${listLabel(action.listId)}"`;
+    }
     case "MOVE_TASK_TO_LIST":
       return `Move task "${taskLabel(action.taskId)}" to list "${listLabel(action.targetListId)}"`;
     case "INDENT_TASK":
@@ -388,6 +503,7 @@ function parseOperation(
   rawOp: unknown,
   registry: TempIdRegistry,
   titles: TitleLookup,
+  snapshot: WorkspaceSnapshotV2,
 ): ParseResult<{ readonly action: BatchableWorkspaceAction; readonly description: string }> {
   if (!isRecord(rawOp)) {
     return { ok: false, reason: "Each operation must be a JSON object." };
@@ -398,18 +514,15 @@ function parseOperation(
     return typeResult;
   }
 
-  const descResult = readOptionalDescription(rawOp.description);
-  if (!descResult.ok) {
-    return descResult;
-  }
-
+  // Always derive confirmation UI copy deterministically from the validated action and
+  // workspace snapshot; never trust LLM-supplied description strings.
   const finish = (
     action: BatchableWorkspaceAction,
   ): ParseResult<{ readonly action: BatchableWorkspaceAction; readonly description: string }> => ({
     ok: true,
     value: {
       action,
-      description: descResult.value ?? describeAction(action, titles),
+      description: describeAction(action, titles, snapshot),
     },
   });
 
@@ -651,9 +764,17 @@ function parseOperation(
       const rawOrdered = readStringArray(rawOp.orderedTaskIds, "orderedTaskIds");
       if (!rawOrdered.ok) return rawOrdered;
       const orderedTaskIds: string[] = [];
+      const seenOrdered = new Set<string>();
       for (const rawId of rawOrdered.value) {
         const resolved = resolveTaskRef(registry, rawId);
         if (!resolved.ok) return resolved;
+        if (seenOrdered.has(resolved.value)) {
+          return {
+            ok: false,
+            reason: `orderedTaskIds contains duplicate taskId "${resolved.value}".`,
+          };
+        }
+        seenOrdered.add(resolved.value);
         orderedTaskIds.push(resolved.value);
       }
 
@@ -675,9 +796,17 @@ function parseOperation(
         };
       }
       const taskIds: string[] = [];
+      const seenTaskIds = new Set<string>();
       for (const rawId of rawTaskIds.value) {
         const resolved = resolveTaskRef(registry, rawId);
         if (!resolved.ok) return resolved;
+        if (seenTaskIds.has(resolved.value)) {
+          return {
+            ok: false,
+            reason: `taskIds contains duplicate taskId "${resolved.value}".`,
+          };
+        }
+        seenTaskIds.add(resolved.value);
         taskIds.push(resolved.value);
       }
       return finish({ type: "PRUNE_COMPLETED_TASKS", taskIds });
@@ -701,7 +830,7 @@ export function compileProposedChangePlan(
   const createId = options.createId ?? defaultCreateId;
   const now = options.now ?? Date.now;
 
-  const summary = readNonEmptyTrimmedString(rawArgs.summary, "summary");
+  const summary = readTitle(rawArgs.summary, "summary", MAX_PLAN_SUMMARY_LENGTH);
   if (!summary.ok) {
     return { ok: false, error: summary.reason };
   }
@@ -724,9 +853,12 @@ export function compileProposedChangePlan(
   const registry = createTempIdRegistry(snapshot, createId);
   const titles = createTitleLookup(snapshot);
   const items: ChangePlanItem[] = [];
+  let draftSnapshot = snapshot;
+  let appliedCount = 0;
+  let skippedCount = 0;
 
   for (let index = 0; index < rawArgs.operations.length; index += 1) {
-    const parsed = parseOperation(rawArgs.operations[index], registry, titles);
+    const parsed = parseOperation(rawArgs.operations[index], registry, titles, draftSnapshot);
     if (!parsed.ok) {
       return {
         ok: false,
@@ -735,13 +867,51 @@ export function compileProposedChangePlan(
       };
     }
 
+    const action = parsed.value.action;
+    let expectedCompleted: boolean | undefined;
+    let expectedStarred: boolean | undefined;
+
+    if (action.type === "TOGGLE_TASK_COMPLETED") {
+      const target = draftSnapshot.tasks.find((task) => task.id === action.taskId);
+      if (target) {
+        expectedCompleted = target.isCompleted;
+      }
+    } else if (action.type === "TOGGLE_TASK_STARRED") {
+      const target = draftSnapshot.tasks.find((task) => task.id === action.taskId);
+      if (target) {
+        expectedStarred = target.isStarred;
+      }
+    }
+
+    const stepValidation = applyBatchActions(draftSnapshot, [action]);
+    if (!stepValidation.ok) {
+      return {
+        ok: false,
+        error: `Dry-run validation failed at operation index ${index}: ${stepValidation.reason}`,
+        failedIndex: index,
+      };
+    }
+
+    draftSnapshot = stepValidation.snapshot;
+    appliedCount += stepValidation.appliedCount;
+    skippedCount += stepValidation.skippedCount;
+
     items.push({
       id: createId(),
       description: parsed.value.description,
-      riskTier: classifyActionRiskTier(parsed.value.action),
-      action: parsed.value.action,
+      riskTier: classifyActionRiskTier(action),
+      action,
       selectedByDefault: true,
+      ...(expectedCompleted !== undefined ? { expectedCompleted } : {}),
+      ...(expectedStarred !== undefined ? { expectedStarred } : {}),
     });
+  }
+
+  if (appliedCount === 0) {
+    return {
+      ok: false,
+      error: "Proposed plan results in no effective workspace changes.",
+    };
   }
 
   const plan: ChangePlan = {
@@ -753,26 +923,10 @@ export function compileProposedChangePlan(
     createdAt: now(),
   };
 
-  const validation = validateChangePlan(plan, snapshot);
-  if (!validation.ok) {
-    return {
-      ok: false,
-      error: `Dry-run validation failed at operation index ${validation.failedIndex}: ${validation.reason}`,
-      failedIndex: validation.failedIndex,
-    };
-  }
-
-  if (validation.appliedCount === 0) {
-    return {
-      ok: false,
-      error: "Proposed plan results in no effective workspace changes.",
-    };
-  }
-
   return {
     ok: true,
     plan,
-    appliedCount: validation.appliedCount,
-    skippedCount: validation.skippedCount,
+    appliedCount,
+    skippedCount,
   };
 }

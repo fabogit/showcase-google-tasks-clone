@@ -160,10 +160,6 @@ export const PROPOSE_WORKSPACE_CHANGES_TOOL: AgentToolDeclaration = {
               description:
                 "Temporary identifier for add_list or add_task reused later in the batch.",
             },
-            description: {
-              type: "string",
-              description: "Optional human-readable label for this individual change.",
-            },
             listId: { type: "string" },
             targetListId: { type: "string" },
             taskId: { type: "string" },

@@ -75,7 +75,13 @@ describe("public/_headers", () => {
     expect(csp.get("object-src")).toEqual(["'none'"]);
     expect(csp.get("base-uri")).toEqual(["'none'"]);
     expect(csp.get("frame-ancestors")).toEqual(["'none'"]);
+    expect(csp.get("frame-src")).toEqual(["'none'"]);
+    expect(csp.get("worker-src")).toEqual(["'none'"]);
     expect(csp.get("form-action")).toEqual(["'none'"]);
+  });
+
+  it("sets Cross-Origin-Opener-Policy to same-origin", () => {
+    expect(headerValue("Cross-Origin-Opener-Policy")).toBe("same-origin");
   });
 
   it("sends HSTS for one year without includeSubDomains or preload", () => {

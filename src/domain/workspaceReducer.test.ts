@@ -2299,4 +2299,100 @@ describe("workspaceReducer", () => {
       expect(rejected).toHaveLength(7);
     });
   });
+
+  describe("sibling group isolation without delimiter collisions", () => {
+    it("does not renumber unrelated tasks sharing __root__ sentinel or :: delimiters", () => {
+      const base = createInitialWorkspaceState({
+        schemaVersion: WORKSPACE_SCHEMA_VERSION,
+        updatedAt: 100,
+        lists: [
+          { id: "a", title: "A", sortMode: "manual", createdAt: 1, updatedAt: 1 },
+          { id: "a::b", title: "A::B", sortMode: "manual", createdAt: 1, updatedAt: 1 },
+        ],
+        tasks: [
+          {
+            id: "__root__",
+            listId: "a",
+            parentId: null,
+            title: "Sentinel root",
+            notes: "",
+            dueDate: null,
+            isCompleted: false,
+            isStarred: false,
+            position: 4,
+            createdAt: 1,
+            updatedAt: 1,
+            completedAt: null,
+          },
+          {
+            id: "b::c",
+            listId: "a",
+            parentId: null,
+            title: "Delimiter parent",
+            notes: "",
+            dueDate: null,
+            isCompleted: false,
+            isStarred: false,
+            position: 8,
+            createdAt: 2,
+            updatedAt: 2,
+            completedAt: null,
+          },
+          {
+            id: "c",
+            listId: "a::b",
+            parentId: null,
+            title: "Other list parent",
+            notes: "",
+            dueDate: null,
+            isCompleted: false,
+            isStarred: false,
+            position: 7,
+            createdAt: 3,
+            updatedAt: 3,
+            completedAt: null,
+          },
+          {
+            id: "other-sub",
+            listId: "a::b",
+            parentId: "c",
+            title: "Other list subtask",
+            notes: "",
+            dueDate: null,
+            isCompleted: false,
+            isStarred: false,
+            position: 9,
+            createdAt: 4,
+            updatedAt: 4,
+            completedAt: null,
+          },
+        ],
+      });
+
+      const addedSub = workspaceReducer(base, {
+        type: "ADD_TASK",
+        id: "sentinel-sub",
+        listId: "a",
+        parentId: "__root__",
+        title: "Sub of sentinel",
+        now: 110,
+      });
+      const rootTaskAfter = addedSub.snapshot.tasks.find((t) => t.id === "__root__");
+      const sentinelSubAfter = addedSub.snapshot.tasks.find((t) => t.id === "sentinel-sub");
+      expect(rootTaskAfter).toBe(base.snapshot.tasks[0]);
+      expect(sentinelSubAfter?.position).toBe(0);
+
+      const addedDelimSub = workspaceReducer(addedSub, {
+        type: "ADD_TASK",
+        id: "delim-sub",
+        listId: "a",
+        parentId: "b::c",
+        title: "Sub of delimiter parent",
+        now: 120,
+      });
+      const otherListSubAfter = addedDelimSub.snapshot.tasks.find((t) => t.id === "other-sub");
+      expect(otherListSubAfter).toBe(base.snapshot.tasks[3]);
+      expect(otherListSubAfter?.position).toBe(9);
+    });
+  });
 });

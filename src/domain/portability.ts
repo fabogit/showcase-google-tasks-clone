@@ -8,7 +8,9 @@ import {
 import { WORKSPACE_SCHEMA_VERSION, type WorkspaceSnapshotV2 } from "./types";
 
 export const BACKUP_ENVELOPE_FORMAT = "google-tasks-clone-backup" as const;
-export const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+export const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
+export const MAX_IMPORT_LISTS = 200;
+export const MAX_IMPORT_TASKS = 10_000;
 
 const STRICT_ISO_DATETIME_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -91,13 +93,13 @@ export function importWorkspaceBackup(rawText: string): ImportWorkspaceResult {
   // Two-stage size guard: reject oversized strings before trimming or allocating a UTF-8 buffer,
   // then verify exact UTF-8 byte length for multi-byte input.
   if (rawText.length > MAX_IMPORT_BYTES) {
-    return { ok: false, error: "Backup file exceeds the 10 MB size limit." };
+    return { ok: false, error: "Backup file exceeds the 4 MB size limit." };
   }
   if (rawText.trim().length === 0) {
     return { ok: false, error: "Backup file is empty." };
   }
   if (utf8Encoder.encode(rawText).byteLength > MAX_IMPORT_BYTES) {
-    return { ok: false, error: "Backup file exceeds the 10 MB size limit." };
+    return { ok: false, error: "Backup file exceeds the 4 MB size limit." };
   }
 
   let parsed: unknown;
@@ -157,6 +159,27 @@ export function importWorkspaceBackup(rawText: string): ImportWorkspaceResult {
       ok: false,
       error: "Backup was created by a newer version of the app and cannot be imported.",
     };
+  }
+
+  if (isRecord(workspaceCandidate)) {
+    if (
+      Array.isArray(workspaceCandidate.lists) &&
+      workspaceCandidate.lists.length > MAX_IMPORT_LISTS
+    ) {
+      return {
+        ok: false,
+        error: `Backup exceeds the maximum of ${MAX_IMPORT_LISTS} lists (received ${workspaceCandidate.lists.length}).`,
+      };
+    }
+    if (
+      Array.isArray(workspaceCandidate.tasks) &&
+      workspaceCandidate.tasks.length > MAX_IMPORT_TASKS
+    ) {
+      return {
+        ok: false,
+        error: `Backup exceeds the maximum of ${MAX_IMPORT_TASKS} tasks (received ${workspaceCandidate.tasks.length}).`,
+      };
+    }
   }
 
   const diagnostics = parseWorkspaceSnapshotV2WithDiagnostics(workspaceCandidate, {

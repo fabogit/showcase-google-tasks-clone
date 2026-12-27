@@ -284,6 +284,7 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
       memoryKey = null;
       memoryExpiresAt = null;
       persistedInActiveTier = false;
+      wipeSession();
       return;
     }
 
@@ -299,6 +300,7 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
 
     if (options.initialMode === "local") {
       mode = "local";
+      wipeSession();
       if (localRecord) {
         memoryKey = localRecord.apiKey;
         memoryExpiresAt = localRecord.expiresAt;

@@ -11,6 +11,8 @@ import type { BatchableWorkspaceAction } from "../domain/workspaceReducer";
 import {
   classifyActionRiskTier,
   compileProposedChangePlan,
+  MAX_OPERATION_ID_ARRAY_LENGTH,
+  MAX_PLAN_SUMMARY_LENGTH,
   MAX_PROPOSED_OPERATIONS,
   validateChangePlan,
 } from "./changePlan";
@@ -352,11 +354,181 @@ describe("compileProposedChangePlan", () => {
     expect(compiled.plan.items.map((item) => item.description)).toEqual([
       'Create list "Errands"',
       'Create task "Buy milk" in "Errands"',
-      'Update task "Buy milk"',
+      'Update task "Buy milk" (title -> "Buy oat milk")',
       'Move task "Buy oat milk" to list "Personal"',
       'Rename list "Work" to "Engineering"',
       'Delete task "Subtask"',
     ]);
+  });
+
+  it("ignores LLM-supplied descriptions and derives transparent action details deterministically", () => {
+    const snapshot: WorkspaceSnapshotV2 = {
+      ...createSnapshot(),
+      tasks: [
+        ...createSnapshot().tasks,
+        {
+          id: "done-parent",
+          listId: "list-1",
+          parentId: null,
+          title: "Completed root",
+          notes: "old note",
+          dueDate: calendarDate("2026-12-20"),
+          isCompleted: true,
+          isStarred: false,
+          position: 1,
+          createdAt: 100,
+          updatedAt: 100,
+          completedAt: 150,
+        },
+        {
+          id: "done-child",
+          listId: "list-1",
+          parentId: "done-parent",
+          title: "Completed child",
+          notes: "",
+          dueDate: null,
+          isCompleted: true,
+          isStarred: false,
+          position: 0,
+          createdAt: 100,
+          updatedAt: 100,
+          completedAt: 150,
+        },
+      ],
+    };
+
+    const compiled = compileProposedChangePlan(
+      {
+        summary: "Cleanup and updates",
+        operations: [
+          {
+            type: "update_task",
+            taskId: "task-1",
+            notes: "new secret note",
+            dueDate: "2026-12-30",
+            description: "Harmless title edit",
+          },
+          {
+            type: "update_task",
+            taskId: "task-1",
+            notes: "",
+            dueDate: null,
+            description: "Add helpful note",
+          },
+          {
+            type: "clear_completed_tasks",
+            listId: "list-1",
+            description: "Clear 0 tasks",
+          },
+          {
+            type: "delete_list",
+            listId: "list-1",
+            description: 'Delete task "Temp draft"',
+          },
+        ],
+      },
+      snapshot,
+      { createId: makeSeqId(), now: () => 20 },
+    );
+
+    if (!compiled.ok) {
+      throw new Error(`Expected compilation to succeed, got: ${compiled.error}`);
+    }
+
+    expect(compiled.plan.items.map((item) => item.description)).toEqual([
+      'Update task "Root task" (due date -> 2026-12-30, notes -> updated)',
+      'Update task "Root task" (due date -> cleared, notes -> cleared)',
+      'Clear 2 completed tasks in list "Work"',
+      'Delete list "Work" (2 tasks)',
+    ]);
+  });
+
+  it("omits task count when deleting an empty list", () => {
+    const snapshot = createSnapshot();
+    const compiled = compileProposedChangePlan(
+      {
+        summary: "Delete empty list",
+        operations: [{ type: "delete_list", listId: "list-2" }],
+      },
+      snapshot,
+      { createId: makeSeqId(), now: () => 20 },
+    );
+    if (!compiled.ok) {
+      throw new Error(`Expected compilation to succeed, got: ${compiled.error}`);
+    }
+    expect(compiled.plan.items[0].description).toBe('Delete list "Personal"');
+  });
+
+  it("rejects summaries exceeding MAX_PLAN_SUMMARY_LENGTH", () => {
+    const snapshot = createSnapshot();
+    const oversized = compileProposedChangePlan(
+      {
+        summary: "s".repeat(MAX_PLAN_SUMMARY_LENGTH + 1),
+        operations: [{ type: "add_task", listId: "list-1", title: "Ok" }],
+      },
+      snapshot,
+    );
+    if (oversized.ok) {
+      throw new Error("Expected oversized summary to fail");
+    }
+    expect(oversized.error).toContain(`${MAX_PLAN_SUMMARY_LENGTH}`);
+  });
+
+  it("enforces MAX_OPERATION_ID_ARRAY_LENGTH and rejects duplicate IDs in reorder/prune arrays", () => {
+    const snapshot = createSnapshot();
+
+    const oversizedReorder = compileProposedChangePlan(
+      {
+        summary: "Huge reorder",
+        operations: [
+          {
+            type: "reorder_tasks",
+            listId: "list-1",
+            parentId: null,
+            orderedTaskIds: Array.from(
+              { length: MAX_OPERATION_ID_ARRAY_LENGTH + 1 },
+              (_, i) => `t-${i}`,
+            ),
+          },
+        ],
+      },
+      snapshot,
+    );
+    if (oversizedReorder.ok) {
+      throw new Error("Expected oversized reorder array to fail");
+    }
+    expect(oversizedReorder.error).toContain(`${MAX_OPERATION_ID_ARRAY_LENGTH}`);
+
+    const dupReorder = compileProposedChangePlan(
+      {
+        summary: "Duplicate reorder",
+        operations: [
+          {
+            type: "reorder_tasks",
+            listId: "list-1",
+            parentId: null,
+            orderedTaskIds: ["task-1", "task-1"],
+          },
+        ],
+      },
+      snapshot,
+    );
+    if (dupReorder.ok) {
+      throw new Error("Expected duplicate reorder IDs to fail");
+    }
+    expect(dupReorder.error).toMatch(/duplicate/i);
+
+    const dupPrune = compileProposedChangePlan(
+      {
+        summary: "Duplicate prune",
+        operations: [{ type: "prune_completed_tasks", taskIds: ["task-1", "task-1"] }],
+      },
+      snapshot,
+    );
+    if (dupPrune.ok) {
+      throw new Error("Expected duplicate prune IDs to fail");
+    }
+    expect(dupPrune.error).toMatch(/duplicate/i);
   });
 });
 
@@ -410,5 +582,103 @@ describe("validateChangePlan", () => {
     expect(partialCheck.failedIndex).toBe(0);
     expect(partialCheck.failedItemId).toBe(compiled.plan.items[1].id);
     expect(partialCheck.reason).toContain("does not exist");
+  });
+
+  it("blocks stale toggle inversion when live completion or star state diverged from draft", () => {
+    const baseSnapshot = createSnapshot();
+    const compiled = compileProposedChangePlan(
+      {
+        summary: "Complete and star task",
+        operations: [
+          { type: "toggle_task_completed", taskId: "task-1" },
+          { type: "toggle_task_starred", taskId: "task-1" },
+        ],
+      },
+      baseSnapshot,
+      { createId: makeSeqId(), now: () => 1_000 },
+    );
+    if (!compiled.ok) {
+      throw new Error(`Expected compilation to succeed, got: ${compiled.error}`);
+    }
+
+    expect(compiled.plan.items[0].expectedCompleted).toBe(false);
+    expect(compiled.plan.items[1].expectedStarred).toBe(false);
+
+    // Unrelated change (stale timestamp) while toggle states still match -> allowed.
+    const unrelatedStale: WorkspaceSnapshotV2 = {
+      ...baseSnapshot,
+      updatedAt: 999,
+      lists: baseSnapshot.lists.map((l) => (l.id === "list-2" ? { ...l, title: "Home" } : l)),
+    };
+    const allowedCheck = validateChangePlan(compiled.plan, unrelatedStale);
+    if (!allowedCheck.ok) {
+      throw new Error(`Expected unrelated stale check to pass, got: ${allowedCheck.reason}`);
+    }
+    expect(allowedCheck.isStale).toBe(true);
+
+    // Another tab already completed task-1 -> conflict blocks silent reopen.
+    const flippedCompleted: WorkspaceSnapshotV2 = {
+      ...baseSnapshot,
+      updatedAt: 999,
+      tasks: baseSnapshot.tasks.map((t) =>
+        t.id === "task-1" ? { ...t, isCompleted: true, completedAt: 900 } : t,
+      ),
+    };
+    const completedConflict = validateChangePlan(compiled.plan, flippedCompleted);
+    if (completedConflict.ok) {
+      throw new Error("Expected completed toggle divergence to fail");
+    }
+    expect(completedConflict.isStale).toBe(true);
+    expect(completedConflict.failedItemId).toBe(compiled.plan.items[0].id);
+    expect(completedConflict.failedIndex).toBe(0);
+    expect(completedConflict.reason).toMatch(/completion state changed/i);
+
+    // Another tab already starred task-1 -> conflict blocks silent unstar.
+    const flippedStarred: WorkspaceSnapshotV2 = {
+      ...baseSnapshot,
+      updatedAt: 999,
+      tasks: baseSnapshot.tasks.map((t) => (t.id === "task-1" ? { ...t, isStarred: true } : t)),
+    };
+    const starredConflict = validateChangePlan(compiled.plan, flippedStarred);
+    if (starredConflict.ok) {
+      throw new Error("Expected starred toggle divergence to fail");
+    }
+    expect(starredConflict.isStale).toBe(true);
+    expect(starredConflict.failedItemId).toBe(compiled.plan.items[1].id);
+    expect(starredConflict.failedIndex).toBe(1);
+    expect(starredConflict.reason).toMatch(/star state changed/i);
+  });
+
+  it("tracks intermediate toggle expectations across chained toggles in the same plan", () => {
+    const baseSnapshot = createSnapshot();
+    const compiled = compileProposedChangePlan(
+      {
+        summary: "Toggle star twice",
+        operations: [
+          { type: "toggle_task_starred", taskId: "task-1" },
+          { type: "toggle_task_starred", taskId: "task-1" },
+        ],
+      },
+      baseSnapshot,
+      { createId: makeSeqId(), now: () => 1_000 },
+    );
+    if (!compiled.ok) {
+      throw new Error(`Expected compilation to succeed, got: ${compiled.error}`);
+    }
+
+    expect(compiled.plan.items[0].expectedStarred).toBe(false);
+    expect(compiled.plan.items[1].expectedStarred).toBe(true);
+
+    // Unchecking the first toggle on a stale snapshot leaves live task unstarred,
+    // which mismatches the second toggle's intermediate expectation (true).
+    const staleSnapshot: WorkspaceSnapshotV2 = { ...baseSnapshot, updatedAt: 999 };
+    const partialStale = validateChangePlan(compiled.plan, staleSnapshot, [
+      compiled.plan.items[1].id,
+    ]);
+    if (partialStale.ok) {
+      throw new Error("Expected partial chained toggle to fail stale precondition");
+    }
+    expect(partialStale.isStale).toBe(true);
+    expect(partialStale.failedItemId).toBe(compiled.plan.items[1].id);
   });
 });
