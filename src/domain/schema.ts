@@ -1,5 +1,6 @@
 import { createId as defaultCreateId } from "../utils/id";
 import { isRecord } from "../utils/isRecord";
+import { pluralize } from "../utils/pluralize";
 import { isCalendarDate } from "./calendarDate";
 import {
   DEFAULT_LIST_TITLE,
@@ -152,10 +153,6 @@ export interface ParseWorkspaceDiagnosticsOptions {
 export interface ParsedWorkspaceDiagnostics {
   readonly snapshot: WorkspaceSnapshotV2 | null;
   readonly warnings: readonly string[];
-}
-
-function pluralize(count: number, singular: string, plural = `${singular}s`): string {
-  return count === 1 ? singular : plural;
 }
 
 interface ParsedListOutcome {
@@ -613,23 +610,4 @@ export function recoverWorkspace(
     snapshot: createEmptyWorkspace(options),
     source: "fresh",
   };
-}
-
-/**
- * Resolves a workspace snapshot from a raw v2 payload, falling back to a fresh workspace.
- */
-export function parseOrRecoverWorkspace(
-  input: { readonly v2Raw?: unknown },
-  options?: WorkspaceFactoryOptions,
-): ResolvedWorkspace {
-  const hasV2 = input.v2Raw !== undefined;
-
-  if (hasV2) {
-    const parsedV2 = parseWorkspaceSnapshotV2(input.v2Raw);
-    if (parsedV2) {
-      return { snapshot: parsedV2, source: "v2" };
-    }
-  }
-
-  return recoverWorkspace({ hasInvalidV2: hasV2 }, options);
 }

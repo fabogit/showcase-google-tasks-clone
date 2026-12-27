@@ -4,7 +4,7 @@ import { useCallback, useSyncExternalStore } from "react";
 export function useMediaQuery(query: string): boolean {
   const subscribe = useCallback(
     (onChange: () => void) => {
-      if (typeof window.matchMedia !== "function") {
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
         return () => {};
       }
       const mediaQueryList = window.matchMedia(query);
@@ -17,7 +17,10 @@ export function useMediaQuery(query: string): boolean {
   );
 
   const getSnapshot = useCallback(
-    () => typeof window.matchMedia === "function" && window.matchMedia(query).matches,
+    () =>
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia(query).matches,
     [query],
   );
 

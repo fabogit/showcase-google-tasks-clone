@@ -223,4 +223,58 @@ describe("useAiSettings", () => {
     unmount();
     expect(removeSpy).toHaveBeenCalledWith("storage", expect.any(Function));
   });
+
+  it("skips localStorage writes and preserves state identity on no-op patches", () => {
+    const { result } = renderHook(() => useAiSettings());
+    const initial = result.current[0];
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+
+    act(() => {
+      result.current[1]({
+        model: initial.model,
+        storageMode: initial.storageMode,
+        localTtl: initial.localTtl,
+        maxHistoryTurns: initial.maxHistoryTurns,
+      });
+    });
+
+    expect(result.current[0]).toBe(initial);
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    // Update to max bound, then send another value that clamps to the same bound.
+    act(() => {
+      result.current[1]({ maxHistoryTurns: 20 });
+    });
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    const atMax = result.current[0];
+    setItemSpy.mockClear();
+
+    act(() => {
+      result.current[1]({ maxHistoryTurns: 99 });
+    });
+    expect(result.current[0]).toBe(atMax);
+    expect(setItemSpy).not.toHaveBeenCalled();
+  });
+
+  it("preserves state identity on identical cross-tab storage payloads", () => {
+    const { result } = renderHook(() => useAiSettings());
+    const initial = result.current[0];
+
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: AI_SETTINGS_STORAGE_KEY,
+          newValue: JSON.stringify(initial),
+        }),
+      );
+    });
+
+    expect(result.current[0]).toBe(initial);
+
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: null, newValue: null }));
+    });
+
+    expect(result.current[0]).toBe(initial);
+  });
 });

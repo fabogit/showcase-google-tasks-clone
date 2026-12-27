@@ -1,6 +1,7 @@
 import { todayCalendarDate, type CalendarDate } from "../domain/calendarDate";
 import type { WorkspaceSnapshotV2 } from "../domain/types";
 import type { ChangePlan } from "./changePlan";
+import { DEFAULT_MAX_HISTORY_TURNS } from "./constants";
 import { AGENT_TOOL_DECLARATIONS, executeAgentTool } from "./tools";
 import {
   AgentTransportError,
@@ -13,7 +14,7 @@ import {
 export const MAX_TOOL_ROUNDS = 5;
 export const MAX_TOOL_CALLS_PER_ROUND = 10;
 export const MAX_TOTAL_TOOL_CALLS_PER_TURN = 25;
-export const DEFAULT_MAX_HISTORY_TURNS = 10;
+export { DEFAULT_MAX_HISTORY_TURNS };
 
 export interface ToolActivityEvent {
   readonly callId: string;

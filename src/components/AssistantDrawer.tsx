@@ -30,12 +30,13 @@ import type { WorkspaceSnapshotV2 } from "../domain/types";
 import type { BatchableWorkspaceAction } from "../domain/workspaceReducer";
 import type { AiSettings } from "../hooks/useAiSettings";
 import { useMediaQuery } from "../hooks/useMediaQuery";
+import { MOBILE_DRAWER_MEDIA_QUERY } from "../utils/breakpoints";
 import { createId } from "../utils/id";
+import { pluralize } from "../utils/pluralize";
 import { CloseIcon, RefreshIcon, SendIcon, SettingsIcon, SparklesIcon, StopIcon } from "./Icons";
 import { StagedDiffCard } from "./StagedDiffCard";
 
-/** Must match the `@media (max-width: 840px)` drawer breakpoint in App.css. */
-const MOBILE_DRAWER_MEDIA_QUERY = "(max-width: 840px)";
+const FEED_PIN_THRESHOLD_PX = 80;
 
 export interface AssistantChatMessage {
   readonly id: string;
@@ -166,6 +167,21 @@ async function executeAgentTurnSafely(request: RunAgentTurnRequest): Promise<Tur
   }
 }
 
+function clearPendingStreamRefs(
+  streamRafRef: RefObject<number | null>,
+  streamTextRef: RefObject<string>,
+  pendingStreamDeltaRef: RefObject<string>,
+): void {
+  if (streamRafRef.current !== null) {
+    if (typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(streamRafRef.current);
+    }
+    streamRafRef.current = null;
+  }
+  streamTextRef.current = "";
+  pendingStreamDeltaRef.current = "";
+}
+
 /**
  * Lazy-loaded AI Assistant drawer providing transparent BYOK onboarding,
  * streaming Two-Phase Gemini conversations, live tool activity indicators,
@@ -193,15 +209,19 @@ export function AssistantDrawer({
   sessionEpoch = 0,
 }: AssistantDrawerProps): ReactElement {
   const isMobile = useMediaQuery(MOBILE_DRAWER_MEDIA_QUERY);
-  const drawerRef = useRef<HTMLDialogElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const configureButtonRef = useRef<HTMLButtonElement>(null);
+  const feedRef = useRef<HTMLDivElement>(null);
   const feedEndRef = useRef<HTMLDivElement>(null);
+  const isFeedPinnedRef = useRef(true);
   const abortControllerRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef(0);
   const mountedRef = useRef(true);
   const didInitialFocusRef = useRef(false);
   const prevSessionRef = useRef({ sessionEpoch, keyStore, hasKey: keyStoreState.hasKey });
+  const streamTextRef = useRef("");
+  const pendingStreamDeltaRef = useRef("");
+  const streamRafRef = useRef<number | null>(null);
 
   const [inputValue, setInputValue] = useState("");
   const [isRunning, setIsRunning] = useState(false);
@@ -213,6 +233,48 @@ export function AssistantDrawer({
   const activeTransport = transport ?? defaultTransport;
   const modelConfig = GEMINI_MODEL_CONFIGS[aiSettings.model];
 
+  const cancelStreamFlush = () => {
+    if (streamRafRef.current !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(streamRafRef.current);
+      }
+      streamRafRef.current = null;
+    }
+  };
+
+  const resetStreamBuffer = () => {
+    clearPendingStreamRefs(streamRafRef, streamTextRef, pendingStreamDeltaRef);
+    setStreamingText("");
+  };
+
+  const flushPendingStreamDelta = () => {
+    cancelStreamFlush();
+    if (pendingStreamDeltaRef.current.length === 0) {
+      return;
+    }
+    streamTextRef.current += pendingStreamDeltaRef.current;
+    pendingStreamDeltaRef.current = "";
+    setStreamingText(streamTextRef.current);
+  };
+
+  const scheduleStreamDelta = (delta: string) => {
+    pendingStreamDeltaRef.current += delta;
+    if (typeof requestAnimationFrame !== "function") {
+      flushPendingStreamDelta();
+      return;
+    }
+    if (streamRafRef.current !== null) {
+      return;
+    }
+    streamRafRef.current = requestAnimationFrame(() => {
+      streamRafRef.current = null;
+      if (!mountedRef.current) {
+        return;
+      }
+      flushPendingStreamDelta();
+    });
+  };
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -220,6 +282,7 @@ export function AssistantDrawer({
       requestIdRef.current += 1;
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
+      clearPendingStreamRefs(streamRafRef, streamTextRef, pendingStreamDeltaRef);
     };
   }, []);
 
@@ -235,6 +298,7 @@ export function AssistantDrawer({
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
       if (epochChanged || storeChanged || keyLost) {
+        clearPendingStreamRefs(streamRafRef, streamTextRef, pendingStreamDeltaRef);
         setIsRunning(false);
         setStreamingText("");
         setToolActivity(null);
@@ -270,8 +334,19 @@ export function AssistantDrawer({
   }, [isSettingsOpen, onClose, returnFocusRef]);
 
   useEffect(() => {
-    feedEndRef.current?.scrollIntoView?.({ block: "end" });
+    if (isFeedPinnedRef.current) {
+      feedEndRef.current?.scrollIntoView?.({ block: "end" });
+    }
   }, [messages.length, streamingText, stagedPlan]);
+
+  const handleFeedScroll = () => {
+    const el = feedRef.current;
+    if (!el) {
+      return;
+    }
+    isFeedPinnedRef.current =
+      el.scrollHeight - el.scrollTop - el.clientHeight <= FEED_PIN_THRESHOLD_PX;
+  };
 
   const closeAndReturnFocus = () => {
     onClose();
@@ -286,8 +361,9 @@ export function AssistantDrawer({
     requestIdRef.current += 1;
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
+    resetStreamBuffer();
+    isFeedPinnedRef.current = true;
     setIsRunning(false);
-    setStreamingText("");
     setToolActivity(null);
     setErrorBanner(null);
     setInputValue("");
@@ -299,7 +375,7 @@ export function AssistantDrawer({
 
   const submitPrompt = async (rawPrompt: string) => {
     const prompt = rawPrompt.trim();
-    if (prompt.length === 0 || isRunning) {
+    if (prompt.length === 0 || isRunning || abortControllerRef.current !== null) {
       return;
     }
 
@@ -320,10 +396,11 @@ export function AssistantDrawer({
       role: "user",
       text: prompt,
     };
+    isFeedPinnedRef.current = true;
+    resetStreamBuffer();
     onMessagesChange((prev) => [...prev, userMessage]);
     setInputValue("");
     setErrorBanner(null);
-    setStreamingText("");
     setToolActivity(null);
     setIsRunning(true);
 
@@ -340,7 +417,7 @@ export function AssistantDrawer({
         if (!mountedRef.current || requestIdRef.current !== requestId) {
           return;
         }
-        setStreamingText((prev) => prev + delta);
+        scheduleStreamDelta(delta);
       },
       onToolActivity: (event) => {
         if (!mountedRef.current || requestIdRef.current !== requestId) {
@@ -355,9 +432,9 @@ export function AssistantDrawer({
     }
 
     abortControllerRef.current = null;
+    resetStreamBuffer();
     setIsRunning(false);
     setToolActivity(null);
-    setStreamingText("");
 
     if (!outcome.ok) {
       setErrorBanner(formatAgentErrorMessage(outcome.error, apiKey));
@@ -426,7 +503,7 @@ export function AssistantDrawer({
     const notice: AssistantChatMessage = {
       id: createId(),
       role: "system",
-      text: `Applied "${summary}" (${count} change${count === 1 ? "" : "s"}). Use Undo to revert.`,
+      text: `Applied "${summary}" (${count} ${pluralize(count, "change")}). Use Undo to revert.`,
     };
     onMessagesChange((prev) => [...prev, notice]);
   };
@@ -456,7 +533,6 @@ export function AssistantDrawer({
       ) : null}
 
       <dialog
-        ref={drawerRef}
         open
         className="assistant-drawer"
         aria-label="AI Assistant"
@@ -556,7 +632,12 @@ export function AssistantDrawer({
               ))}
             </div>
 
-            <div className="assistant-feed" aria-label="Conversation">
+            <div
+              ref={feedRef}
+              className="assistant-feed"
+              aria-label="Conversation"
+              onScroll={handleFeedScroll}
+            >
               {messages.length === 0 && !isRunning && stagedPlan === null && !errorBanner ? (
                 <p className="assistant-empty">
                   Ask the assistant to summarize your tasks, brainstorm next steps, or propose

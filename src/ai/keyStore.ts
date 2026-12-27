@@ -77,7 +77,7 @@ interface ParsedLocalRecord {
   readonly ttl: LocalKeyTtl;
 }
 
-function isLocalKeyTtl(value: unknown): value is LocalKeyTtl {
+export function isLocalKeyTtl(value: unknown): value is LocalKeyTtl {
   return value === "24h" || value === "7d" || value === "30d";
 }
 
@@ -339,6 +339,9 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
     if (mode === "session") {
       const outcome = readSessionRecord();
       if (outcome.status === "hit") {
+        if (memoryKey !== null && memoryKey !== outcome.record.apiKey) {
+          keyVersion += 1;
+        }
         memoryKey = outcome.record.apiKey;
         memoryExpiresAt = null;
         persistedInActiveTier = true;
@@ -358,6 +361,9 @@ export function createKeyStore(options: KeyStoreOptions = {}): KeyStore {
 
     const outcome = readLocalRecord();
     if (outcome.status === "hit") {
+      if (memoryKey !== null && memoryKey !== outcome.record.apiKey) {
+        keyVersion += 1;
+      }
       memoryKey = outcome.record.apiKey;
       memoryExpiresAt = outcome.record.expiresAt;
       ttl = outcome.record.ttl;

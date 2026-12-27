@@ -11,14 +11,12 @@ import {
 import { selectSidebarCounts } from "../domain/selectors";
 import { MAX_LIST_TITLE_LENGTH, type TaskEntity, type TaskListEntity } from "../domain/types";
 import { useMediaQuery } from "../hooks/useMediaQuery";
+import { MOBILE_DRAWER_MEDIA_QUERY } from "../utils/breakpoints";
 import { EditIcon, ListIcon, PlusIcon, StarIcon, TrashIcon } from "./Icons";
 
 export type SidebarActiveView =
   | { readonly kind: "list"; readonly listId: string }
   | { readonly kind: "starred" };
-
-/** Must match the `@media (max-width: 840px)` drawer breakpoint in App.css. */
-const MOBILE_DRAWER_MEDIA_QUERY = "(max-width: 840px)";
 
 interface SidebarProps {
   readonly lists: readonly TaskListEntity[];
@@ -149,7 +147,7 @@ export function Sidebar({
 
   return (
     <>
-      {isOpen ? (
+      {isDrawerOpen ? (
         <button
           type="button"
           className="sidebar-scrim open"

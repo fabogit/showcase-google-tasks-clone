@@ -242,6 +242,29 @@ export function selectListTaskGroups(
   };
 }
 
+function filterAndSortSearchTasks(
+  tasks: readonly TaskEntity[],
+  normalizedQuery: string,
+): TaskEntity[] {
+  return tasks
+    .filter((task) => matchesSearchQuery(task, normalizedQuery))
+    .slice()
+    .sort((a, b) => {
+      if (a.isCompleted !== b.isCompleted) {
+        return a.isCompleted ? 1 : -1;
+      }
+      return b.updatedAt - a.updatedAt;
+    });
+}
+
+export function selectGlobalSearchTasks(tasks: readonly TaskEntity[], query: string): TaskEntity[] {
+  const normalizedQuery = query.trim().toLowerCase();
+  if (!normalizedQuery) {
+    return [];
+  }
+  return filterAndSortSearchTasks(tasks, normalizedQuery);
+}
+
 export function selectGlobalSearchResults(
   tasks: readonly TaskEntity[],
   lists: readonly TaskListEntity[],
@@ -257,17 +280,8 @@ export function selectGlobalSearchResults(
     listTitleById.set(list.id, list.title);
   }
 
-  return tasks
-    .filter((task) => matchesSearchQuery(task, normalizedQuery))
-    .slice()
-    .sort((a, b) => {
-      if (a.isCompleted !== b.isCompleted) {
-        return a.isCompleted ? 1 : -1;
-      }
-      return b.updatedAt - a.updatedAt;
-    })
-    .map((task) => ({
-      task,
-      listTitle: listTitleById.get(task.listId) ?? "Tasks",
-    }));
+  return filterAndSortSearchTasks(tasks, normalizedQuery).map((task) => ({
+    task,
+    listTitle: listTitleById.get(task.listId) ?? "Tasks",
+  }));
 }

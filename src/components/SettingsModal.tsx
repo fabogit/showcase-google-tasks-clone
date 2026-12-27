@@ -3,14 +3,12 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
   type ChangeEvent,
   type FormEvent,
   type ReactElement,
   type RefObject,
 } from "react";
 import { createKeyStore, type KeyStore, type KeyStoreState } from "../ai/keyStore";
-import { isGeminiModelId } from "../ai/transport";
 import {
   MAX_IMPORT_BYTES,
   exportWorkspaceBackup,
@@ -21,30 +19,35 @@ import { selectPrunableCompletedTasks, type PruningPolicy } from "../domain/prun
 import type { WorkspaceSnapshotV2 } from "../domain/types";
 import {
   DEFAULT_AI_SETTINGS,
-  MAX_AI_HISTORY_TURNS,
-  MIN_AI_HISTORY_TURNS,
   clampHistoryTurns,
   isApiKeyStorageMode,
   isLocalKeyTtl,
   type AiSettings,
   type AiSettingsPatch,
 } from "../hooks/useAiSettings";
-import { isThemePreference, type ThemePreference } from "../hooks/useTheme";
-import {
-  PRUNING_POLICY_STORAGE_KEY,
-  THEME_STORAGE_KEY,
-  WORKSPACE_V2_STORAGE_KEY,
-} from "../storage/storageKeys";
+import { useStorageUsage } from "../hooks/useStorageUsage";
+import type { ThemePreference } from "../hooks/useTheme";
 import {
   deleteAllBackups,
   deleteBackupKey,
-  inspectStorageUsage,
   readBackupPayload,
-  type StorageUsageSnapshot,
 } from "../storage/storageMaintenance";
 import type { PersistenceStatus } from "../storage/TaskRepository";
 import { APP_COMMIT_SHA, APP_VERSION, formatAppVersion } from "../utils/appVersion";
-import { CloseIcon, DownloadIcon, TrashIcon } from "./Icons";
+import { CloseIcon } from "./Icons";
+import { AiAssistantSection } from "./settings/AiAssistantSection";
+import { AppearanceSection } from "./settings/AppearanceSection";
+import { CleanupSection } from "./settings/CleanupSection";
+import { DataBackupSection } from "./settings/DataBackupSection";
+import { StorageUsageSection } from "./settings/StorageUsageSection";
+import {
+  DEFAULT_PRUNING_DAYS,
+  DEFAULT_PRUNING_GROUPS,
+  downloadJsonFile,
+  readFileTextSafe,
+  sanitizeDownloadFilename,
+  type PendingImportPreview,
+} from "./settings/shared";
 
 export interface SettingsModalProps {
   readonly themePreference: ThemePreference;
@@ -72,18 +75,6 @@ export interface SettingsModalProps {
   readonly appCommitSha?: string | null;
 }
 
-interface PendingImportPreview {
-  readonly fileName: string;
-  readonly snapshot: WorkspaceSnapshotV2;
-  readonly warnings: readonly string[];
-  readonly exportedAt: string | null;
-}
-
-const PRUNING_DAY_PRESETS: readonly number[] = [7, 30, 90, 365];
-const PRUNING_GROUP_PRESETS: readonly number[] = [20, 50, 100, 200];
-const DEFAULT_PRUNING_DAYS = 30;
-const DEFAULT_PRUNING_GROUPS = 50;
-
 const FOCUSABLE_SELECTOR = [
   'button:not(:disabled):not([tabindex="-1"])',
   '[href]:not([tabindex="-1"])',
@@ -95,194 +86,11 @@ const FOCUSABLE_SELECTOR = [
 
 const defaultNow = (): number => Date.now();
 
-function areUsageSnapshotsEqual(a: StorageUsageSnapshot, b: StorageUsageSnapshot): boolean {
-  if (
-    a.available !== b.available ||
-    a.workspaceBytes !== b.workspaceBytes ||
-    a.themeBytes !== b.themeBytes ||
-    a.pruningPolicyBytes !== b.pruningPolicyBytes ||
-    a.totalBackupBytes !== b.totalBackupBytes ||
-    a.totalBytes !== b.totalBytes ||
-    a.backups.length !== b.backups.length
-  ) {
-    return false;
-  }
-  return a.backups.every((entry, index) => {
-    const other = b.backups[index];
-    return (
-      entry.key === other.key &&
-      entry.timestamp === other.timestamp &&
-      entry.sequence === other.sequence &&
-      entry.bytes === other.bytes
-    );
-  });
-}
-
-interface StorageUsageStore {
-  readonly subscribe: (listener: () => void) => () => void;
-  readonly getSnapshot: () => StorageUsageSnapshot;
-  readonly refresh: () => void;
-  readonly syncVersion: (version: number) => void;
-}
-
-/**
- * External store bridging `localStorage` usage inspection with React via `useSyncExternalStore`.
- * Keeps `SettingsModal` free of synchronous `setState` inside `useEffect` (React Compiler friendly).
- */
-function createStorageUsageStore(storage?: Storage | null): StorageUsageStore {
-  let snapshot = inspectStorageUsage(storage);
-  let lastVersion: number | null = null;
-  const listeners = new Set<() => void>();
-
-  const emitIfChanged = () => {
-    const next = inspectStorageUsage(storage);
-    if (!areUsageSnapshotsEqual(snapshot, next)) {
-      snapshot = next;
-      for (const listener of listeners) {
-        listener();
-      }
-    }
-  };
-
-  const handleStorageEvent = () => {
-    emitIfChanged();
-  };
-
-  return {
-    subscribe: (listener) => {
-      listeners.add(listener);
-      if (listeners.size === 1 && typeof window !== "undefined") {
-        window.addEventListener("storage", handleStorageEvent);
-      }
-      return () => {
-        listeners.delete(listener);
-        if (listeners.size === 0 && typeof window !== "undefined") {
-          window.removeEventListener("storage", handleStorageEvent);
-        }
-      };
-    },
-    getSnapshot: () => snapshot,
-    refresh: () => {
-      emitIfChanged();
-    },
-    syncVersion: (version) => {
-      if (lastVersion === version) {
-        return;
-      }
-      lastVersion = version;
-      emitIfChanged();
-    },
-  };
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) {
-    return `${bytes} B`;
-  }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
-  }
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function formatBackupTimestamp(timestamp: number | null): string {
-  if (timestamp === null) {
-    return "Unknown date";
-  }
-  const date = new Date(timestamp);
-  if (Number.isNaN(date.getTime())) {
-    return "Unknown date";
-  }
-  return date.toLocaleString();
-}
-
-function formatIsoTimestamp(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
-    return iso;
-  }
-  return date.toLocaleString();
-}
-
-function sanitizeDownloadFilename(backupKey: string): string {
-  const safeBase = backupKey.replace(/[^a-zA-Z0-9._-]/g, "_");
-  return `${safeBase}.json`;
-}
-
-/**
- * Triggers a JSON download with automatic object URL cleanup.
- * Kept outside React components because React Compiler does not analyze `try`/`finally` without `catch`.
- */
-function downloadJsonFile(filename: string, payload: string): boolean {
-  if (
-    typeof document === "undefined" ||
-    typeof URL === "undefined" ||
-    typeof URL.createObjectURL !== "function" ||
-    typeof URL.revokeObjectURL !== "function"
-  ) {
-    return false;
-  }
-
-  let objectUrl: string | null = null;
-  try {
-    const blob = new Blob([payload], { type: "application/json" });
-    objectUrl = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = objectUrl;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (objectUrl !== null) {
-      URL.revokeObjectURL(objectUrl);
-    }
-  }
-}
-
-async function readFileTextSafe(file: File): Promise<string | null> {
-  try {
-    return await file.text();
-  } catch {
-    return null;
-  }
-}
-
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   const candidates = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
   return candidates.filter(
     (element) => !element.hasAttribute("hidden") && element.closest("[hidden], [inert]") === null,
   );
-}
-
-function pluralize(count: number, singular: string, plural = `${singular}s`): string {
-  return count === 1 ? singular : plural;
-}
-
-function buildPresetOptions(presets: readonly number[], current: number): number[] {
-  if (presets.includes(current)) {
-    return [...presets];
-  }
-  return [...presets, current].sort((a, b) => a - b);
-}
-
-function formatKeyStatusBadge(state: KeyStoreState): string {
-  if (!state.hasKey) {
-    return "Not configured";
-  }
-  if (state.mode === "session") {
-    return "Session only";
-  }
-  if (state.mode === "memory") {
-    return "Memory only";
-  }
-  if (state.expiresAt !== null) {
-    return `Saved locally · expires ${formatBackupTimestamp(state.expiresAt)}`;
-  }
-  return "Saved locally";
 }
 
 /**
@@ -329,8 +137,7 @@ export function SettingsModal({
   const mountedRef = useRef(true);
   const importReadIdRef = useRef(0);
 
-  const usageStore = useMemo(() => createStorageUsageStore(storage), [storage]);
-  const usage = useSyncExternalStore(usageStore.subscribe, usageStore.getSnapshot);
+  const { usage, refreshUsage } = useStorageUsage(storage, persistVersion);
 
   const [fallbackKeyStore] = useState<KeyStore | null>(() => (keyStore ? null : createKeyStore()));
   const effectiveKeyStore = keyStore ?? fallbackKeyStore;
@@ -401,10 +208,6 @@ export function SettingsModal({
       mountedRef.current = false;
     };
   }, [initialFocusSection]);
-
-  useEffect(() => {
-    usageStore.syncVersion(persistVersion);
-  }, [usageStore, persistVersion]);
 
   useEffect(() => {
     if (!showResetConfirm && shouldRefocusResetTriggerRef.current) {
@@ -591,7 +394,7 @@ export function SettingsModal({
     setPendingImport(null);
     setDataError(null);
     onImportWorkspace(snapshot);
-    usageStore.refresh();
+    refreshUsage();
   };
 
   const handlePruningModeChange = (mode: string) => {
@@ -611,7 +414,19 @@ export function SettingsModal({
       return;
     }
     setPreviewNow(now());
-    usageStore.refresh();
+    refreshUsage();
+  };
+
+  const handlePruningDaysChange = (days: number) => {
+    onPruningPolicyChange({ mode: "olderThanDays", days });
+    setPreviewNow(now());
+    refreshUsage();
+  };
+
+  const handlePruningGroupsChange = (maxCompletedGroups: number) => {
+    onPruningPolicyChange({ mode: "keepLatest", maxCompletedGroups });
+    setPreviewNow(now());
+    refreshUsage();
   };
 
   const handlePruneNow = () => {
@@ -623,14 +438,14 @@ export function SettingsModal({
     pruningModeSelectRef.current?.focus();
     onPruneCompleted(pruningPreview.eligibleTaskIds);
     setPreviewNow(now());
-    usageStore.refresh();
+    refreshUsage();
   };
 
   const handleDownloadBackup = (backupKey: string) => {
     setActionError(null);
     const payload = readBackupPayload(backupKey, storage);
     if (payload === null) {
-      usageStore.refresh();
+      refreshUsage();
       return;
     }
     const started = downloadJsonFile(sanitizeDownloadFilename(backupKey), payload);
@@ -646,7 +461,7 @@ export function SettingsModal({
     setActionError(null);
     shouldRecoverFocusRef.current = true;
     deleteBackupKey(backupKey, storage);
-    usageStore.refresh();
+    refreshUsage();
   };
 
   const handleDeleteAllBackups = () => {
@@ -659,7 +474,7 @@ export function SettingsModal({
     closeButtonRef.current?.focus();
     shouldRecoverFocusRef.current = true;
     deleteAllBackups(storage);
-    usageStore.refresh();
+    refreshUsage();
   };
 
   const applyAiSettingsPatch = (patch: AiSettingsPatch) => {
@@ -759,6 +574,20 @@ export function SettingsModal({
     setHistoryDraft(null);
   };
 
+  const handleOpenResetConfirm = () => {
+    importReadIdRef.current += 1;
+    setActionError(null);
+    setDataError(null);
+    setPendingImport(null);
+    setIsConfirmingReset(true);
+  };
+
+  const handleCancelResetConfirm = () => {
+    shouldRefocusResetTriggerRef.current = true;
+    setIsConfirmingReset(false);
+    setActionError(null);
+  };
+
   const handleConfirmReset = async () => {
     if (!canResetData || isResettingRef.current) {
       return;
@@ -776,8 +605,11 @@ export function SettingsModal({
       didReset = false;
     }
     isResettingRef.current = false;
+    if (!mountedRef.current) {
+      return;
+    }
     setIsResetting(false);
-    usageStore.refresh();
+    refreshUsage();
 
     if (didReset) {
       setApiKeyDraft("");
@@ -829,550 +661,73 @@ export function SettingsModal({
         </div>
 
         <div className="settings-modal-body">
-          <section className="settings-modal-section" aria-labelledby="settings-appearance-heading">
-            <h3 id="settings-appearance-heading">Appearance</h3>
-            <div className="settings-row">
-              <label htmlFor="settings-theme-select">Theme</label>
-              <select
-                id="settings-theme-select"
-                className="settings-select"
-                value={themePreference}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  if (isThemePreference(value)) {
-                    onThemePreferenceChange(value);
-                    usageStore.refresh();
-                  }
-                }}
-              >
-                <option value="system">System</option>
-                <option value="light">Light</option>
-                <option value="dark">Dark</option>
-              </select>
-            </div>
-          </section>
+          <AppearanceSection
+            themePreference={themePreference}
+            onThemePreferenceChange={onThemePreferenceChange}
+            onRefreshUsage={refreshUsage}
+          />
 
-          <section
-            className="settings-modal-section"
-            aria-labelledby="settings-data-backup-heading"
-          >
-            <h3 id="settings-data-backup-heading">Data &amp; Backup</h3>
-            <p className="settings-section-note">
-              Export your workspace as a schema v2 JSON backup, or import a backup file (max 4 MB,
-              up to 200 lists and 10,000 tasks; legacy v1 arrays are not supported). Importing
-              replaces the current workspace with one-click Undo.
-            </p>
+          <DataBackupSection
+            isResetting={isResetting}
+            canImport={canImport}
+            importDisabledReason={importDisabledReason}
+            dataError={dataError}
+            pendingImport={pendingImport}
+            importTriggerRef={importTriggerRef}
+            fileInputRef={fileInputRef}
+            onExportWorkspace={handleExportWorkspace}
+            onFileChange={handleFileChange}
+            onCancelImport={handleCancelImport}
+            onConfirmImport={handleConfirmImport}
+          />
 
-            <div className="settings-actions-row">
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={handleExportWorkspace}
-                disabled={isResetting}
-              >
-                Export JSON
-              </button>
-              <button
-                ref={importTriggerRef}
-                type="button"
-                className="btn-secondary"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={isResetting}
-              >
-                Import JSON
-              </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="application/json,.json"
-                hidden
-                disabled={isResetting}
-                aria-label="Import backup JSON file"
-                onChange={handleFileChange}
-              />
-            </div>
+          <CleanupSection
+            pruningPolicy={pruningPolicy}
+            pruningPreview={pruningPreview}
+            canPrune={canPrune}
+            pruningModeSelectRef={pruningModeSelectRef}
+            onPruningModeChange={handlePruningModeChange}
+            onPruningDaysChange={handlePruningDaysChange}
+            onPruningGroupsChange={handlePruningGroupsChange}
+            onPruneNow={handlePruneNow}
+          />
 
-            {dataError ? (
-              <div className="settings-notice settings-notice--error" role="alert">
-                {dataError}
-              </div>
-            ) : null}
+          <AiAssistantSection
+            effectiveAiSettings={effectiveAiSettings}
+            effectiveKeyState={effectiveKeyState}
+            apiKeyInputRef={apiKeyInputRef}
+            apiKeyDraft={apiKeyDraft}
+            showApiKey={showApiKey}
+            aiKeyError={aiKeyError}
+            aiKeyFeedback={aiKeyFeedback}
+            historyDraft={historyDraft}
+            onApiKeyDraftChange={setApiKeyDraft}
+            onToggleShowApiKey={() => setShowApiKey((prev) => !prev)}
+            onSaveApiKey={handleSaveApiKey}
+            onClearApiKey={handleClearApiKey}
+            onApplyAiSettingsPatch={applyAiSettingsPatch}
+            onStorageModeChange={handleAiStorageModeChange}
+            onLocalTtlChange={handleAiLocalTtlChange}
+            onHistoryTurnsChange={handleHistoryTurnsChange}
+            onHistoryTurnsBlur={handleHistoryTurnsBlur}
+          />
 
-            {pendingImport ? (
-              <section className="settings-import-preview" aria-label="Import backup preview">
-                <p className="settings-import-summary">
-                  {canImport ? "Ready to import" : "Backup preview for"}{" "}
-                  <strong>{pendingImport.fileName}</strong>: {pendingImport.snapshot.lists.length}{" "}
-                  {pluralize(pendingImport.snapshot.lists.length, "list")} and{" "}
-                  {pendingImport.snapshot.tasks.length}{" "}
-                  {pluralize(pendingImport.snapshot.tasks.length, "task")}.
-                </p>
-                {pendingImport.exportedAt ? (
-                  <p className="settings-section-note">
-                    Exported on {formatIsoTimestamp(pendingImport.exportedAt)}.
-                  </p>
-                ) : (
-                  <p className="settings-section-note">Raw schema v2 snapshot (no export date).</p>
-                )}
-
-                {pendingImport.warnings.length > 0 ? (
-                  <div className="settings-notice settings-notice--warning">
-                    <strong>Adjustments that will be applied:</strong>
-                    <ul className="settings-import-warnings">
-                      {pendingImport.warnings.map((warning) => (
-                        <li key={warning}>{warning}</li>
-                      ))}
-                    </ul>
-                  </div>
-                ) : null}
-
-                {importDisabledReason ? (
-                  <p id="settings-import-disabled-note" className="settings-protected-note">
-                    {importDisabledReason}
-                  </p>
-                ) : null}
-
-                <div className="settings-confirm-actions">
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={handleCancelImport}
-                    disabled={isResetting}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={handleConfirmImport}
-                    disabled={!canImport}
-                    aria-describedby={
-                      importDisabledReason ? "settings-import-disabled-note" : undefined
-                    }
-                  >
-                    Confirm import
-                  </button>
-                </div>
-              </section>
-            ) : null}
-          </section>
-
-          <section className="settings-modal-section" aria-labelledby="settings-cleanup-heading">
-            <h3 id="settings-cleanup-heading">Cleanup</h3>
-            <p className="settings-section-note">
-              Assist-only pruning for completed task groups across all lists. Tasks are never
-              removed automatically, and pruning supports one-click Undo.
-            </p>
-
-            <div className="settings-row">
-              <label htmlFor="settings-pruning-mode-select">Pruning rule</label>
-              <select
-                ref={pruningModeSelectRef}
-                id="settings-pruning-mode-select"
-                className="settings-select"
-                value={pruningPolicy.mode}
-                onChange={(event) => handlePruningModeChange(event.target.value)}
-              >
-                <option value="off">Off</option>
-                <option value="olderThanDays">Older than N days</option>
-                <option value="keepLatest">Keep latest N completed groups</option>
-              </select>
-            </div>
-
-            {pruningPolicy.mode === "olderThanDays" ? (
-              <div className="settings-row">
-                <label htmlFor="settings-pruning-days-select">Age threshold</label>
-                <select
-                  id="settings-pruning-days-select"
-                  className="settings-select"
-                  value={pruningPolicy.days}
-                  onChange={(event) => {
-                    const days = Number(event.target.value);
-                    onPruningPolicyChange({ mode: "olderThanDays", days });
-                    setPreviewNow(now());
-                    usageStore.refresh();
-                  }}
-                >
-                  {buildPresetOptions(PRUNING_DAY_PRESETS, pruningPolicy.days).map((days) => (
-                    <option key={days} value={days}>
-                      {days} {pluralize(days, "day")}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : null}
-
-            {pruningPolicy.mode === "keepLatest" ? (
-              <div className="settings-row">
-                <label htmlFor="settings-pruning-groups-select">Groups to keep</label>
-                <select
-                  id="settings-pruning-groups-select"
-                  className="settings-select"
-                  value={pruningPolicy.maxCompletedGroups}
-                  onChange={(event) => {
-                    const maxCompletedGroups = Number(event.target.value);
-                    onPruningPolicyChange({ mode: "keepLatest", maxCompletedGroups });
-                    setPreviewNow(now());
-                    usageStore.refresh();
-                  }}
-                >
-                  {buildPresetOptions(PRUNING_GROUP_PRESETS, pruningPolicy.maxCompletedGroups).map(
-                    (groups) => (
-                      <option key={groups} value={groups}>
-                        {groups} {pluralize(groups, "group")}
-                      </option>
-                    ),
-                  )}
-                </select>
-              </div>
-            ) : null}
-
-            <div className="settings-cleanup-preview">
-              <p className="settings-section-note">
-                {pruningPolicy.mode === "off"
-                  ? "Choose a pruning rule above to preview completed tasks eligible for removal."
-                  : pruningPreview.eligibleTaskCount === 0
-                    ? "No completed tasks match the current cleanup rule."
-                    : `${pruningPreview.eligibleGroupCount} completed ${pluralize(pruningPreview.eligibleGroupCount, "group")} (${pruningPreview.eligibleTaskCount} ${pluralize(pruningPreview.eligibleTaskCount, "task")}) eligible for pruning.`}
-              </p>
-              {pruningPreview.protectedSubtaskCount > 0 ? (
-                <p className="settings-protected-note">
-                  {pruningPreview.protectedSubtaskCount} completed{" "}
-                  {pluralize(pruningPreview.protectedSubtaskCount, "subtask")} under active parents
-                  or protected groups will not be pruned.
-                </p>
-              ) : null}
-              <div>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={handlePruneNow}
-                  disabled={
-                    pruningPolicy.mode === "off" ||
-                    pruningPreview.eligibleTaskCount === 0 ||
-                    !canPrune
-                  }
-                >
-                  Prune now
-                </button>
-              </div>
-            </div>
-          </section>
-
-          <section className="settings-modal-section" aria-labelledby="settings-ai-heading">
-            <div className="settings-subsection-header">
-              <h3 id="settings-ai-heading">AI Assistant</h3>
-              <span
-                className={`settings-ai-status ${effectiveKeyState.hasKey ? "settings-ai-status--configured" : ""}`}
-              >
-                {formatKeyStatusBadge(effectiveKeyState)}
-              </span>
-            </div>
-
-            <p className="settings-section-note">
-              Requests are sent directly from your browser to{" "}
-              <code>generativelanguage.googleapis.com</code> with <code>store: false</code> (no
-              server-side conversation retention). Bring your own free-tier Gemini API key from{" "}
-              <a href="https://aistudio.google.com" target="_blank" rel="noreferrer">
-                aistudio.google.com
-              </a>
-              .
-            </p>
-
-            <form className="settings-ai-key-form" onSubmit={handleSaveApiKey}>
-              <label htmlFor="settings-ai-api-key" className="settings-ai-label">
-                Gemini API key
-              </label>
-              <div className="settings-ai-key-row">
-                <input
-                  ref={apiKeyInputRef}
-                  id="settings-ai-api-key"
-                  type={showApiKey ? "text" : "password"}
-                  className="settings-ai-input"
-                  value={apiKeyDraft}
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="Enter your Gemini API key"
-                  onChange={(event) => setApiKeyDraft(event.target.value)}
-                />
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  aria-label={showApiKey ? "Hide API key" : "Show API key"}
-                  aria-pressed={showApiKey}
-                  onClick={() => setShowApiKey((prev) => !prev)}
-                >
-                  {showApiKey ? "Hide" : "Show"}
-                </button>
-              </div>
-
-              <div className="settings-actions-row">
-                <button type="submit" className="btn-primary">
-                  Save key
-                </button>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={handleClearApiKey}
-                  disabled={!effectiveKeyState.hasKey}
-                >
-                  Clear key now
-                </button>
-              </div>
-            </form>
-
-            {aiKeyError ? (
-              <div className="settings-notice settings-notice--error" role="alert">
-                {aiKeyError}
-              </div>
-            ) : null}
-
-            {aiKeyFeedback ? (
-              <output className="settings-ai-feedback">{aiKeyFeedback}</output>
-            ) : null}
-
-            <div className="settings-row">
-              <label htmlFor="settings-ai-model-select">Model</label>
-              <select
-                id="settings-ai-model-select"
-                className="settings-select"
-                value={effectiveAiSettings.model}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  if (isGeminiModelId(value)) {
-                    applyAiSettingsPatch({ model: value });
-                  }
-                }}
-              >
-                <option value="gemini-helium">Gemini Helium (Default · Free Tier)</option>
-                <option value="gemini-3.5-flash-lite">
-                  Gemini 3.5 Flash-Lite (Fast · Free Tier)
-                </option>
-              </select>
-            </div>
-
-            <div className="settings-row">
-              <label htmlFor="settings-ai-storage-mode-select">Key storage mode</label>
-              <select
-                id="settings-ai-storage-mode-select"
-                className="settings-select"
-                value={effectiveAiSettings.storageMode}
-                onChange={(event) => handleAiStorageModeChange(event.target.value)}
-              >
-                <option value="session">Session (cleared on tab close)</option>
-                <option value="memory">Memory only (RAM)</option>
-                <option value="local">Local storage (persistent, opt-in)</option>
-              </select>
-            </div>
-
-            {effectiveAiSettings.storageMode === "local" ? (
-              <>
-                <div className="settings-row">
-                  <label htmlFor="settings-ai-local-ttl-select">Local key TTL</label>
-                  <select
-                    id="settings-ai-local-ttl-select"
-                    className="settings-select"
-                    value={effectiveAiSettings.localTtl}
-                    onChange={(event) => handleAiLocalTtlChange(event.target.value)}
-                  >
-                    <option value="24h">24 hours</option>
-                    <option value="7d">7 days</option>
-                    <option value="30d">30 days</option>
-                  </select>
-                </div>
-                <output className="settings-notice settings-notice--warning">
-                  Security note: Client-side TTL is operational hygiene to limit accidental
-                  persistence on shared machines, not protection against XSS attacks.
-                </output>
-              </>
-            ) : null}
-
-            <div className="settings-row">
-              <label htmlFor="settings-ai-history-turns">History turn limit</label>
-              <input
-                id="settings-ai-history-turns"
-                type="number"
-                className="settings-ai-number-input"
-                min={MIN_AI_HISTORY_TURNS}
-                max={MAX_AI_HISTORY_TURNS}
-                step={1}
-                value={historyDraft ?? String(effectiveAiSettings.maxHistoryTurns)}
-                onChange={(event) => handleHistoryTurnsChange(event.target.value)}
-                onBlur={handleHistoryTurnsBlur}
-              />
-            </div>
-          </section>
-
-          <section className="settings-modal-section" aria-labelledby="settings-storage-heading">
-            <h3 id="settings-storage-heading">Storage &amp; Maintenance</h3>
-            <p className="settings-section-note">
-              Approximate UTF-8 value sizes stored in browser <code>localStorage</code> (excludes
-              browser HTTP cache).
-            </p>
-
-            {isReadOnly && usage.available ? (
-              <output className="settings-notice settings-notice--warning">
-                Storage is in read-only mode for this session. You can still export or inspect JSON
-                backups and download existing recovery backups, but applying imports, pruning,
-                deleting backups, and resetting data are disabled.
-              </output>
-            ) : null}
-
-            {!usage.available ? (
-              <output className="settings-notice settings-notice--warning">
-                Browser local storage is unavailable or blocked. Storage inspection and maintenance
-                actions are disabled.
-              </output>
-            ) : null}
-
-            {actionError ? (
-              <div className="settings-notice settings-notice--error" role="alert">
-                {actionError}
-              </div>
-            ) : null}
-
-            {usage.available ? (
-              <>
-                <dl className="settings-usage-list">
-                  <div className="settings-usage-item">
-                    <dt>
-                      Workspace <code>{WORKSPACE_V2_STORAGE_KEY}</code>
-                    </dt>
-                    <dd>{formatBytes(usage.workspaceBytes)}</dd>
-                  </div>
-                  <div className="settings-usage-item">
-                    <dt>
-                      Theme <code>{THEME_STORAGE_KEY}</code>
-                    </dt>
-                    <dd>{formatBytes(usage.themeBytes)}</dd>
-                  </div>
-                  <div className="settings-usage-item">
-                    <dt>
-                      Pruning policy <code>{PRUNING_POLICY_STORAGE_KEY}</code>
-                    </dt>
-                    <dd>{formatBytes(usage.pruningPolicyBytes)}</dd>
-                  </div>
-                  <div className="settings-usage-item">
-                    <dt>Recovery backups ({usage.backups.length})</dt>
-                    <dd>{formatBytes(usage.totalBackupBytes)}</dd>
-                  </div>
-                  <div className="settings-usage-item settings-usage-total">
-                    <dt>Total (approximate)</dt>
-                    <dd>{formatBytes(usage.totalBytes)}</dd>
-                  </div>
-                </dl>
-
-                <div className="settings-subsection">
-                  <div className="settings-subsection-header">
-                    <h4>Recovery backups</h4>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      onClick={handleDeleteAllBackups}
-                      disabled={usage.backups.length === 0 || !canMutateStorage}
-                    >
-                      Delete all backups
-                    </button>
-                  </div>
-
-                  {usage.backups.length === 0 ? (
-                    <p className="settings-empty-note">No recovery backups stored.</p>
-                  ) : (
-                    <ul className="settings-backup-list">
-                      {usage.backups.map((backup) => (
-                        <li key={backup.key} className="settings-backup-row">
-                          <div className="settings-backup-meta">
-                            <span className="settings-backup-date">
-                              {formatBackupTimestamp(backup.timestamp)}
-                            </span>
-                            <span className="settings-backup-detail">
-                              {formatBytes(backup.bytes)}
-                            </span>
-                          </div>
-                          <div className="settings-backup-actions">
-                            <button
-                              type="button"
-                              className="icon-button icon-button-sm"
-                              onClick={() => handleDownloadBackup(backup.key)}
-                              aria-label={`Download backup from ${formatBackupTimestamp(backup.timestamp)}`}
-                              title="Download backup"
-                            >
-                              <DownloadIcon />
-                            </button>
-                            <button
-                              type="button"
-                              className="icon-button icon-button-sm delete-icon-button"
-                              onClick={() => handleDeleteBackup(backup.key)}
-                              disabled={!canMutateStorage}
-                              aria-label={`Delete backup from ${formatBackupTimestamp(backup.timestamp)}`}
-                              title="Delete backup"
-                            >
-                              <TrashIcon />
-                            </button>
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              </>
-            ) : null}
-
-            <div className="settings-danger-zone">
-              <h4>Danger zone</h4>
-              <p className="settings-section-note">
-                Permanently erase all tasks, lists, recovery backups, theme preference, pruning
-                policy, and AI assistant settings and API key.
-              </p>
-
-              {showResetConfirm ? (
-                <section className="settings-confirm-panel" aria-label="Confirm reset">
-                  <p className="settings-confirm-text">
-                    This action is irreversible and removes your data across all open tabs. Download
-                    any recovery backups you want to keep before continuing.
-                  </p>
-                  <div className="settings-confirm-actions">
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      onClick={() => {
-                        shouldRefocusResetTriggerRef.current = true;
-                        setIsConfirmingReset(false);
-                        setActionError(null);
-                      }}
-                      disabled={isResetting}
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-danger"
-                      onClick={() => void handleConfirmReset()}
-                      disabled={isResetting}
-                    >
-                      {isResetting ? "Resetting..." : "Confirm reset"}
-                    </button>
-                  </div>
-                </section>
-              ) : (
-                <button
-                  ref={resetTriggerRef}
-                  type="button"
-                  className="btn-danger"
-                  onClick={() => {
-                    importReadIdRef.current += 1;
-                    setActionError(null);
-                    setDataError(null);
-                    setPendingImport(null);
-                    setIsConfirmingReset(true);
-                  }}
-                  disabled={!canResetData}
-                >
-                  Reset all data
-                </button>
-              )}
-            </div>
-          </section>
+          <StorageUsageSection
+            usage={usage}
+            isReadOnly={isReadOnly}
+            canMutateStorage={canMutateStorage}
+            canResetData={canResetData}
+            isResetting={isResetting}
+            showResetConfirm={showResetConfirm}
+            actionError={actionError}
+            resetTriggerRef={resetTriggerRef}
+            onDeleteAllBackups={handleDeleteAllBackups}
+            onDownloadBackup={handleDownloadBackup}
+            onDeleteBackup={handleDeleteBackup}
+            onOpenResetConfirm={handleOpenResetConfirm}
+            onCancelResetConfirm={handleCancelResetConfirm}
+            onConfirmReset={() => void handleConfirmReset()}
+          />
         </div>
         <footer className="settings-footer">
           <span className="settings-version">Version {formattedVersion}</span>
@@ -1381,3 +736,5 @@ export function SettingsModal({
     </div>
   );
 }
+
+export default SettingsModal;
