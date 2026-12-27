@@ -971,7 +971,7 @@ describe("SettingsModal", () => {
 
   it("displays the injected release version metadata in the footer by default", () => {
     render(<ModalHarness storage={createMemoryStorage()} />);
-    expect(APP_VERSION).toBe("0.7.0");
+    expect(APP_VERSION).toBe("0.8.0");
     const footer = document.querySelector("footer.settings-footer") as HTMLElement;
     expect(footer).toHaveTextContent(`Version ${formatAppVersion(APP_VERSION, APP_COMMIT_SHA)}`);
   });
