@@ -726,8 +726,13 @@ describe("AssistantDrawer", () => {
     await user.click(screen.getByRole("button", { name: "Send message" }));
 
     expect(
-      await screen.findByText(/Stopped after reaching the tool-call limit for this turn/i),
+      await within(screen.getByRole("log", { name: "Conversation" })).findByText(
+        /Stopped after reaching the tool-call limit for this turn/i,
+      ),
     ).toBeInTheDocument();
+    expect(
+      document.querySelector('#assistant-drawer .sr-only[aria-live="polite"]'),
+    ).toHaveTextContent(/Stopped after reaching the tool-call limit for this turn/i);
   });
 
   it("renders overlay scrim below 1100px, sets aria-modal='true', traps focus, and restores focus on scrim dismiss", async () => {

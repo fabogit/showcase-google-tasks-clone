@@ -206,7 +206,7 @@ function TaskDetailsEditor({
         doneButtonRef.current?.focus();
       }
     }
-  }, [canMoveUp, canMoveDown]);
+  }, [canMoveUp, canMoveDown, task.position]);
 
   // Autosave: drafts are committed on blur, when the editor unmounts (which covers
   // every close path: Done, Escape, Edit re-click, another task opened, task

@@ -64,6 +64,8 @@ export interface SettingsModalProps {
   readonly onResetAllData: () => Promise<boolean>;
   readonly onClose: () => void;
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
+  /** When true, the parent restores focus after React removes `inert` from background regions. */
+  readonly deferFocusReturn?: boolean;
   readonly storage?: Storage | null;
   readonly now?: () => number;
   readonly aiSettings?: AiSettings;
@@ -96,6 +98,7 @@ export function SettingsModal({
   onResetAllData,
   onClose,
   returnFocusRef,
+  deferFocusReturn = false,
   storage,
   now = defaultNow,
   aiSettings,
@@ -178,7 +181,9 @@ export function SettingsModal({
       return;
     }
     onClose();
-    returnFocusRef?.current?.focus();
+    if (!deferFocusReturn) {
+      returnFocusRef?.current?.focus();
+    }
   };
 
   useEffect(() => {
@@ -252,7 +257,9 @@ export function SettingsModal({
           return;
         }
         onClose();
-        returnFocusRef?.current?.focus();
+        if (!deferFocusReturn) {
+          returnFocusRef?.current?.focus();
+        }
         return;
       }
 
@@ -271,7 +278,7 @@ export function SettingsModal({
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [onClose, pendingImport, returnFocusRef, showResetConfirm]);
+  }, [deferFocusReturn, onClose, pendingImport, returnFocusRef, showResetConfirm]);
 
   const handleExportWorkspace = () => {
     setDataError(null);

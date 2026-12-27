@@ -2080,5 +2080,141 @@ describe("App Google Tasks core workflows", () => {
         restore();
       }
     });
+
+    it("never invokes .focus() on an element inside an inert subtree when closing overlays", async () => {
+      const listeners = new Map<string, Set<(event: MediaQueryListEvent) => void>>();
+      let matchesMobile = true;
+      let matchesOverlay = true;
+      const getMatches = (query: string) => {
+        if (query === MOBILE_DRAWER_MEDIA_QUERY) return matchesMobile;
+        if (query === ASSISTANT_OVERLAY_MEDIA_QUERY) return matchesOverlay;
+        return false;
+      };
+      const originalMatchMedia = window.matchMedia;
+      Object.defineProperty(window, "matchMedia", {
+        writable: true,
+        configurable: true,
+        value: vi.fn<(query: string) => MediaQueryList>((query: string) => ({
+          get matches() {
+            return getMatches(query);
+          },
+          media: query,
+          onchange: null,
+          addListener: vi.fn<() => void>(),
+          removeListener: vi.fn<() => void>(),
+          addEventListener: vi.fn<
+            (_type: string, listener: EventListenerOrEventListenerObject | null) => void
+          >((_type, listener) => {
+            if (typeof listener === "function") {
+              const bucket = listeners.get(query) ?? new Set();
+              bucket.add(listener as (event: MediaQueryListEvent) => void);
+              listeners.set(query, bucket);
+            }
+          }),
+          removeEventListener: vi.fn<
+            (_type: string, listener: EventListenerOrEventListenerObject | null) => void
+          >((_type, listener) => {
+            if (typeof listener === "function") {
+              listeners.get(query)?.delete(listener as (event: MediaQueryListEvent) => void);
+            }
+          }),
+          dispatchEvent: vi.fn<MediaQueryList["dispatchEvent"]>(() => false),
+        })),
+      });
+
+      const originalFocusDescriptor = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        "focus",
+      );
+      const originalFocus =
+        typeof originalFocusDescriptor?.value === "function"
+          ? (originalFocusDescriptor.value as (this: HTMLElement, options?: FocusOptions) => void)
+          : undefined;
+      const inertFocusCalls: string[] = [];
+      const focusSpy = vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (
+        this: HTMLElement,
+        options?: FocusOptions,
+      ) {
+        if (this.closest("[inert]") !== null) {
+          inertFocusCalls.push(
+            `${this.tagName}#${this.id || "(no-id)"}[${this.getAttribute("aria-label") ?? ""}]`,
+          );
+        }
+        originalFocus?.call(this, options);
+      });
+
+      try {
+        const user = userEvent.setup();
+        render(<App repository={new LocalStorageTaskRepository()} />);
+        await screen.findByText("No tasks yet. Add one!");
+
+        const menuButton = screen.getByRole("button", { name: "Toggle navigation drawer" });
+        const assistantButton = screen.getByRole("button", { name: "Toggle AI Assistant" });
+        const settingsButton = screen.getByRole("button", { name: "Open settings" });
+
+        // 1. Mobile sidebar close button
+        await user.click(menuButton);
+        await user.click(screen.getByRole("button", { name: "Close navigation drawer" }));
+        expect(menuButton).toHaveFocus();
+
+        // 2. Mobile sidebar Escape
+        await user.click(menuButton);
+        fireEvent.keyDown(document, { key: "Escape" });
+        expect(menuButton).toHaveFocus();
+
+        // 3. Mobile sidebar view selection -> focus moves to #main-content after inert clears
+        await user.click(menuButton);
+        await user.click(screen.getByRole("button", { name: /Starred/ }));
+        expect(document.getElementById("main-content")).toHaveFocus();
+
+        // 4. Overlay AssistantDrawer -> open SettingsModal -> close returns inside drawer
+        await user.click(assistantButton);
+        const configureBtn = await screen.findByRole("button", { name: "Configure API key" });
+        await user.click(configureBtn);
+        await screen.findByRole("dialog", { name: "Settings" });
+        fireEvent.keyDown(document, { key: "Escape" });
+        expect(screen.getByRole("button", { name: "Configure API key" })).toHaveFocus();
+
+        // 5. Overlay AssistantDrawer close returns to header toggle button after inert clears
+        fireEvent.keyDown(document, { key: "Escape" });
+        expect(assistantButton).toHaveFocus();
+
+        // 6. Header SettingsModal close returns to settings button after inert clears
+        await user.click(settingsButton);
+        await screen.findByRole("dialog", { name: "Settings" });
+        await user.click(screen.getByRole("button", { name: "Close settings" }));
+        expect(settingsButton).toHaveFocus();
+
+        // 7. Resize mobile -> desktop -> mobile resets isMobileSidebarOpen
+        const notifyMediaQueries = () => {
+          for (const [query, bucket] of listeners) {
+            const event = { matches: getMatches(query), media: query } as MediaQueryListEvent;
+            for (const listener of bucket) listener(event);
+          }
+        };
+        await user.click(menuButton);
+        expect(menuButton).toHaveAttribute("aria-expanded", "true");
+        act(() => {
+          matchesMobile = false;
+          matchesOverlay = false;
+          notifyMediaQueries();
+        });
+        act(() => {
+          matchesMobile = true;
+          matchesOverlay = true;
+          notifyMediaQueries();
+        });
+        expect(menuButton).toHaveAttribute("aria-expanded", "false");
+
+        expect(inertFocusCalls).toEqual([]);
+      } finally {
+        focusSpy.mockRestore();
+        Object.defineProperty(window, "matchMedia", {
+          writable: true,
+          configurable: true,
+          value: originalMatchMedia,
+        });
+      }
+    });
   });
 });

@@ -593,7 +593,8 @@
 
 @media (max-width: 520px) {
   .settings-modal-backdrop {
-    padding: 10px;
+    padding: max(10px, env(safe-area-inset-top, 0px)) max(10px, env(safe-area-inset-right, 0px))
+      max(10px, env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px));
   }
 
   .settings-modal-header,
@@ -949,7 +950,7 @@
 .task-checkbox::before {
   content: "";
   position: absolute;
-  inset: -8px;
+  inset: -10px;
 }
 
 .task-checkbox:hover {

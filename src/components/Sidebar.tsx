@@ -35,6 +35,8 @@ interface SidebarProps {
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
   /** Element (`#main-content`) that receives focus when selecting a view on mobile. */
   readonly mainContentRef?: RefObject<HTMLElement | null>;
+  /** When true, the parent restores focus after React removes `inert` from background regions. */
+  readonly deferFocusReturn?: boolean;
 }
 
 export function Sidebar({
@@ -50,6 +52,7 @@ export function Sidebar({
   isOverlayInert = false,
   returnFocusRef,
   mainContentRef,
+  deferFocusReturn = false,
 }: SidebarProps): ReactElement {
   const isMobile = useMediaQuery(MOBILE_DRAWER_MEDIA_QUERY);
   const isDrawerOpen = isMobile && isOpen;
@@ -102,7 +105,9 @@ export function Sidebar({
       if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();
         onCloseMobile();
-        returnFocusRef?.current?.focus();
+        if (!deferFocusReturn) {
+          returnFocusRef?.current?.focus();
+        }
         return;
       }
 
@@ -114,7 +119,7 @@ export function Sidebar({
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [isDrawerOpen, onCloseMobile, returnFocusRef]);
+  }, [deferFocusReturn, isDrawerOpen, onCloseMobile, returnFocusRef]);
 
   const { starred: starredCount, activeByListId } = useMemo(
     () => selectSidebarCounts(tasks),
@@ -124,7 +129,7 @@ export function Sidebar({
 
   const handleSelectView = (view: SidebarActiveView) => {
     onSelectView(view);
-    if (isMobile) {
+    if (isMobile && !deferFocusReturn) {
       onCloseMobile();
       mainContentRef?.current?.focus();
     }
@@ -187,7 +192,9 @@ export function Sidebar({
 
   const closeDrawerAndReturnFocus = () => {
     onCloseMobile();
-    returnFocusRef?.current?.focus();
+    if (!deferFocusReturn) {
+      returnFocusRef?.current?.focus();
+    }
   };
 
   const isSidebarInert = isDrawerOpen ? false : isOverlayInert || !isOpen;

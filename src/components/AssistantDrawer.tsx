@@ -106,6 +106,8 @@ export interface AssistantDrawerProps {
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
   /** Populated with the best in-drawer element so closing SettingsModal restores focus inside the drawer. */
   readonly settingsReturnFocusRef?: RefObject<HTMLElement | null>;
+  /** When true, the parent restores focus after React removes `inert` from background regions. */
+  readonly deferFocusReturn?: boolean;
   /** Read synchronously on Escape so an active keyboard task drag is cancelled before closing the drawer. */
   readonly isDraggingTaskRef?: RefObject<boolean>;
   readonly isSettingsOpen?: boolean;
@@ -212,6 +214,7 @@ export function AssistantDrawer({
   onClose,
   returnFocusRef,
   settingsReturnFocusRef,
+  deferFocusReturn = false,
   isDraggingTaskRef,
   isSettingsOpen = false,
   sessionEpoch = 0,
@@ -353,7 +356,9 @@ export function AssistantDrawer({
         }
         event.preventDefault();
         onClose();
-        returnFocusRef?.current?.focus();
+        if (!deferFocusReturn) {
+          returnFocusRef?.current?.focus();
+        }
         return;
       }
 
@@ -365,7 +370,7 @@ export function AssistantDrawer({
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [isDraggingTaskRef, isOverlay, isSettingsOpen, onClose, returnFocusRef]);
+  }, [deferFocusReturn, isDraggingTaskRef, isOverlay, isSettingsOpen, onClose, returnFocusRef]);
 
   useEffect(() => {
     if (isFeedPinnedRef.current) {
@@ -384,7 +389,9 @@ export function AssistantDrawer({
 
   const closeAndReturnFocus = () => {
     onClose();
-    returnFocusRef?.current?.focus();
+    if (!deferFocusReturn) {
+      returnFocusRef?.current?.focus();
+    }
   };
 
   const handleStop = () => {
@@ -503,14 +510,16 @@ export function AssistantDrawer({
     } else if (outcome.result.proposedPlan !== null) {
       setLiveAnnouncement("Proposed change plan ready for review.");
     } else {
+      const fallbackText = outcome.result.hitMaxToolRounds
+        ? "Stopped after reaching the tool-call limit for this turn. Try a narrower request or ask me to continue."
+        : "No response was returned for this turn. Please try again.";
       const fallbackNotice: AssistantChatMessage = {
         id: createId(),
         role: "system",
-        text: outcome.result.hitMaxToolRounds
-          ? "Stopped after reaching the tool-call limit for this turn. Try a narrower request or ask me to continue."
-          : "No response was returned for this turn. Please try again.",
+        text: fallbackText,
       };
       onMessagesChange((prev) => [...prev, fallbackNotice]);
+      setLiveAnnouncement(fallbackText);
     }
   };
 
