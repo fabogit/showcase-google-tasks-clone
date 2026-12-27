@@ -237,6 +237,28 @@ describe("useTheme", () => {
     expect(document.documentElement.style.getPropertyValue("color-scheme")).toBe("light");
   });
 
+  it("syncs meta[name='theme-color'] content between light and dark themes", () => {
+    const meta = document.createElement("meta");
+    meta.name = "theme-color";
+    meta.content = "#f0f4f9";
+    document.head.append(meta);
+
+    try {
+      const { result } = renderHook(() => useTheme());
+      act(() => {
+        result.current[1]("dark");
+      });
+      expect(meta.getAttribute("content")).toBe("#131314");
+
+      act(() => {
+        result.current[1]("light");
+      });
+      expect(meta.getAttribute("content")).toBe("#f0f4f9");
+    } finally {
+      meta.remove();
+    }
+  });
+
   it("removes its storage listener on unmount", () => {
     const removeSpy = vi.spyOn(window, "removeEventListener");
     const { unmount } = renderHook(() => useTheme());

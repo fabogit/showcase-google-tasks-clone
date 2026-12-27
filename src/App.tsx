@@ -37,11 +37,13 @@ import {
 } from "./domain/workspaceReducer";
 import { useAiSettings } from "./hooks/useAiSettings";
 import { useKeyStore } from "./hooks/useKeyStore";
+import { useMediaQuery } from "./hooks/useMediaQuery";
 import { usePruningPolicy } from "./hooks/usePruningPolicy";
 import { useTheme } from "./hooks/useTheme";
 import { useWorkspace } from "./hooks/useWorkspace";
 import { deleteAllBackups } from "./storage/storageMaintenance";
 import type { TaskRepository } from "./storage/TaskRepository";
+import { ASSISTANT_OVERLAY_MEDIA_QUERY, MOBILE_DRAWER_MEDIA_QUERY } from "./utils/breakpoints";
 import { createId } from "./utils/id";
 import "./App.css";
 
@@ -59,6 +61,7 @@ interface AppProps {
 export interface SettingsLoadingFallbackProps {
   readonly onClose: () => void;
   readonly returnFocusRef: RefObject<HTMLElement | null>;
+  readonly deferFocusReturn?: boolean;
 }
 
 /**
@@ -68,13 +71,16 @@ export interface SettingsLoadingFallbackProps {
 export function SettingsLoadingFallback({
   onClose,
   returnFocusRef,
+  deferFocusReturn = false,
 }: SettingsLoadingFallbackProps): ReactElement {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
   const handleClose = useCallback(() => {
     onClose();
-    returnFocusRef.current?.focus();
-  }, [onClose, returnFocusRef]);
+    if (!deferFocusReturn) {
+      returnFocusRef.current?.focus();
+    }
+  }, [deferFocusReturn, onClose, returnFocusRef]);
 
   useEffect(() => {
     dialogRef.current?.focus();
@@ -177,11 +183,21 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
     rejectEditOfRemotelyDeletedTask,
   } = useWorkspace(repository);
 
+  const isMobile = useMediaQuery(MOBILE_DRAWER_MEDIA_QUERY);
+  const isAssistantOverlay = useMediaQuery(ASSISTANT_OVERLAY_MEDIA_QUERY);
   const [selectedView, setSelectedView] = useState<ActiveView | null>(null);
   // Last list the user opened: where tasks created from the Starred view are filed.
   const [lastVisitedListId, setLastVisitedListId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const [isDesktopSidebarOpen, setIsDesktopSidebarOpen] = useState(true);
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+  const [wasMobile, setWasMobile] = useState(isMobile);
+  if (wasMobile !== isMobile) {
+    setWasMobile(isMobile);
+    if (wasMobile && !isMobile && isMobileSidebarOpen) {
+      setIsMobileSidebarOpen(false);
+    }
+  }
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] = useState<"ai" | null>(null);
   const [isAssistantOpen, setIsAssistantOpen] = useState(false);
@@ -191,14 +207,45 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const assistantButtonRef = useRef<HTMLButtonElement>(null);
   const settingsButtonRef = useRef<HTMLButtonElement>(null);
+  const mainContentRef = useRef<HTMLElement>(null);
+  const assistantSettingsReturnFocusRef = useRef<HTMLElement | null>(null);
+  const pendingFocusRef = useRef<RefObject<HTMLElement | null> | null>(null);
+  const isDraggingTaskRef = useRef(false);
   const isResettingRef = useRef(false);
   const isAssistantOpenRef = useRef(isAssistantOpen);
+  const isMobileRef = useRef(isMobile);
+  const isMobileSidebarOpenRef = useRef(isMobileSidebarOpen);
+  const settingsInitialSectionRef = useRef(settingsInitialSection);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const activeDraftFlusherRef = useRef<DraftFlusherHandle | null>(null);
 
+  const isSidebarOpen = isMobile ? isMobileSidebarOpen : isDesktopSidebarOpen;
+  const isMobileSidebarModal = isMobile && isMobileSidebarOpen;
+  const isAssistantModal = isAssistantOverlay && isAssistantOpen;
+
   useLayoutEffect(() => {
     isAssistantOpenRef.current = isAssistantOpen;
-  }, [isAssistantOpen]);
+    isMobileRef.current = isMobile;
+    isMobileSidebarOpenRef.current = isMobileSidebarOpen;
+    settingsInitialSectionRef.current = settingsInitialSection;
+  }, [isAssistantOpen, isMobile, isMobileSidebarOpen, settingsInitialSection]);
+
+  // HTML Living Standard: `.focus()` on an element inside an `inert` subtree is a silent no-op.
+  // Flush overlay return-focus only after React commits the removal of `inert`.
+  useEffect(() => {
+    const targetRef = pendingFocusRef.current;
+    if (!targetRef) {
+      return;
+    }
+    pendingFocusRef.current = null;
+    const target = targetRef.current;
+    if (!target || !target.isConnected) {
+      return;
+    }
+    if (target.closest("[inert]") === null) {
+      target.focus();
+    }
+  }, [isSettingsOpen, isMobileSidebarModal, isAssistantModal, isMobile, isAssistantOpen]);
 
   useEffect(() => {
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
@@ -213,12 +260,17 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
       ) {
         event.preventDefault();
         if (isAssistantOpenRef.current) {
+          pendingFocusRef.current = assistantButtonRef;
           isAssistantOpenRef.current = false;
           setIsAssistantOpen(false);
-          assistantButtonRef.current?.focus();
         } else {
+          pendingFocusRef.current = null;
           isAssistantOpenRef.current = true;
           setIsAssistantOpen(true);
+          if (isMobileRef.current) {
+            isMobileSidebarOpenRef.current = false;
+            setIsMobileSidebarOpen(false);
+          }
         }
       }
     };
@@ -292,6 +344,11 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
       setLastVisitedListId(view.listId);
     }
     setExpandedTaskId(null);
+    if (isMobileRef.current) {
+      pendingFocusRef.current = mainContentRef;
+      isMobileSidebarOpenRef.current = false;
+      setIsMobileSidebarOpen(false);
+    }
   };
 
   const handleCreateList = (title: string) => {
@@ -489,10 +546,40 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
     dispatch({ type: "DISMISS_UNDO" });
   }, [dispatch]);
 
+  const handleDraggingChange = useCallback((isDragging: boolean) => {
+    isDraggingTaskRef.current = isDragging;
+  }, []);
+
+  const handleToggleSidebar = useCallback(() => {
+    if (isMobileRef.current) {
+      if (isMobileSidebarOpenRef.current) {
+        pendingFocusRef.current = menuButtonRef;
+        isMobileSidebarOpenRef.current = false;
+        setIsMobileSidebarOpen(false);
+      } else {
+        pendingFocusRef.current = null;
+        isMobileSidebarOpenRef.current = true;
+        setIsMobileSidebarOpen(true);
+        isAssistantOpenRef.current = false;
+        setIsAssistantOpen(false);
+      }
+    } else {
+      setIsDesktopSidebarOpen((prev) => !prev);
+    }
+  }, []);
+
+  const handleCloseMobileSidebar = useCallback(() => {
+    pendingFocusRef.current = menuButtonRef;
+    isMobileSidebarOpenRef.current = false;
+    setIsMobileSidebarOpen(false);
+  }, []);
+
   const handleOpenSettings = () => {
     flushActiveEditorDraft();
     setExpandedTaskId(null);
-    setIsSidebarOpen(false);
+    pendingFocusRef.current = null;
+    isMobileSidebarOpenRef.current = false;
+    setIsMobileSidebarOpen(false);
     setSettingsInitialSection(null);
     setIsSettingsOpen(true);
   };
@@ -500,21 +587,41 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
   const handleOpenAiSettings = useCallback(() => {
     activeDraftFlusherRef.current?.flush();
     setExpandedTaskId(null);
-    setIsSidebarOpen(false);
+    pendingFocusRef.current = null;
+    isMobileSidebarOpenRef.current = false;
+    setIsMobileSidebarOpen(false);
     setSettingsInitialSection("ai");
     setIsSettingsOpen(true);
   }, []);
 
   const handleCloseSettings = useCallback(() => {
+    pendingFocusRef.current =
+      settingsInitialSectionRef.current === "ai" && isAssistantOpenRef.current
+        ? assistantSettingsReturnFocusRef
+        : settingsButtonRef;
     setIsSettingsOpen(false);
     setSettingsInitialSection(null);
   }, []);
 
   const handleToggleAssistant = useCallback(() => {
-    setIsAssistantOpen((prev) => !prev);
+    if (isAssistantOpenRef.current) {
+      pendingFocusRef.current = assistantButtonRef;
+      isAssistantOpenRef.current = false;
+      setIsAssistantOpen(false);
+    } else {
+      pendingFocusRef.current = null;
+      isAssistantOpenRef.current = true;
+      setIsAssistantOpen(true);
+      if (isMobileRef.current) {
+        isMobileSidebarOpenRef.current = false;
+        setIsMobileSidebarOpen(false);
+      }
+    }
   }, []);
 
   const handleCloseAssistant = useCallback(() => {
+    pendingFocusRef.current = assistantButtonRef;
+    isAssistantOpenRef.current = false;
     setIsAssistantOpen(false);
   }, []);
 
@@ -641,7 +748,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
         <>
           <div className="tasks-card-header">
             <h2>Search results</h2>
-            <span className="tasks-card-subtitle">
+            <span className="tasks-card-subtitle" aria-live="polite" aria-atomic="true">
               {globalSearchTasks.length} match
               {globalSearchTasks.length === 1 ? "" : "es"}
             </span>
@@ -675,7 +782,7 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
             <span className="tasks-card-subtitle">{starredTasks.length} active</span>
           </div>
 
-          <AddTaskForm onAddTask={handleAddStarredTask} placeholder="Add a starred task..." />
+          <AddTaskForm onAddTask={handleAddStarredTask} placeholder="Add a starred task…" />
 
           {starredTasks.length === 0 ? (
             <p className="empty-state">No starred tasks yet.</p>
@@ -711,7 +818,6 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
             <label htmlFor="list-sort-select">Sort by</label>
             <select
               id="list-sort-select"
-              aria-label="Sort tasks by"
               value={activeList.sortMode}
               onChange={(event) => {
                 const value = event.target.value;
@@ -748,6 +854,8 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
             onIndentTask={handleIndentTask}
             onOutdentTask={handleOutdentTask}
             onReorderTasks={handleReorderTasks}
+            isManualSort={activeList.sortMode === "manual"}
+            onDraggingChange={handleDraggingChange}
             onRegisterDraftFlusher={handleRegisterDraftFlusher}
           />
         )}
@@ -765,24 +873,38 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
     );
   };
 
+  const headerInert = isSettingsOpen || isMobileSidebarModal || isAssistantModal;
+  const workspaceBodyInert = isSettingsOpen;
+  const mainInert = isMobileSidebarModal || isAssistantModal;
+  const snackbarInert = isSettingsOpen || isMobileSidebarModal || isAssistantModal;
+  const settingsReturnFocusRef =
+    settingsInitialSection === "ai" && isAssistantOpen
+      ? assistantSettingsReturnFocusRef
+      : settingsButtonRef;
+
   return (
     <div className="app-shell">
+      <a href="#main-content" className="skip-link" inert={headerInert}>
+        Skip to main content
+      </a>
+
       <Header
         searchQuery={searchQuery}
         onSearchQueryChange={setSearchQuery}
         themePreference={themePreference}
         onThemePreferenceChange={setThemePreference}
         isSidebarOpen={isSidebarOpen}
-        onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}
+        onToggleSidebar={handleToggleSidebar}
         menuButtonRef={menuButtonRef}
         isAssistantOpen={isAssistantOpen}
         onToggleAssistant={handleToggleAssistant}
         assistantButtonRef={assistantButtonRef}
         onOpenSettings={handleOpenSettings}
         settingsButtonRef={settingsButtonRef}
+        inert={headerInert}
       />
 
-      <div className="workspace-body">
+      <div className="workspace-body" inert={workspaceBodyInert}>
         <Sidebar
           lists={lists}
           tasks={tasks}
@@ -792,11 +914,20 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
           onCreateList={handleCreateList}
           onRenameList={handleRenameList}
           onDeleteList={handleDeleteList}
-          onCloseMobile={() => setIsSidebarOpen(false)}
+          onCloseMobile={handleCloseMobileSidebar}
+          isOverlayInert={isAssistantModal}
           returnFocusRef={menuButtonRef}
+          mainContentRef={mainContentRef}
+          deferFocusReturn
         />
 
-        <main className="app-main">
+        <main
+          ref={mainContentRef}
+          id="main-content"
+          tabIndex={-1}
+          className="app-main"
+          inert={mainInert}
+        >
           {storageWarning ? (
             <StorageBanner
               message={storageWarning}
@@ -815,9 +946,11 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
           <Suspense
             fallback={
               <dialog
+                id="assistant-drawer"
                 open
                 className="assistant-drawer assistant-drawer--loading"
                 aria-label="AI Assistant"
+                aria-modal={isAssistantOverlay ? "true" : undefined}
               >
                 <p className="assistant-empty">Loading assistant…</p>
               </dialog>
@@ -841,6 +974,9 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
               onOpenAiSettings={handleOpenAiSettings}
               onClose={handleCloseAssistant}
               returnFocusRef={assistantButtonRef}
+              settingsReturnFocusRef={assistantSettingsReturnFocusRef}
+              deferFocusReturn
+              isDraggingTaskRef={isDraggingTaskRef}
               isSettingsOpen={isSettingsOpen}
               sessionEpoch={assistantSessionEpoch}
             />
@@ -848,16 +984,20 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
         ) : null}
       </div>
 
-      <UndoSnackbar undoEntry={state.undoEntry} onUndo={handleUndo} onDismiss={handleDismissUndo} />
+      <UndoSnackbar
+        undoEntry={state.undoEntry}
+        onUndo={handleUndo}
+        onDismiss={handleDismissUndo}
+        inert={snackbarInert}
+      />
 
       {isSettingsOpen ? (
         <Suspense
           fallback={
             <SettingsLoadingFallback
               onClose={handleCloseSettings}
-              returnFocusRef={
-                settingsInitialSection === "ai" ? assistantButtonRef : settingsButtonRef
-              }
+              returnFocusRef={settingsReturnFocusRef}
+              deferFocusReturn
             />
           }
         >
@@ -874,9 +1014,8 @@ function App({ repository, aiTransport, aiKeyStore }: AppProps): ReactElement {
             isHydrating={isHydrating}
             onResetAllData={handleResetAllData}
             onClose={handleCloseSettings}
-            returnFocusRef={
-              settingsInitialSection === "ai" ? assistantButtonRef : settingsButtonRef
-            }
+            returnFocusRef={settingsReturnFocusRef}
+            deferFocusReturn
             aiSettings={aiSettings}
             onUpdateAiSettings={updateAiSettings}
             keyStore={keyStore}

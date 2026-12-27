@@ -34,6 +34,7 @@ import {
 } from "../storage/storageMaintenance";
 import type { PersistenceStatus } from "../storage/TaskRepository";
 import { APP_COMMIT_SHA, APP_VERSION, formatAppVersion } from "../utils/appVersion";
+import { trapFocusTabKey } from "../utils/focusTrap";
 import { CloseIcon } from "./Icons";
 import { AiAssistantSection } from "./settings/AiAssistantSection";
 import { AppearanceSection } from "./settings/AppearanceSection";
@@ -63,6 +64,8 @@ export interface SettingsModalProps {
   readonly onResetAllData: () => Promise<boolean>;
   readonly onClose: () => void;
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
+  /** When true, the parent restores focus after React removes `inert` from background regions. */
+  readonly deferFocusReturn?: boolean;
   readonly storage?: Storage | null;
   readonly now?: () => number;
   readonly aiSettings?: AiSettings;
@@ -75,23 +78,7 @@ export interface SettingsModalProps {
   readonly appCommitSha?: string | null;
 }
 
-const FOCUSABLE_SELECTOR = [
-  'button:not(:disabled):not([tabindex="-1"])',
-  '[href]:not([tabindex="-1"])',
-  'input:not(:disabled):not([tabindex="-1"])',
-  'select:not(:disabled):not([tabindex="-1"])',
-  'textarea:not(:disabled):not([tabindex="-1"])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(", ");
-
 const defaultNow = (): number => Date.now();
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  const candidates = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-  return candidates.filter(
-    (element) => !element.hasAttribute("hidden") && element.closest("[hidden], [inert]") === null,
-  );
-}
 
 /**
  * Unified accessible Settings dialog organized in independent sections:
@@ -111,6 +98,7 @@ export function SettingsModal({
   onResetAllData,
   onClose,
   returnFocusRef,
+  deferFocusReturn = false,
   storage,
   now = defaultNow,
   aiSettings,
@@ -193,7 +181,9 @@ export function SettingsModal({
       return;
     }
     onClose();
-    returnFocusRef?.current?.focus();
+    if (!deferFocusReturn) {
+      returnFocusRef?.current?.focus();
+    }
   };
 
   useEffect(() => {
@@ -267,7 +257,9 @@ export function SettingsModal({
           return;
         }
         onClose();
-        returnFocusRef?.current?.focus();
+        if (!deferFocusReturn) {
+          returnFocusRef?.current?.focus();
+        }
         return;
       }
 
@@ -279,37 +271,14 @@ export function SettingsModal({
       if (!dialog) {
         return;
       }
-      const focusable = getFocusableElements(dialog);
-      if (focusable.length === 0) {
-        event.preventDefault();
-        dialog.focus();
-        return;
-      }
-
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      const active = document.activeElement;
-
-      if (!dialog.contains(active) || active === dialog) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-        return;
-      }
-
-      if (event.shiftKey && active === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus();
-      }
+      trapFocusTabKey(event, dialog);
     };
 
     document.addEventListener("keydown", handleKeyDown);
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [onClose, pendingImport, returnFocusRef, showResetConfirm]);
+  }, [deferFocusReturn, onClose, pendingImport, returnFocusRef, showResetConfirm]);
 
   const handleExportWorkspace = () => {
     setDataError(null);
@@ -390,11 +359,10 @@ export function SettingsModal({
       return;
     }
     const snapshot = pendingImport.snapshot;
-    shouldRefocusImportTriggerRef.current = true;
     setPendingImport(null);
     setDataError(null);
     onImportWorkspace(snapshot);
-    refreshUsage();
+    closeAndReturnFocus();
   };
 
   const handlePruningModeChange = (mode: string) => {
@@ -433,12 +401,8 @@ export function SettingsModal({
     if (!canPrune || pruningPolicy.mode === "off" || pruningPreview.eligibleTaskIds.length === 0) {
       return;
     }
-    // Move focus immediately to the rule selector so focus never lands on a disabled button
-    // or drops to document.body after pruning completes.
-    pruningModeSelectRef.current?.focus();
     onPruneCompleted(pruningPreview.eligibleTaskIds);
-    setPreviewNow(now());
-    refreshUsage();
+    closeAndReturnFocus();
   };
 
   const handleDownloadBackup = (backupKey: string) => {

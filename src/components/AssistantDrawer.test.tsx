@@ -14,7 +14,7 @@ import {
 import { WORKSPACE_SCHEMA_VERSION, type WorkspaceSnapshotV2 } from "../domain/types";
 import type { BatchableWorkspaceAction } from "../domain/workspaceReducer";
 import { DEFAULT_AI_SETTINGS } from "../hooks/useAiSettings";
-import { MOBILE_DRAWER_MEDIA_QUERY } from "../utils/breakpoints";
+import { ASSISTANT_OVERLAY_MEDIA_QUERY } from "../utils/breakpoints";
 import {
   AssistantDrawer,
   QUICK_ACTIONS,
@@ -726,18 +726,23 @@ describe("AssistantDrawer", () => {
     await user.click(screen.getByRole("button", { name: "Send message" }));
 
     expect(
-      await screen.findByText(/Stopped after reaching the tool-call limit for this turn/i),
+      await within(screen.getByRole("log", { name: "Conversation" })).findByText(
+        /Stopped after reaching the tool-call limit for this turn/i,
+      ),
     ).toBeInTheDocument();
+    expect(
+      document.querySelector('#assistant-drawer .sr-only[aria-live="polite"]'),
+    ).toHaveTextContent(/Stopped after reaching the tool-call limit for this turn/i);
   });
 
-  it("renders mobile overlay scrim, sets aria-modal='true', and restores focus on scrim dismiss", async () => {
+  it("renders overlay scrim below 1100px, sets aria-modal='true', traps focus, and restores focus on scrim dismiss", async () => {
     const user = userEvent.setup();
     const originalMatchMedia = window.matchMedia;
     Object.defineProperty(window, "matchMedia", {
       writable: true,
       configurable: true,
       value: vi.fn<(query: string) => MediaQueryList>((query: string) => ({
-        matches: query === MOBILE_DRAWER_MEDIA_QUERY,
+        matches: query === ASSISTANT_OVERLAY_MEDIA_QUERY,
         media: query,
         onchange: null,
         addListener: vi.fn<(listener: (ev: MediaQueryListEvent) => void) => void>(),
@@ -748,27 +753,55 @@ describe("AssistantDrawer", () => {
       })),
     });
 
-    const onClose = vi.fn<() => void>();
-    render(
-      <DrawerHarness
-        keyStore={createConfiguredKeyStore()}
-        transport={new FakeTransport([])}
-        onClose={onClose}
-      />,
-    );
+    try {
+      const onClose = vi.fn<() => void>();
+      render(
+        <DrawerHarness
+          keyStore={createConfiguredKeyStore()}
+          transport={new FakeTransport([])}
+          onClose={onClose}
+        />,
+      );
 
-    const dialog = screen.getByRole("dialog", { name: "AI Assistant" });
-    expect(dialog).toHaveAttribute("aria-modal", "true");
-    const scrim = screen.getByRole("button", { name: "Close AI Assistant overlay" });
-    await user.click(scrim);
-    expect(onClose).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "Toggle AI Assistant" })).toHaveFocus();
+      const dialog = screen.getByRole("dialog", { name: "AI Assistant" });
+      expect(dialog).toHaveAttribute("id", "assistant-drawer");
+      expect(dialog).toHaveAttribute("aria-modal", "true");
+      expect(screen.getByRole("group", { name: "Quick actions" })).toBeInTheDocument();
+      expect(screen.getByRole("log", { name: "Conversation" })).toBeInTheDocument();
 
-    Object.defineProperty(window, "matchMedia", {
-      writable: true,
-      configurable: true,
-      value: originalMatchMedia,
-    });
+      const scrim = document.querySelector(".assistant-scrim");
+      expect(scrim).toHaveAttribute("aria-hidden", "true");
+      expect(scrim?.tagName).toBe("DIV");
+
+      // Tab wraps inside the overlay drawer.
+      const focusables = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          "button:not(:disabled), textarea:not(:disabled), a[href]",
+        ),
+      );
+      focusables[focusables.length - 1].focus();
+      const tabEvent = new KeyboardEvent("keydown", {
+        key: "Tab",
+        bubbles: true,
+        cancelable: true,
+      });
+      document.dispatchEvent(tabEvent);
+      expect(tabEvent.defaultPrevented).toBe(true);
+      expect(focusables[0]).toHaveFocus();
+
+      if (!scrim) {
+        throw new Error("Missing .assistant-scrim");
+      }
+      await user.click(scrim);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: "Toggle AI Assistant" })).toHaveFocus();
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        writable: true,
+        configurable: true,
+        value: originalMatchMedia,
+      });
+    }
   });
 
   it("aborts in-flight turn and discards late results when sessionEpoch advances", async () => {
@@ -906,6 +939,8 @@ describe("AssistantDrawer", () => {
         functionCalls: [],
       });
       expect(await screen.findByText("Hello world!")).toBeInTheDocument();
+      const liveRegion = document.querySelector('#assistant-drawer .sr-only[aria-live="polite"]');
+      expect(liveRegion).toHaveTextContent("Assistant replied.");
     } finally {
       if (originalDescriptor) {
         Object.defineProperty(Element.prototype, "scrollIntoView", originalDescriptor);
@@ -915,5 +950,103 @@ describe("AssistantDrawer", () => {
       rafSpy.mockRestore();
       cancelRafSpy.mockRestore();
     }
+  });
+
+  it("skips Escape close while a keyboard task drag is active", () => {
+    const onClose = vi.fn<() => void>();
+    const isDraggingTaskRef = { current: true };
+    render(
+      <AssistantDrawer
+        workspaceSnapshot={baseSnapshot}
+        aiSettings={DEFAULT_AI_SETTINGS}
+        keyStore={createConfiguredKeyStore()}
+        keyStoreState={{ mode: "session", hasKey: true, ttl: "7d", expiresAt: null }}
+        onKeyStoreStateSync={vi.fn<() => void>()}
+        transport={new FakeTransport([])}
+        messages={[]}
+        onMessagesChange={vi.fn<
+          (
+            value:
+              | readonly AssistantChatMessage[]
+              | ((prev: readonly AssistantChatMessage[]) => readonly AssistantChatMessage[]),
+          ) => void
+        >()}
+        history={[]}
+        onHistoryChange={vi.fn<(history: readonly AgentStep[]) => void>()}
+        stagedPlan={null}
+        onStagedPlanChange={vi.fn<(plan: ChangePlan | null) => void>()}
+        onApplyChangePlan={vi.fn<
+          (actions: readonly BatchableWorkspaceAction[], summary: string) => ApplyChangePlanResult
+        >(() => ({ ok: true, appliedCount: 1 }))}
+        onOpenAiSettings={vi.fn<() => void>()}
+        onClose={onClose}
+        isDraggingTaskRef={isDraggingTaskRef}
+      />,
+    );
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(onClose).not.toHaveBeenCalled();
+
+    isDraggingTaskRef.current = false;
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores focus to composer after discarding a staged plan", async () => {
+    const user = userEvent.setup();
+    const onStagedPlanChange = vi.fn<(plan: ChangePlan | null) => void>();
+    const plan: ChangePlan = {
+      id: "plan-discard",
+      summary: "Add follow-up",
+      riskTier: "SAFE",
+      createdAt: 1_000,
+      baseUpdatedAt: baseSnapshot.updatedAt,
+      items: [
+        {
+          id: "item-1",
+          description: 'Add task "Follow up"',
+          riskTier: "SAFE",
+          selectedByDefault: true,
+          action: {
+            type: "ADD_TASK",
+            id: "new-task-1",
+            listId: "list-1",
+            title: "Follow up",
+          },
+        },
+      ],
+    };
+
+    render(
+      <AssistantDrawer
+        workspaceSnapshot={baseSnapshot}
+        aiSettings={DEFAULT_AI_SETTINGS}
+        keyStore={createConfiguredKeyStore()}
+        keyStoreState={{ mode: "session", hasKey: true, ttl: "7d", expiresAt: null }}
+        onKeyStoreStateSync={vi.fn<() => void>()}
+        transport={new FakeTransport([])}
+        messages={[]}
+        onMessagesChange={vi.fn<
+          (
+            value:
+              | readonly AssistantChatMessage[]
+              | ((prev: readonly AssistantChatMessage[]) => readonly AssistantChatMessage[]),
+          ) => void
+        >()}
+        history={[]}
+        onHistoryChange={vi.fn<(history: readonly AgentStep[]) => void>()}
+        stagedPlan={plan}
+        onStagedPlanChange={onStagedPlanChange}
+        onApplyChangePlan={vi.fn<
+          (actions: readonly BatchableWorkspaceAction[], summary: string) => ApplyChangePlanResult
+        >(() => ({ ok: true, appliedCount: 1 }))}
+        onOpenAiSettings={vi.fn<() => void>()}
+        onClose={vi.fn<() => void>()}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    expect(onStagedPlanChange).toHaveBeenCalledWith(null);
+    expect(screen.getByLabelText("Ask AI Assistant")).toHaveFocus();
   });
 });

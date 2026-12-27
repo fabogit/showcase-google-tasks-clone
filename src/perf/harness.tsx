@@ -92,7 +92,7 @@ export async function createScenarioRunner(
         profilerDurations.length = 0;
 
         if (scenario === "search-typing") {
-          const input = screen.getByLabelText("Search tasks");
+          const input = screen.getByRole("searchbox", { name: "Search tasks" });
           for (const value of SEARCH_INPUT_VALUES) {
             fireEvent.change(input, { target: { value } });
           }

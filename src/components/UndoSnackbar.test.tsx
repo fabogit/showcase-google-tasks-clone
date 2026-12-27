@@ -31,7 +31,10 @@ describe("UndoSnackbar", () => {
     );
 
     const status = screen.getByRole("status");
+    expect(status.tagName).toBe("OUTPUT");
     expect(status).toHaveTextContent("Task deleted");
+    expect(status).not.toHaveTextContent("Undo");
+    expect(status).not.toHaveTextContent("Dismiss notification");
 
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     expect(onUndo).toHaveBeenCalledTimes(1);
@@ -66,7 +69,11 @@ describe("UndoSnackbar", () => {
           />
         </>,
       );
-      return { onDismiss, snackbar: screen.getByRole("status") };
+      const snackbar = document.querySelector(".undo-snackbar");
+      if (!snackbar) {
+        throw new Error("Missing .undo-snackbar container");
+      }
+      return { onDismiss, snackbar };
     }
 
     it("does not auto-hide while hovered and restarts the countdown on leave", () => {
@@ -141,7 +148,11 @@ describe("UndoSnackbar", () => {
       const props = { onUndo: vi.fn<() => void>(), onDismiss, autoHideDurationMs: 3000 };
       const { rerender } = render(<UndoSnackbar undoEntry={ENTRY} {...props} />);
 
-      fireEvent.mouseEnter(screen.getByRole("status"));
+      const snackbar = document.querySelector(".undo-snackbar");
+      if (!snackbar) {
+        throw new Error("Missing .undo-snackbar container");
+      }
+      fireEvent.mouseEnter(snackbar);
       // Undo clicked under the pointer: the element disappears without a mouseleave.
       rerender(<UndoSnackbar undoEntry={null} {...props} />);
       rerender(<UndoSnackbar undoEntry={{ ...ENTRY, id: "u2" }} {...props} />);

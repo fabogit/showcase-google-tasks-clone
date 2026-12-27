@@ -86,7 +86,7 @@ export function CleanupSection({
       ) : null}
 
       <div className="settings-cleanup-preview">
-        <p className="settings-section-note">
+        <p className="settings-section-note" aria-live="polite" aria-atomic="true">
           {pruningPolicy.mode === "off"
             ? "Choose a pruning rule above to preview completed tasks eligible for removal."
             : pruningPreview.eligibleTaskCount === 0

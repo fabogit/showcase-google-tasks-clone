@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -30,7 +31,8 @@ import type { WorkspaceSnapshotV2 } from "../domain/types";
 import type { BatchableWorkspaceAction } from "../domain/workspaceReducer";
 import type { AiSettings } from "../hooks/useAiSettings";
 import { useMediaQuery } from "../hooks/useMediaQuery";
-import { MOBILE_DRAWER_MEDIA_QUERY } from "../utils/breakpoints";
+import { ASSISTANT_OVERLAY_MEDIA_QUERY } from "../utils/breakpoints";
+import { trapFocusTabKey } from "../utils/focusTrap";
 import { createId } from "../utils/id";
 import { pluralize } from "../utils/pluralize";
 import { CloseIcon, RefreshIcon, SendIcon, SettingsIcon, SparklesIcon, StopIcon } from "./Icons";
@@ -102,6 +104,12 @@ export interface AssistantDrawerProps {
   readonly onOpenAiSettings: () => void;
   readonly onClose: () => void;
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
+  /** Populated with the best in-drawer element so closing SettingsModal restores focus inside the drawer. */
+  readonly settingsReturnFocusRef?: RefObject<HTMLElement | null>;
+  /** When true, the parent restores focus after React removes `inert` from background regions. */
+  readonly deferFocusReturn?: boolean;
+  /** Read synchronously on Escape so an active keyboard task drag is cancelled before closing the drawer. */
+  readonly isDraggingTaskRef?: RefObject<boolean>;
   readonly isSettingsOpen?: boolean;
   readonly sessionEpoch?: number;
 }
@@ -205,10 +213,14 @@ export function AssistantDrawer({
   onOpenAiSettings,
   onClose,
   returnFocusRef,
+  settingsReturnFocusRef,
+  deferFocusReturn = false,
+  isDraggingTaskRef,
   isSettingsOpen = false,
   sessionEpoch = 0,
 }: AssistantDrawerProps): ReactElement {
-  const isMobile = useMediaQuery(MOBILE_DRAWER_MEDIA_QUERY);
+  const isOverlay = useMediaQuery(ASSISTANT_OVERLAY_MEDIA_QUERY);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const configureButtonRef = useRef<HTMLButtonElement>(null);
   const feedRef = useRef<HTMLDivElement>(null);
@@ -228,6 +240,7 @@ export function AssistantDrawer({
   const [streamingText, setStreamingText] = useState("");
   const [toolActivity, setToolActivity] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
   const defaultTransport = useMemo(() => createGeminiTransport(), []);
   const activeTransport = transport ?? defaultTransport;
@@ -303,9 +316,22 @@ export function AssistantDrawer({
         setStreamingText("");
         setToolActivity(null);
         setErrorBanner(null);
+        setLiveAnnouncement("");
       }
     }
   }, [sessionEpoch, keyStoreState.hasKey, keyStore]);
+
+  useLayoutEffect(() => {
+    if (!settingsReturnFocusRef) {
+      return;
+    }
+    settingsReturnFocusRef.current = keyStoreState.hasKey
+      ? composerRef.current
+      : configureButtonRef.current;
+    return () => {
+      settingsReturnFocusRef.current = null;
+    };
+  }, [keyStoreState.hasKey, settingsReturnFocusRef]);
 
   useEffect(() => {
     if (didInitialFocusRef.current || isSettingsOpen) {
@@ -321,17 +347,30 @@ export function AssistantDrawer({
 
   useEffect(() => {
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape" && !isSettingsOpen && !event.defaultPrevented) {
+      if (isSettingsOpen) {
+        return;
+      }
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        if (isDraggingTaskRef?.current) {
+          return;
+        }
         event.preventDefault();
         onClose();
-        returnFocusRef?.current?.focus();
+        if (!deferFocusReturn) {
+          returnFocusRef?.current?.focus();
+        }
+        return;
+      }
+
+      if (isOverlay && event.key === "Tab" && dialogRef.current) {
+        trapFocusTabKey(event, dialogRef.current);
       }
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [isSettingsOpen, onClose, returnFocusRef]);
+  }, [deferFocusReturn, isDraggingTaskRef, isOverlay, isSettingsOpen, onClose, returnFocusRef]);
 
   useEffect(() => {
     if (isFeedPinnedRef.current) {
@@ -350,7 +389,9 @@ export function AssistantDrawer({
 
   const closeAndReturnFocus = () => {
     onClose();
-    returnFocusRef?.current?.focus();
+    if (!deferFocusReturn) {
+      returnFocusRef?.current?.focus();
+    }
   };
 
   const handleStop = () => {
@@ -461,15 +502,24 @@ export function AssistantDrawer({
         text: assistantText,
       };
       onMessagesChange((prev) => [...prev, assistantMessage]);
-    } else if (outcome.result.proposedPlan === null) {
+      setLiveAnnouncement(
+        outcome.result.proposedPlan !== null
+          ? "Assistant replied and proposed a change plan for review."
+          : "Assistant replied.",
+      );
+    } else if (outcome.result.proposedPlan !== null) {
+      setLiveAnnouncement("Proposed change plan ready for review.");
+    } else {
+      const fallbackText = outcome.result.hitMaxToolRounds
+        ? "Stopped after reaching the tool-call limit for this turn. Try a narrower request or ask me to continue."
+        : "No response was returned for this turn. Please try again.";
       const fallbackNotice: AssistantChatMessage = {
         id: createId(),
         role: "system",
-        text: outcome.result.hitMaxToolRounds
-          ? "Stopped after reaching the tool-call limit for this turn. Try a narrower request or ask me to continue."
-          : "No response was returned for this turn. Please try again.",
+        text: fallbackText,
       };
       onMessagesChange((prev) => [...prev, fallbackNotice]);
+      setLiveAnnouncement(fallbackText);
     }
   };
 
@@ -506,6 +556,7 @@ export function AssistantDrawer({
       text: `Applied "${summary}" (${count} ${pluralize(count, "change")}). Use Undo to revert.`,
     };
     onMessagesChange((prev) => [...prev, notice]);
+    composerRef.current?.focus();
   };
 
   const handleDiscardPlan = () => {
@@ -519,26 +570,32 @@ export function AssistantDrawer({
       text: "Discarded proposed changes.",
     };
     onMessagesChange((prev) => [...prev, notice]);
+    composerRef.current?.focus();
   };
 
   return (
     <>
-      {isMobile ? (
-        <button
-          type="button"
+      {isOverlay ? (
+        <div
           className="assistant-scrim"
+          role="presentation"
+          aria-hidden="true"
           onClick={closeAndReturnFocus}
-          aria-label="Close AI Assistant overlay"
         />
       ) : null}
 
       <dialog
+        ref={dialogRef}
+        id="assistant-drawer"
         open
         className="assistant-drawer"
         aria-label="AI Assistant"
-        aria-modal={isMobile ? "true" : undefined}
+        aria-modal={isOverlay ? "true" : undefined}
         tabIndex={-1}
       >
+        <div className="sr-only" aria-live="polite" aria-atomic="true">
+          {liveAnnouncement}
+        </div>
         <div className="assistant-header">
           <div className="assistant-header-title">
             <SparklesIcon size={18} className="assistant-header-icon" />
@@ -618,7 +675,7 @@ export function AssistantDrawer({
           </div>
         ) : (
           <div className="assistant-body">
-            <div className="assistant-quick-actions" aria-label="Quick actions">
+            <fieldset className="assistant-quick-actions" aria-label="Quick actions">
               {QUICK_ACTIONS.map((action) => (
                 <button
                   key={action.id}
@@ -630,11 +687,12 @@ export function AssistantDrawer({
                   {action.label}
                 </button>
               ))}
-            </div>
+            </fieldset>
 
             <div
               ref={feedRef}
               className="assistant-feed"
+              role="log"
               aria-label="Conversation"
               onScroll={handleFeedScroll}
             >
@@ -702,6 +760,8 @@ export function AssistantDrawer({
             <form className="assistant-composer" onSubmit={handleSubmit}>
               <textarea
                 ref={composerRef}
+                name="assistantPrompt"
+                autoComplete="off"
                 className="assistant-composer-input"
                 rows={2}
                 value={inputValue}

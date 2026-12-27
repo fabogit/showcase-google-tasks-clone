@@ -33,6 +33,10 @@
   --md-sys-color-snackbar-bg: #303030;
   --md-sys-color-snackbar-text: #f2f2f2;
   --md-sys-color-snackbar-action: #a8c7fa;
+  --md-sys-color-snackbar-hover: rgba(255, 255, 255, 0.12);
+
+  --workspace-card-max-width: 60rem;
+  --app-header-height: 64px;
 
   --md-sys-color-due-overdue: #b3261e;
   --md-sys-color-due-today: #0b57d0;
@@ -85,7 +89,8 @@ html.dark {
 
   --md-sys-color-snackbar-bg: #e3e3e3;
   --md-sys-color-snackbar-text: #1f1f1f;
-  --md-sys-color-snackbar-action: #0b57d0;
+  --md-sys-color-snackbar-action: #0842a0;
+  --md-sys-color-snackbar-hover: rgba(0, 0, 0, 0.08);
 
   --md-sys-color-due-overdue: #f2b8b5;
   --md-sys-color-due-today: #a8c7fa;

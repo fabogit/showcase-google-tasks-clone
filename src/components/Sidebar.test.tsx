@@ -22,11 +22,13 @@ function mockViewport(isMobile: boolean) {
   }));
 }
 
-function renderSidebar(isOpen: boolean) {
+function renderSidebar(isOpen: boolean, options?: { mainContent?: HTMLElement }) {
   const onCloseMobile = vi.fn<() => void>();
+  const onSelectView = vi.fn<() => void>();
   const menuButton = document.createElement("button");
   document.body.append(menuButton);
   const returnFocusRef = { current: menuButton };
+  const mainContentRef = options?.mainContent ? { current: options.mainContent } : undefined;
 
   const ui = (open: boolean) => (
     <Sidebar
@@ -34,12 +36,13 @@ function renderSidebar(isOpen: boolean) {
       tasks={[]}
       activeView={{ kind: "list", listId: "l1" }}
       isOpen={open}
-      onSelectView={vi.fn<() => void>()}
+      onSelectView={onSelectView}
       onCreateList={vi.fn<() => void>()}
       onRenameList={vi.fn<() => void>()}
       onDeleteList={vi.fn<() => void>()}
       onCloseMobile={onCloseMobile}
       returnFocusRef={returnFocusRef}
+      mainContentRef={mainContentRef}
     />
   );
   const utils = render(ui(isOpen));
@@ -47,6 +50,7 @@ function renderSidebar(isOpen: boolean) {
   return {
     ...utils,
     onCloseMobile,
+    onSelectView,
     menuButton,
     setOpen: (open: boolean) => utils.rerender(ui(open)),
     aside: () => document.querySelector("aside.app-sidebar") as HTMLElement,
@@ -114,14 +118,90 @@ describe("Sidebar mobile drawer accessibility", () => {
     expect(onCloseMobile).not.toHaveBeenCalled();
   });
 
-  it("never makes the sidebar inert or steals focus on desktop", () => {
+  it("collapses and becomes inert on desktop when closed, and ignores Escape when open", () => {
     mockViewport(false);
-    const { aside, onCloseMobile, menuButton } = renderSidebar(false);
+    const { aside, onCloseMobile, menuButton, setOpen } = renderSidebar(true);
 
     expect(aside()).not.toHaveAttribute("inert");
+    expect(aside()).not.toHaveClass("collapsed");
+    expect(aside()).toHaveAttribute("aria-label", "Task lists sidebar");
     fireEvent.keyDown(document.body, { key: "Escape" });
     expect(onCloseMobile).not.toHaveBeenCalled();
     expect(menuButton).not.toHaveFocus();
+
+    setOpen(false);
+    expect(aside()).toHaveClass("collapsed");
+    expect(aside()).toHaveAttribute("inert");
+  });
+
+  it("renders mobile drawer as modal dialog with close button, focus trap, and Escape preventDefault", () => {
+    mockViewport(true);
+    const { aside, onCloseMobile, menuButton } = renderSidebar(true);
+
+    expect(aside()).toHaveAttribute("role", "dialog");
+    expect(aside()).toHaveAttribute("aria-modal", "true");
+    expect(aside()).toHaveAttribute("aria-label", "Task lists navigation");
+    expect(screen.getByRole("button", { name: "Close navigation drawer" })).toBeInTheDocument();
+
+    const scrim = document.querySelector(".sidebar-scrim");
+    expect(scrim).toHaveAttribute("aria-hidden", "true");
+    expect(scrim?.tagName).toBe("DIV");
+
+    // Tab wraps from last focusable button back to first inside drawer.
+    const buttons = Array.from(
+      aside().querySelectorAll<HTMLButtonElement>("button:not(:disabled)"),
+    );
+    buttons[buttons.length - 1].focus();
+    const tabEvent = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    document.dispatchEvent(tabEvent);
+    expect(tabEvent.defaultPrevented).toBe(true);
+    expect(buttons[0]).toHaveFocus();
+
+    // Shift+Tab wraps from first back to last.
+    const shiftTabEvent = new KeyboardEvent("keydown", {
+      key: "Tab",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    document.dispatchEvent(shiftTabEvent);
+    expect(shiftTabEvent.defaultPrevented).toBe(true);
+    expect(buttons[buttons.length - 1]).toHaveFocus();
+
+    // Escape calls preventDefault so no second overlay closes simultaneously.
+    const escapeEvent = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
+    document.dispatchEvent(escapeEvent);
+    expect(escapeEvent.defaultPrevented).toBe(true);
+    expect(onCloseMobile).toHaveBeenCalledTimes(1);
+    expect(menuButton).toHaveFocus();
+  });
+
+  it("restores focus on inline create/rename close and moves focus to main content on mobile select", async () => {
+    mockViewport(true);
+    const user = userEvent.setup();
+    const mainEl = document.createElement("main");
+    mainEl.id = "main-content";
+    mainEl.tabIndex = -1;
+    document.body.append(mainEl);
+
+    const { onCloseMobile, onSelectView } = renderSidebar(true, { mainContent: mainEl });
+
+    await user.click(screen.getByRole("button", { name: "Create new list" }));
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("button", { name: "Create new list" })).toHaveFocus();
+
+    await user.click(screen.getByRole("button", { name: 'Rename list "My Tasks"' }));
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("button", { name: /^My Tasks/ })).toHaveFocus();
+
+    await user.click(screen.getByRole("button", { name: /Starred/ }));
+    expect(onSelectView).toHaveBeenCalledWith({ kind: "starred" });
+    expect(onCloseMobile).toHaveBeenCalledTimes(1);
+    expect(mainEl).toHaveFocus();
   });
 
   it("renders sidebar-scrim only when the mobile drawer is open", () => {

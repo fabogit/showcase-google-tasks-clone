@@ -22,6 +22,7 @@ interface HeaderProps {
   readonly assistantButtonRef?: Ref<HTMLButtonElement>;
   readonly onOpenSettings: () => void;
   readonly settingsButtonRef?: Ref<HTMLButtonElement>;
+  readonly inert?: boolean;
 }
 
 export function Header({
@@ -37,9 +38,10 @@ export function Header({
   assistantButtonRef,
   onOpenSettings,
   settingsButtonRef,
+  inert = false,
 }: HeaderProps): ReactElement {
   return (
-    <header className="app-header">
+    <header className="app-header" inert={inert}>
       <div className="header-brand">
         <button
           ref={menuButtonRef}
@@ -48,6 +50,7 @@ export function Header({
           onClick={onToggleSidebar}
           aria-label="Toggle navigation drawer"
           aria-expanded={isSidebarOpen}
+          aria-controls="app-sidebar"
         >
           <MenuIcon />
         </button>
@@ -55,17 +58,14 @@ export function Header({
         <h1>Tasks</h1>
       </div>
 
-      <div className="header-search-wrap">
-        <form
-          className="header-search"
-          onSubmit={(event) => event.preventDefault()}
-          aria-label="Search tasks form"
-        >
+      <search className="header-search-wrap" aria-label="Search tasks">
+        <form className="header-search" onSubmit={(event) => event.preventDefault()}>
           <SearchIcon className="header-search-icon" />
           <input
             id="task-search-input"
             name="search"
             type="search"
+            autoComplete="off"
             className="header-search-input"
             value={searchQuery}
             onChange={(event) => onSearchQueryChange(event.target.value)}
@@ -83,7 +83,7 @@ export function Header({
             </button>
           ) : null}
         </form>
-      </div>
+      </search>
 
       <div className="header-actions">
         <div className="theme-selector">
@@ -110,6 +110,7 @@ export function Header({
           onClick={onToggleAssistant}
           aria-label="Toggle AI Assistant"
           aria-expanded={isAssistantOpen}
+          aria-controls="assistant-drawer"
           title="AI Assistant (Ctrl+J)"
         >
           <SparklesIcon />
