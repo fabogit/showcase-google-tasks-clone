@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -170,6 +171,14 @@ export function SettingsModal({
         : null;
   const canPrune = !isReadOnly && !isHydrating && !isResetting;
   const showResetConfirm = isConfirmingReset && !isHydrating && !isReadOnly && usage.available;
+  const hasPendingImport = pendingImport !== null;
+  const keyDownStateRef = useRef({
+    showResetConfirm,
+    hasPendingImport,
+    onClose,
+    returnFocusRef,
+    deferFocusReturn,
+  });
 
   const pruningPreview = useMemo(
     () => selectPrunableCompletedTasks(workspaceSnapshot.tasks, pruningPolicy, previewNow),
@@ -237,28 +246,45 @@ export function SettingsModal({
     }
   }, [isResetting]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    keyDownStateRef.current = {
+      showResetConfirm,
+      hasPendingImport,
+      onClose,
+      returnFocusRef,
+      deferFocusReturn,
+    };
+  }, [deferFocusReturn, hasPendingImport, onClose, returnFocusRef, showResetConfirm]);
+
+  useLayoutEffect(() => {
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
         if (isResettingRef.current) {
           return;
         }
-        if (showResetConfirm) {
+        const {
+          showResetConfirm: isResetConfirmOpen,
+          hasPendingImport,
+          onClose: handleClose,
+          returnFocusRef: targetReturnFocusRef,
+          deferFocusReturn: shouldDeferFocusReturn,
+        } = keyDownStateRef.current;
+        if (isResetConfirmOpen) {
           shouldRefocusResetTriggerRef.current = true;
           setIsConfirmingReset(false);
           setActionError(null);
           return;
         }
-        if (pendingImport !== null) {
+        if (hasPendingImport) {
           shouldRefocusImportTriggerRef.current = true;
           setPendingImport(null);
           setDataError(null);
           return;
         }
-        onClose();
-        if (!deferFocusReturn) {
-          returnFocusRef?.current?.focus();
+        handleClose();
+        if (!shouldDeferFocusReturn) {
+          targetReturnFocusRef?.current?.focus();
         }
         return;
       }
@@ -278,7 +304,7 @@ export function SettingsModal({
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [deferFocusReturn, onClose, pendingImport, returnFocusRef, showResetConfirm]);
+  }, []);
 
   const handleExportWorkspace = () => {
     setDataError(null);

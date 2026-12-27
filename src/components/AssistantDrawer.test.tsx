@@ -1,6 +1,6 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { ChangePlan } from "../ai/changePlan";
 import { createKeyStore, type KeyStore } from "../ai/keyStore";
@@ -1048,5 +1048,76 @@ describe("AssistantDrawer", () => {
     await user.click(screen.getByRole("button", { name: "Discard" }));
     expect(onStagedPlanChange).toHaveBeenCalledWith(null);
     expect(screen.getByLabelText("Ask AI Assistant")).toHaveFocus();
+  });
+
+  it("ignores Escape immediately after isSettingsOpen flips to true", () => {
+    const onClose = vi.fn<() => void>();
+    let defaultPrevented: boolean | null = null;
+
+    function CommitEscapeProbe({ active }: { readonly active: boolean }) {
+      useLayoutEffect(() => {
+        if (!active) {
+          return;
+        }
+        const event = new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        });
+        document.dispatchEvent(event);
+        defaultPrevented = event.defaultPrevented;
+      }, [active]);
+      return null;
+    }
+
+    const commonProps = {
+      workspaceSnapshot: baseSnapshot,
+      aiSettings: DEFAULT_AI_SETTINGS,
+      keyStore: createConfiguredKeyStore(),
+      keyStoreState: {
+        mode: "session" as const,
+        hasKey: true,
+        ttl: "7d" as const,
+        expiresAt: null,
+      },
+      onKeyStoreStateSync: vi.fn<() => void>(),
+      transport: new FakeTransport([]),
+      messages: [] as readonly AssistantChatMessage[],
+      onMessagesChange:
+        vi.fn<
+          (
+            value:
+              | readonly AssistantChatMessage[]
+              | ((prev: readonly AssistantChatMessage[]) => readonly AssistantChatMessage[]),
+          ) => void
+        >(),
+      history: [] as readonly AgentStep[],
+      onHistoryChange: vi.fn<(history: readonly AgentStep[]) => void>(),
+      stagedPlan: null,
+      onStagedPlanChange: vi.fn<(plan: ChangePlan | null) => void>(),
+      onApplyChangePlan: vi.fn<
+        (actions: readonly BatchableWorkspaceAction[], summary: string) => ApplyChangePlanResult
+      >(() => ({ ok: true, appliedCount: 1 })),
+      onOpenAiSettings: vi.fn<() => void>(),
+      onClose,
+    };
+
+    const { rerender } = render(
+      <>
+        <AssistantDrawer {...commonProps} isSettingsOpen={false} />
+        <CommitEscapeProbe active={false} />
+      </>,
+    );
+    // Sibling useLayoutEffect runs in the commit phase immediately after AssistantDrawer's
+    // useLayoutEffect and strictly before any passive useEffect flushes.
+    rerender(
+      <>
+        <AssistantDrawer {...commonProps} isSettingsOpen={true} />
+        <CommitEscapeProbe active={true} />
+      </>,
+    );
+
+    expect(defaultPrevented).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { createKeyStore, type KeyStore } from "../ai/keyStore";
 import { MAX_IMPORT_BYTES, exportWorkspaceBackup } from "../domain/portability";
@@ -1039,5 +1041,76 @@ describe("SettingsModal", () => {
     await Promise.resolve();
     expect(consoleErrorSpy).not.toHaveBeenCalled();
     consoleErrorSpy.mockRestore();
+  });
+
+  it("syncs Escape priority synchronously during commit for reset confirmation and import preview", async () => {
+    const onClose = vi.fn<() => void>();
+    const storage = createMemoryStorage({ [WORKSPACE_V2_STORAGE_KEY]: "{}" });
+    const actEnv = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    const previousActEnv = actEnv.IS_REACT_ACT_ENVIRONMENT;
+    actEnv.IS_REACT_ACT_ENVIRONMENT = false;
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const activeObservers: MutationObserver[] = [];
+
+    const waitForRegionAndDispatchEscape = (label: string) =>
+      new Promise<void>((resolve) => {
+        const currentObserver = new MutationObserver(() => {
+          if (container.querySelector(`[aria-label="${label}"]`)) {
+            currentObserver.disconnect();
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+            resolve();
+          }
+        });
+        activeObservers.push(currentObserver);
+        currentObserver.observe(container, { childList: true, subtree: true });
+      });
+
+    try {
+      flushSync(() => {
+        root.render(<ModalHarness storage={storage} onClose={onClose} />);
+      });
+
+      // Reset confirm: dispatch Escape from MutationObserver immediately after DOM commit.
+      const buttonByText = Array.from(container.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Reset all data",
+      );
+      if (!buttonByText) throw new Error("Missing Reset all data button");
+      const resetHandled = waitForRegionAndDispatchEscape("Confirm reset");
+      buttonByText.click();
+      await resetHandled;
+      expect(onClose).not.toHaveBeenCalled();
+      await waitFor(() => {
+        expect(container.querySelector('[aria-label="Confirm reset"]')).toBeNull();
+      });
+
+      // Import preview: async file.text() commit fires MutationObserver before passive effects run.
+      const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]');
+      if (!fileInput) throw new Error("Missing file input");
+      const validFile = new File(
+        [exportWorkspaceBackup(defaultSnapshot, FIXED_NOW)],
+        "backup.json",
+        { type: "application/json" },
+      );
+      const previewHandled = waitForRegionAndDispatchEscape("Import backup preview");
+      Object.defineProperty(fileInput, "files", { value: [validFile], configurable: true });
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+      await previewHandled;
+      expect(onClose).not.toHaveBeenCalled();
+      await waitFor(() => {
+        expect(container.querySelector('[aria-label="Import backup preview"]')).toBeNull();
+      });
+    } finally {
+      for (const currentObserver of activeObservers) {
+        currentObserver.disconnect();
+      }
+      flushSync(() => {
+        root.unmount();
+      });
+      container.remove();
+      actEnv.IS_REACT_ACT_ENVIRONMENT = previousActEnv;
+    }
   });
 });

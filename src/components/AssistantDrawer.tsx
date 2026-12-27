@@ -234,6 +234,14 @@ export function AssistantDrawer({
   const streamTextRef = useRef("");
   const pendingStreamDeltaRef = useRef("");
   const streamRafRef = useRef<number | null>(null);
+  const keyDownStateRef = useRef({
+    isSettingsOpen,
+    isOverlay,
+    isDraggingTaskRef,
+    onClose,
+    returnFocusRef,
+    deferFocusReturn,
+  });
 
   const [inputValue, setInputValue] = useState("");
   const [isRunning, setIsRunning] = useState(false);
@@ -345,24 +353,43 @@ export function AssistantDrawer({
     }
   }, [isSettingsOpen, keyStoreState.hasKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    keyDownStateRef.current = {
+      isSettingsOpen,
+      isOverlay,
+      isDraggingTaskRef,
+      onClose,
+      returnFocusRef,
+      deferFocusReturn,
+    };
+  }, [deferFocusReturn, isDraggingTaskRef, isOverlay, isSettingsOpen, onClose, returnFocusRef]);
+
+  useLayoutEffect(() => {
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (isSettingsOpen) {
+      const {
+        isSettingsOpen: isSettingsDialogOpen,
+        isOverlay: isOverlayMode,
+        isDraggingTaskRef: activeDragRef,
+        onClose: handleClose,
+        returnFocusRef: targetReturnFocusRef,
+        deferFocusReturn: shouldDeferFocusReturn,
+      } = keyDownStateRef.current;
+      if (isSettingsDialogOpen) {
         return;
       }
       if (event.key === "Escape" && !event.defaultPrevented) {
-        if (isDraggingTaskRef?.current) {
+        if (activeDragRef?.current) {
           return;
         }
         event.preventDefault();
-        onClose();
-        if (!deferFocusReturn) {
-          returnFocusRef?.current?.focus();
+        handleClose();
+        if (!shouldDeferFocusReturn) {
+          targetReturnFocusRef?.current?.focus();
         }
         return;
       }
 
-      if (isOverlay && event.key === "Tab" && dialogRef.current) {
+      if (isOverlayMode && event.key === "Tab" && dialogRef.current) {
         trapFocusTabKey(event, dialogRef.current);
       }
     };
@@ -370,7 +397,7 @@ export function AssistantDrawer({
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [deferFocusReturn, isDraggingTaskRef, isOverlay, isSettingsOpen, onClose, returnFocusRef]);
+  }, []);
 
   useEffect(() => {
     if (isFeedPinnedRef.current) {
